@@ -1,0 +1,1370 @@
+"""Management panel: authenticated HTTP API + embedded single-page UI.
+
+Runs in a daemon thread inside the gateway process. The gateway loop and the
+panel thread share state through ``Store`` (locked JSON) and through a few
+callbacks scheduled onto the asyncio loop, so neither ever blocks the other.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import collections
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+from html import escape as html_escape
+
+from .binaries import ensure_sing_box
+from . import cloudflare
+from . import geo
+from . import networks
+from .links import blocked_target_reason, parse_link
+from .local_probe import proxy_fetch
+from .panel_ui import LOCAL_CLIENT_PAGE, PAGE
+from .store import Store, pool_from_config_file
+from .tester import response_ok
+
+logger = logging.getLogger("proxgate.panel")
+
+_AUTH_FAIL_LIMIT = 30
+_AUTH_FAIL_WINDOW_S = 300.0
+_AUTH_BLOCK_S = 300.0
+_PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~/-]*$")
+
+
+def _enrich_location(entry: dict) -> dict:
+    out = dict(entry)
+    country = geo.normalize_country(out.get("country"))
+    out["country"] = country
+    region = out.get("region")
+    out["region"] = geo.normalize_region(region) if region else geo.region_for(country)
+    return out
+
+
+def _region_counts(entries: list[dict]) -> dict:
+    counts: dict[str, int] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        region = _enrich_location(entry).get("region") or "unknown"
+        counts[region] = counts.get(region, 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+def _local_base_connected(entry: dict) -> bool:
+    if "connected" in entry:
+        return bool(entry.get("connected"))
+    return bool(entry.get("ok"))
+
+
+def _local_category_counts(stored: dict) -> dict:
+    entries = [v for v in stored.values() if isinstance(v, dict)]
+    return {
+        "ok": sum(1 for e in entries if e.get("ok")),
+        "total": len(entries),
+        "connected": sum(1 for e in entries if _local_base_connected(e)),
+        "fast": sum(1 for e in entries if e.get("fast")),
+        "google": sum(1 for e in entries if _local_base_connected(e) and e.get("google_ok")),
+        "gemini": sum(1 for e in entries if _local_base_connected(e) and e.get("gemini_ok")),
+        "clean_ip": sum(
+            1 for e in entries
+            if _local_base_connected(e) and (e.get("cf_variant") or e.get("clean_ip"))
+        ),
+        "sni_blocked": sum(1 for e in entries if e.get("sni_blocked")),
+        "sni_ok": sum(1 for e in entries if e.get("sni_ok") is True),
+        "cf_variant": sum(1 for e in entries if e.get("cf_variant")),
+    }
+
+
+class RingLogHandler(logging.Handler):
+    """Keep the last N formatted log lines for the panel's logs view."""
+
+    def __init__(self, capacity: int = 500):
+        super().__init__()
+        self._lines: collections.deque[str] = collections.deque(maxlen=capacity)
+        self._lock = threading.Lock()
+        self.setFormatter(logging.Formatter(
+            "%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+            datefmt="%H:%M:%S",
+        ))
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            line = self.format(record)
+        except Exception:                          # noqa: BLE001
+            return
+        with self._lock:
+            self._lines.append(line)
+
+    def tail(self, lines: int = 200) -> list[str]:
+        with self._lock:
+            items = list(self._lines)
+        return items[-lines:]
+
+
+class PanelController:
+    """Everything the HTTP layer needs, independent of sockets (unit-testable)."""
+
+    def __init__(self, *, config_path: str, store: Store, singbox, xray,
+                 loop: asyncio.AbstractEventLoop, started_at: float,
+                 refresh_cb, restart_cb, read_config, write_config,
+                 validate_config, health_hint_cb, initial_settings: dict,
+                 ring: RingLogHandler | None = None,
+                 probe_token: str = "", public_url: str = ""):
+        self.config_path = config_path
+        self.store = store
+        self.singbox = singbox
+        self.xray = xray
+        self.loop = loop
+        self.started_at = started_at
+        self.probe_token = probe_token or ""
+        self.public_url = public_url or ""
+        self._refresh_cb = refresh_cb
+        self._restart_cb = restart_cb
+        self._read_config = read_config
+        self._write_config = write_config
+        self._validate_config = validate_config
+        self._health_hint_cb = health_hint_cb
+        self._fallback_settings = initial_settings
+        self.ring = ring
+        self._asset_lock = threading.Lock()
+        self._sha_cache: dict = {}
+        self._parse_cache: dict[str, dict] = {}
+        self._parse_lock = threading.Lock()
+
+    # -- helpers -------------------------------------------------------
+
+    def _settings(self) -> dict:
+        try:
+            return self._read_config(self.config_path)
+        except Exception:                          # noqa: BLE001
+            return self._fallback_settings
+
+    def _core_info(self, core) -> dict:
+        if core is None:
+            return {"configured": False, "running": False, "binary": "", "config_path": ""}
+        running = bool(core.running())
+        return {
+            "configured": True,
+            "running": running,
+            "binary": core.binary,
+            "config_path": core.config_path,
+            "pid": getattr(core.proc, "pid", None) if running else None,
+        }
+
+    # -- API surface ---------------------------------------------------
+
+    def status(self) -> dict:
+        settings = self._settings()
+        snap = self.store.panel_core()
+        pool = snap.get("pool") or {"singbox": [], "xray": []}
+        singbox_pool = [_enrich_location(e) for e in (pool.get("singbox") or [])]
+        xray_pool = [_enrich_location(e) for e in (pool.get("xray") or [])]
+        if not singbox_pool and self.singbox is not None:
+            singbox_pool = [_enrich_location(e) for e in pool_from_config_file(
+                self.singbox.config_path, "singbox")]
+        if not xray_pool and self.xray is not None:
+            xray_pool = [_enrich_location(e) for e in pool_from_config_file(
+                self.xray.config_path, "xray")]
+
+        reports = snap.get("sources") or []
+        sources: list[dict] = []
+        matched: set[str] = set()
+        for src in settings.get("sources", []):
+            report = next(
+                (r for r in reports if r.get("url") == src.get("url") or r.get("name") == src.get("name")),
+                None,
+            )
+            if report:
+                matched.add(str(report.get("url") or report.get("name")))
+            sources.append({
+                "name": src.get("name") or src.get("url"),
+                "url": src.get("url"),
+                "ok": report.get("ok") if report else None,
+                "links": report.get("links") if report else None,
+                "error": report.get("error") if report else "",
+            })
+        for report in reports:
+            key = str(report.get("url") or report.get("name"))
+            if key not in matched:
+                sources.append({**report, "configured": False})
+
+        last = snap.get("last_cycle")
+        next_in = None
+        if last and last.get("epoch") is not None:
+            interval = max(60, int(settings["refresh_minutes"]) * 60)
+            next_in = max(0, int(interval - (time.time() - float(last["epoch"]))))
+
+        blacklist = list(snap.get("blacklist") or [])
+        local_results = self.store.current_local_results() or {}
+        local_summary = _local_category_counts(local_results)
+        local_regions = _region_counts([
+            _enrich_location(e) for e in local_results.values()
+            if isinstance(e, dict) and _local_base_connected(e)
+        ])
+        local_clients = self.store.local_clients()
+        server_memory = self.store.server_test_summary()
+        return {
+            "ok": True,
+            "service": {
+                "version": _version(),
+                "build": os.environ.get("PROXGATE_BUILD", "dev"),
+                "uptime_s": int(time.time() - self.started_at),
+                "now": time.time(),
+            },
+            "listeners": {
+                "socks_port": settings.get("socks_port"),
+                "http_port": settings.get("http_port"),
+                "xray_socks_port": settings.get("xray_socks_port"),
+            },
+            "settings": settings,
+            "cores": {
+                "singbox": self._core_info(self.singbox),
+                "xray": self._core_info(self.xray),
+            },
+            "pool": {
+                "singbox": singbox_pool,
+                "xray": xray_pool,
+            },
+            "blacklist": blacklist,
+            "blacklist_tags": sorted(
+                i.get("tag") for i in blacklist if isinstance(i, dict) and i.get("tag")
+            ),
+            "sources": sources,
+            "last_cycle": last,
+            "history": list(snap.get("history") or []),
+            "last_error": snap.get("last_error"),
+            "cf_ips": list(snap.get("cf_ips") or []),
+            "cf_scanned_at": snap.get("cf_scanned_at"),
+            "local_summary": local_summary,
+            "local_regions": local_regions,
+            "local_last_run": snap.get("local_last_run"),
+            "local_clients": local_clients,
+            "server_memory": server_memory,
+            "region_summary": _region_counts(singbox_pool),
+            "probe_token": self.probe_token,
+            "public_url": self.public_url,
+            "next_refresh_in_s": next_in,
+            "refresh_minutes": settings.get("refresh_minutes"),
+        }
+
+    def logs(self, lines: int = 200) -> list[str]:
+        lines = max(1, min(1000, int(lines)))
+        if self.ring is None:
+            return []
+        return self.ring.tail(lines)
+
+    def trigger_refresh(self) -> dict:
+        self._refresh_cb()
+        logger.info("panel requested an immediate refresh")
+        return {"ok": True, "message": "درخواست رفرش فوری ثبت شد"}
+
+    def restart_cores(self) -> dict:
+        future = asyncio.run_coroutine_threadsafe(self._restart_cb(), self.loop)
+        try:
+            result = future.result(timeout=45)
+        except Exception as exc:                   # noqa: BLE001
+            logger.error("panel restart failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
+        logger.info("panel restarted cores: %s", result)
+        return {"ok": True, "cores": result}
+
+    def test_egress(self) -> dict:
+        settings = self._settings()
+        port = int(settings["http_port"])
+        url = str(settings["test_url"])
+        proxy = "http://127.0.0.1:%d" % port
+        started = time.monotonic()
+        res = proxy_fetch("127.0.0.1", port, url, 15.0, max_bytes=0)
+        latency = round((time.monotonic() - started) * 1000.0, 1)
+        code = res["status"]
+        if res["error"] and not code:
+            return {
+                "ok": False,
+                "status_code": None,
+                "latency_ms": latency,
+                "url": url,
+                "proxy": proxy,
+                "error": res["error"],
+            }
+        ok, why = response_ok(code)
+        return {
+            "ok": ok,
+            "status_code": code,
+            "latency_ms": latency,
+            "url": url,
+            "proxy": proxy,
+            "error": why,
+        }
+
+    def get_config(self) -> dict:
+        settings = self._settings()
+        return {"ok": True, "config": settings}
+
+    def save_config(self, payload) -> dict:
+        clean = self._validate_config(payload)
+        saved = self._write_config(self.config_path, clean)
+        self._fallback_settings = saved
+        try:
+            self._health_hint_cb(saved)
+        except Exception:                          # noqa: BLE001
+            pass
+        logger.info("panel updated configuration (%d source(s))", len(saved.get("sources", [])))
+        return {"ok": True, "config": saved,
+                "message": "ذخیره شد؛ در سیکل بعدی اعمال می‌شود"}
+
+    def blacklist_add(self, tag: str, label: str = "") -> dict:
+        items = self.store.add_blacklist(tag, label)
+        logger.info("panel blacklisted config %s", tag)
+        return {"ok": True, "blacklist": items}
+
+    def blacklist_remove(self, tag: str) -> dict:
+        items = self.store.remove_blacklist(tag)
+        logger.info("panel removed config %s from blacklist", tag)
+        return {"ok": True, "blacklist": items}
+
+    # -- local (Iran / laptop) probe -----------------------------------
+
+    def _cached_link_info(self, raw: str) -> dict:
+        """Parse + render a share link once; cached across panel requests."""
+        with self._parse_lock:
+            cached = self._parse_cache.get(raw)
+        if cached is not None:
+            return cached
+        info: dict = {}
+        try:
+            link = parse_link(raw)
+        except Exception:                          # noqa: BLE001 — bad raw line in harvest
+            info = {"skip": "parse"}
+        else:
+            if blocked_target_reason(link.server):
+                info = {"skip": "blocked"}
+            else:
+                try:
+                    outbound = link.to_singbox()
+                except Exception:                  # noqa: BLE001 — xray-only (xhttp etc.)
+                    info = {"skip": "xray"}
+                else:
+                    info = {
+                        "scheme": link.scheme,
+                        "server": link.server,
+                        "port": link.port,
+                        "transport": link.transport,
+                        "tls": bool(link.tls),
+                        "profile": outbound,
+                        "raw": link.raw,
+                        "link": link,
+                        "sni": link.sni or "",
+                        "host": link.host or "",
+                        "cf_fronted": cloudflare.is_cf_fronted(link),
+                    }
+        with self._parse_lock:
+            if len(self._parse_cache) > 8000:
+                self._parse_cache.clear()
+            self._parse_cache[raw] = info
+        return info
+
+    def _candidate_entries(self) -> tuple[list[dict], dict]:
+        pool = self.store.pool()
+        pool_meta: dict[str, dict] = {}
+        for core in ("singbox", "xray"):
+            for entry in pool.get(core) or []:
+                tag = entry.get("tag")
+                if tag and tag not in pool_meta:
+                    pool_meta[tag] = entry
+        pool_raw = self.store.pool_raw()
+        ordered: list[dict] = []
+        seen: set[str] = set()
+        for tag, raw in pool_raw.items():
+            if tag and raw and tag not in seen:
+                seen.add(tag)
+                ordered.append({"tag": tag, "raw": raw, "in_pool": True})
+        for tag, raw in self.store.server_ok_raw():
+            if tag and raw and tag not in seen:
+                seen.add(tag)
+                ordered.append({"tag": tag, "raw": raw, "in_pool": tag in pool_meta})
+        for item in self.store.candidates():
+            tag, raw = item.get("tag"), item.get("raw")
+            if tag and raw and tag not in seen:
+                seen.add(tag)
+                ordered.append({"tag": tag, "raw": raw, "in_pool": tag in pool_meta})
+        return ordered, pool_meta
+
+    def local_candidates(self, limit: int = 50, offset: int = 0,
+                         client: str | None = None, force: bool = False,
+                         network: str | None = None) -> dict:
+        settings = self._settings()
+        test_url = str(settings.get("test_url") or "https://www.gstatic.com/generate_204")
+        retest_minutes = max(1, int(settings.get("retest_ok_minutes", 180)))
+        client_key = str(client or "").strip()[:64]
+        net = networks.normalize_network(network)
+        profile_key = networks.profile_key(client_key, net) if client_key else ""
+        local_map = (
+            self.store.local_results(client_key, net, strict=True)
+            if (client_key and not force) else {}
+        )
+        now = time.time()
+        client_dead: set[str] = set()
+        client_cached: set[str] = set()
+        client_due: set[str] = set()
+        for tag, entry in local_map.items():
+            if not isinstance(entry, dict):
+                continue
+            if not _local_base_connected(entry):
+                client_dead.add(tag)
+            elif now - float(entry.get("tested_epoch") or 0) < retest_minutes * 60:
+                client_cached.add(tag)
+            else:
+                client_due.add(tag)
+        entries, pool_meta = self._candidate_entries()
+        cf_ips = self.store.cf_ips()
+        clean_values = cloudflare.clean_ip_values(cf_ips, limit=2)
+        valid: list[dict] = []
+        variant_count = 0
+        skipped_xray = 0
+        skipped_blocked = 0
+        skipped_client_dead = 0
+        skipped_client_cached = 0
+        for item in entries:
+            tag = item["tag"]
+            if client_key and tag in client_dead:
+                skipped_client_dead += 1
+                continue
+            if client_key and tag in client_cached:
+                skipped_client_cached += 1
+                continue
+            info = self._cached_link_info(item["raw"])
+            skip = info.get("skip")
+            if skip == "parse":
+                continue
+            if skip == "blocked":
+                skipped_blocked += 1
+                continue
+            if skip == "xray":
+                skipped_xray += 1
+                continue
+            meta = pool_meta.get(tag) or {}
+            base = {
+                "tag": tag,
+                "scheme": info["scheme"],
+                "server": info["server"],
+                "port": info["port"],
+                "transport": info["transport"],
+                "tls": info["tls"],
+                "in_server_pool": bool(item.get("in_pool")),
+                "server_latency_ms": meta.get("latency_ms"),
+                "profile": info["profile"],
+                "raw": info["raw"],
+                "sni": info.get("sni") or "",
+                "host": info.get("host") or "",
+                "cf_fronted": bool(info.get("cf_fronted")),
+                "cf_variant": False,
+                "variant_of": "",
+                "clean_ip": "",
+            }
+            valid.append(base)
+            if not info.get("cf_fronted") or not clean_values:
+                continue
+            link = info.get("link")
+            if link is None:
+                continue
+            for ip in clean_values:
+                variant = cloudflare.make_cf_link(link, ip)
+                if client_key and variant.tag in client_dead:
+                    skipped_client_dead += 1
+                    continue
+                if client_key and variant.tag in client_cached:
+                    skipped_client_cached += 1
+                    continue
+                try:
+                    profile = variant.to_singbox()
+                except Exception:              # noqa: BLE001
+                    continue
+                valid.append({
+                    "tag": variant.tag,
+                    "scheme": variant.scheme,
+                    "server": variant.server,
+                    "port": variant.port,
+                    "transport": variant.transport,
+                    "tls": bool(variant.tls),
+                    "in_server_pool": False,
+                    "server_latency_ms": None,
+                    "profile": profile,
+                    "raw": variant.raw,
+                    "sni": variant.sni or "",
+                    "host": variant.host or "",
+                    "cf_fronted": True,
+                    "cf_variant": True,
+                    "variant_of": tag,
+                    "clean_ip": ip,
+                })
+                variant_count += 1
+        if client_key and client_due:
+            due = [v for v in valid if v["tag"] in client_due]
+            valid = due + [v for v in valid if v["tag"] not in client_due]
+        offset = max(0, int(offset))
+        limit = max(1, min(500, int(limit)))
+        batch = valid[offset:offset + limit]
+        return {
+            "ok": True,
+            "test_url": test_url,
+            "client": client_key,
+            "network": net,
+            "network_label": networks.network_label(net),
+            "profile": profile_key,
+            "retest_ok_minutes": retest_minutes,
+            "total": len(valid),
+            "retest_due": len([v for v in valid if v["tag"] in client_due]),
+            "offset": offset,
+            "limit": len(batch),
+            "xray_only_skipped": skipped_xray,
+            "blocked_targets_skipped": skipped_blocked,
+            "skipped_client_dead": skipped_client_dead,
+            "skipped_client_cached": skipped_client_cached,
+            "cf_ips": cf_ips[:6],
+            "clean_ip_variants": variant_count,
+            "candidates": batch,
+        }
+
+    def local_record_results(self, payload) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("body must be an object")
+        client = str(payload.get("client") or "local")[:64]
+        network = payload.get("network")
+        items = payload.get("results")
+        if not isinstance(items, list):
+            raise ValueError("results must be a list")
+        if len(items) > 1000:
+            raise ValueError("too many results in one request (max 1000)")
+        clean: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict) or not str(item.get("tag") or "").strip():
+                continue
+            entry = {
+                "tag": str(item["tag"]).strip()[:80],
+                "ok": bool(item.get("ok")),
+                "latency_ms": item.get("latency_ms"),
+                "speed_mbps": item.get("speed_mbps"),
+                "speed_bytes": item.get("speed_bytes"),
+                "speed_ok": item.get("speed_ok"),
+                "speed_error": item.get("speed_error"),
+                "google_ok": item.get("google_ok"),
+                "gemini_ok": item.get("gemini_ok"),
+                "gemini_api_ok": item.get("gemini_api_ok"),
+                "gemini_web_ok": item.get("gemini_web_ok"),
+                "gemini_method": item.get("gemini_method"),
+                "gemini_error": item.get("gemini_error"),
+                "connected": item.get("connected"),
+                "fast": item.get("fast"),
+                "country": item.get("country"),
+                "error": str(item.get("error") or "")[:160],
+                "scheme": item.get("scheme"),
+                "server": item.get("server"),
+                "port": item.get("port"),
+                "sni": item.get("sni"),
+                "host": item.get("host"),
+                "cf_fronted": item.get("cf_fronted"),
+                "cf_variant": item.get("cf_variant"),
+                "variant_of": item.get("variant_of"),
+                "clean_ip": item.get("clean_ip"),
+                "sni_ok": item.get("sni_ok"),
+                "sni_blocked": item.get("sni_blocked"),
+                "sni_status": item.get("sni_status"),
+                "sni_error": str(item.get("sni_error") or "")[:160],
+                "sni_ip": item.get("sni_ip"),
+            }
+            clean.append(entry)
+        summary = self.store.record_local_results(client, clean, network)
+        logger.info("panel stored %d local-probe results from %s/%s (%d working)",
+                    summary["stored"], summary["client"], summary["network"], summary["ok"])
+        return {"ok": True, "stored": summary["stored"],
+                "working": summary["ok"], "last_run": summary["last_run"],
+                "client": summary["client"], "network": summary["network"],
+                "network_label": networks.network_label(summary["network"]),
+                "profile": summary["profile"]}
+
+    def _resolve_local_profile(self, profile: str | None = None,
+                               client: str | None = None,
+                               network: str | None = None) -> tuple[str, dict | None]:
+        clients = self.store.local_clients()
+        by_key = {row["key"]: row for row in clients}
+        if profile and profile in by_key:
+            return profile, by_key[profile]
+        if client:
+            key = networks.profile_key(client, network)
+            if key in by_key:
+                return key, by_key[key]
+            if network in (None, ""):
+                matches = [row for row in clients if row.get("client") == client]
+                if matches:
+                    return matches[0]["key"], matches[0]
+            return key, None
+        if clients:
+            return clients[0]["key"], clients[0]
+        return "", None
+
+    def local_results_view(self, client: str | None = None,
+                           network: str | None = None,
+                           profile: str | None = None) -> dict:
+        last_local_run = self.store.last_local_run()
+        clients = self.store.local_clients()
+        chosen, chosen_row = self._resolve_local_profile(profile, client, network)
+        stored = self.store.local_results(profile=chosen) if chosen else {}
+        items = []
+        for entry in stored.values():
+            if isinstance(entry, dict):
+                items.append(_enrich_location(entry))
+        items.sort(key=lambda r: (
+            not _local_base_connected(r),
+            -(float(r["speed_mbps"]) if r.get("speed_mbps") is not None else -1.0),
+            r.get("latency_ms") if r.get("latency_ms") is not None else 1e9,
+            r.get("tag", ""),
+        ))
+        counts = _local_category_counts(stored)
+        connected_items = [e for e in items if _local_base_connected(e)]
+        region_counts: dict[str, int] = {}
+        country_counts: dict[str, int] = {}
+        for entry in connected_items:
+            region = entry.get("region") or "unknown"
+            region_counts[region] = region_counts.get(region, 0) + 1
+            country = entry.get("country") or "unknown"
+            country_counts[country] = country_counts.get(country, 0) + 1
+        summary = {
+            "tested": counts["total"],
+            "ok": counts["ok"],
+            "failed": counts["total"] - counts["ok"],
+            "connected": counts["connected"],
+            "fast": counts["fast"],
+            "google": counts["google"],
+            "gemini": counts["gemini"],
+            "clean_ip": counts.get("clean_ip", 0),
+            "sni_blocked": counts.get("sni_blocked", 0),
+            "sni_ok": counts.get("sni_ok", 0),
+            "cf_variant": counts.get("cf_variant", 0),
+            "regions": dict(sorted(region_counts.items(), key=lambda kv: -kv[1])),
+            "countries": dict(sorted(country_counts.items(), key=lambda kv: -kv[1])),
+        }
+        last_run = last_local_run
+        if chosen_row:
+            last_run = chosen_row.get("last_run") or last_run
+        device = chosen_row.get("client") if chosen_row else (client or "")
+        net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
+        return {
+            "ok": True,
+            "profile": chosen,
+            "client": device or chosen,
+            "network": net or "unknown",
+            "network_label": networks.network_label(net),
+            "clients": clients,
+            "last_run": last_run,
+            "summary": summary,
+            "results": items,
+        }
+
+    def local_export(self, fmt: str = "base64", category: str = "connected",
+                     client: str | None = None, region: str | None = None,
+                     country: str | None = None, network: str | None = None,
+                     profile: str | None = None) -> dict:
+        fmt = (fmt or "base64").lower()
+        category = (category or "connected").lower()
+        if fmt not in ("plain", "base64"):
+            raise ValueError("format must be plain or base64")
+        if category not in ("all", "connected", "fast", "google", "gemini", "clean_ip"):
+            raise ValueError("category must be all, connected, fast, google, gemini or clean_ip")
+        region_filter = None
+        if region:
+            region_filter = geo.normalize_region(region)
+            if region_filter == "unknown":
+                raise ValueError("unknown region")
+        country_filter = geo.normalize_country(country) if country else ""
+        if country and not country_filter:
+            raise ValueError("country must be an ISO alpha-2 code")
+        chosen, chosen_row = self._resolve_local_profile(profile, client, network)
+        stored = self.store.local_results(profile=chosen) if chosen else {}
+        entries, _ = self._candidate_entries()
+        raw_by_tag = {item["tag"]: item["raw"] for item in entries}
+        raw_by_tag.update(self.store.pool_raw())
+        # Clean-IP alternatives are generated deterministically from the
+        # current top edge IPs, so variant results can be exported too.
+        clean_values = cloudflare.clean_ip_values(self.store.cf_ips(), limit=2)
+        if clean_values:
+            for item in entries:
+                info = self._cached_link_info(item["raw"])
+                link = info.get("link")
+                if not link or not info.get("cf_fronted"):
+                    continue
+                for ip in clean_values:
+                    variant = cloudflare.make_cf_link(link, ip)
+                    if variant.raw:
+                        raw_by_tag[variant.tag] = variant.raw
+
+        def matches(entry: dict) -> bool:
+            if not isinstance(entry, dict):
+                return False
+            if category == "all":
+                base_ok = bool(entry.get("ok"))
+            else:
+                base = _local_base_connected(entry)
+                if category == "connected":
+                    base_ok = base
+                elif category == "fast":
+                    base_ok = base and bool(entry.get("fast"))
+                elif category == "google":
+                    base_ok = bool(base and entry.get("google_ok"))
+                elif category == "gemini":
+                    base_ok = bool(base and entry.get("gemini_ok"))
+                elif category == "clean_ip":
+                    base_ok = bool(base and (entry.get("cf_variant") or entry.get("clean_ip")))
+                else:
+                    base_ok = False
+            if not base_ok:
+                return False
+            located = _enrich_location(entry)
+            if region_filter and located.get("region") != region_filter:
+                return False
+            if country_filter and located.get("country") != country_filter:
+                return False
+            return True
+
+        selected = [
+            (tag, entry) for tag, entry in stored.items() if matches(entry)
+        ]
+        selected.sort(key=lambda pair: -(
+            float(pair[1].get("speed_mbps"))
+            if pair[1].get("speed_mbps") is not None else -1.0
+        ))
+        lines: list[str] = []
+        seen: set[str] = set()
+        for tag, _entry in selected:
+            raw = raw_by_tag.get(tag)
+            if raw and raw not in seen:
+                seen.add(raw)
+                lines.append(raw)
+        plain = "\n".join(lines) + ("\n" if lines else "")
+        content = plain
+        if fmt == "base64":
+            content = base64.b64encode(plain.encode("utf-8")).decode("ascii")
+        device = chosen_row.get("client") if chosen_row else (client or "")
+        net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
+        return {"ok": True, "format": fmt, "category": category,
+                "region": region_filter or "", "country": country_filter,
+                "profile": chosen, "client": device,
+                "network": net or "unknown",
+                "network_label": networks.network_label(net),
+                "count": len(lines), "content": content}
+
+    def local_agent_script(self) -> str:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "local_probe.py")
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+
+    _LOCAL_GUI_ASSETS = ("ProxGateLocal.exe", "ProxGateLocal-Setup.exe",
+                         "ProxGateLocal-Portable.zip")
+
+    def local_gui_asset(self, name: str) -> str | None:
+        if name not in self._LOCAL_GUI_ASSETS:
+            return None
+        path = os.path.join(self._state_dir(), "bin", name)
+        if os.path.isfile(path) and os.path.getsize(path) > 256 * 1024:
+            return path
+        return None
+
+    def local_gui_exe(self) -> str | None:
+        return self.local_gui_asset("ProxGateLocal.exe")
+
+    def local_gui_availability(self) -> dict:
+        return {name: bool(self.local_gui_asset(name)) for name in self._LOCAL_GUI_ASSETS}
+
+    def local_update_manifest(self) -> dict | None:
+        """Public manifest for ProxGateLocal auto-update."""
+        exe = self.local_gui_asset("ProxGateLocal.exe")
+        if not exe:
+            return None
+        st = os.stat(exe)
+        key = (st.st_mtime_ns, st.st_size)
+        with self._asset_lock:
+            sha = self._sha_cache.get(key)
+            if not sha:
+                digest = hashlib.sha256()
+                with open(exe, "rb") as handle:
+                    for chunk in iter(lambda: handle.read(1 << 20), b""):
+                        digest.update(chunk)
+                sha = digest.hexdigest()
+                self._sha_cache = {key: sha}
+        meta: dict = {}
+        latest_path = os.path.join(self._state_dir(), "bin", "latest.json")
+        try:
+            with open(latest_path, encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                meta = loaded
+        except (OSError, ValueError):
+            meta = {}
+        return {
+            "ok": True,
+            "version": str(meta.get("version") or _version()),
+            "sha256": sha,
+            "size": st.st_size,
+            "notes": str(meta.get("notes") or ""),
+            "published_at": str(meta.get("published_at") or ""),
+        }
+
+    def _state_dir(self) -> str:
+        return os.path.dirname(os.path.abspath(self.store.path))
+
+    def ensure_binary(self, core: str, os_name: str, arch: str) -> str:
+        if (core or "").lower() != "sing-box":
+            raise ValueError("only core=sing-box is supported")
+        return ensure_sing_box(self._state_dir(), os_name, arch)
+
+
+def _version() -> str:
+    try:
+        from . import __version__
+
+        return __version__
+    except Exception:                              # noqa: BLE001
+        try:
+            from importlib.metadata import version
+
+            return version("proxgate")
+        except Exception:                          # noqa: BLE001
+            return "0.4.1"
+
+
+_FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
+# Public branding assets served on /local-client/ and as the panel favicon.
+_PUBLIC_ASSETS = {
+    "logo.png": ("proxgate.png", "image/png", "public, max-age=3600"),
+    "favicon.ico": ("proxgate.ico", "image/x-icon", "public, max-age=3600"),
+    "fonts/Vazirmatn-Variable.woff2": (
+        "fonts/Vazirmatn-Variable.woff2", "font/woff2",
+        "public, max-age=31536000, immutable"),
+    "fonts/Vazirmatn-Regular.ttf": (
+        "fonts/Vazirmatn-Regular.ttf", "font/ttf",
+        "public, max-age=31536000, immutable"),
+    "fonts/Vazirmatn-Bold.ttf": (
+        "fonts/Vazirmatn-Bold.ttf", "font/ttf",
+        "public, max-age=31536000, immutable"),
+}
+
+
+def public_asset_path(name: str) -> str | None:
+    """Locate a bundled branding asset in the repo or the image (/app/assets)."""
+    entry = _PUBLIC_ASSETS.get(name)
+    if not entry:
+        return None
+    rel = entry[0]
+    roots = [os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets"),
+             "/app/assets"]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(os.path.join(meipass, "assets"))
+    for root in roots:
+        candidate = os.path.join(root, *rel.split("/"))
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _fmt_size(n) -> str:
+    try:
+        size = int(n)
+    except (TypeError, ValueError):
+        return "—"
+    if size <= 0:
+        return "—"
+    if size >= 1024 * 1024:
+        text = ("%.1f" % (size / (1024 * 1024))).rstrip("0").rstrip(".")
+        return text.replace(".", "٫").translate(_FA_DIGITS) + " مگابایت"
+    if size >= 1024:
+        return ("%.0f" % (size / 1024)).translate(_FA_DIGITS) + " کیلوبایت"
+    return str(size).translate(_FA_DIGITS) + " بایت"
+
+
+class PanelHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, *, controller: PanelController,
+                 username: str, password: str, probe_token: str = ""):
+        super().__init__(address, handler)
+        self.controller = controller
+        self.username = username
+        self.password = password
+        self.probe_token = probe_token or ""
+        self.auth_lock = threading.Lock()
+        self.auth_guard: dict[str, dict] = {}
+
+
+class PanelHandler(BaseHTTPRequestHandler):
+    server_version = "proxgate-panel"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):             # noqa: A003 — quieter logs
+        logger.debug("http %s - " + fmt, self.address_string(), *args)
+
+    # -- auth / responses ---------------------------------------------
+
+    def _client_key(self) -> str:
+        remote = self.address_string() or "?"
+        xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if xff and len(xff) <= 64:
+            try:
+                import ipaddress
+
+                if ipaddress.ip_address(remote).is_private:
+                    ipaddress.ip_address(xff.split("%", 1)[0])
+                    return xff
+            except ValueError:
+                pass
+        return remote
+
+    def _auth_blocked(self) -> bool:
+        guard = getattr(self.server, "auth_guard", None)
+        if not guard:
+            return False
+        now = time.time()
+        with self.server.auth_lock:
+            entry = guard.get(self._client_key())
+            return bool(entry and float(entry.get("until") or 0) > now)
+
+    def _record_auth_failure(self) -> None:
+        guard = getattr(self.server, "auth_guard", None)
+        if guard is None:
+            return
+        now = time.time()
+        key = self._client_key()
+        with self.server.auth_lock:
+            entry = guard.setdefault(key, {"fails": [], "until": 0.0})
+            fails = [t for t in entry.get("fails", []) if now - t < _AUTH_FAIL_WINDOW_S]
+            fails.append(now)
+            if len(fails) >= _AUTH_FAIL_LIMIT:
+                entry["until"] = now + _AUTH_BLOCK_S
+                fails = []
+            entry["fails"] = fails
+            if len(guard) > 4096:
+                for old in [k for k, v in guard.items()
+                            if not v.get("fails") and float(v.get("until") or 0) <= now]:
+                    guard.pop(old, None)
+
+    def _record_auth_success(self) -> None:
+        guard = getattr(self.server, "auth_guard", None)
+        if not guard:
+            return
+        with self.server.auth_lock:
+            guard.pop(self._client_key(), None)
+
+    def _auth_limited(self) -> bool:
+        if not self._auth_blocked():
+            return False
+        self._drain_body()
+        self._send_json(429, {"ok": False, "error": "too many failed attempts; try again later"},
+                        extra_headers={"Retry-After": str(int(_AUTH_BLOCK_S))})
+        return True
+
+    def _authorized(self) -> bool:
+        header = self.headers.get("Authorization", "")
+        if not header.lower().startswith("basic "):
+            return False
+        try:
+            decoded = base64.b64decode(header.split(None, 1)[1].strip()).decode("utf-8")
+        except Exception:                          # noqa: BLE001
+            return False
+        username, _, password = decoded.partition(":")
+        ok_user = hmac.compare_digest(username, self.server.username)
+        ok_pass = hmac.compare_digest(password, self.server.password)
+        if ok_user and ok_pass:
+            self._record_auth_success()
+            return True
+        return False
+
+    def _authorized_token(self) -> bool:
+        expected = getattr(self.server, "probe_token", "")
+        provided = self.headers.get("X-Probe-Token", "")
+        ok = bool(expected and provided and hmac.compare_digest(expected, provided))
+        if ok:
+            self._record_auth_success()
+        return ok
+
+    def _authorized_local(self) -> bool:
+        return self._authorized() or self._authorized_token()
+
+    def _public_base(self) -> str:
+        raw = (self.headers.get("X-Forwarded-Prefix") or "").strip().rstrip("/")
+        if not raw or ".." in raw or "//" in raw or not _PREFIX_RE.match(raw):
+            return ""
+        return raw
+
+    def _handle_public_local_client(self, parsed) -> None:
+        controller: PanelController = self.server.controller
+        prefix = self._public_base()
+        if parsed.path in ("/local-client", "/local-client/"):
+            avail = controller.local_gui_availability()
+            sizes = {}
+            for name in controller._LOCAL_GUI_ASSETS:
+                path = controller.local_gui_asset(name)
+                try:
+                    sizes[name] = os.path.getsize(path) if path else 0
+                except OSError:
+                    sizes[name] = 0
+            notes = []
+            if not avail.get("ProxGateLocal-Setup.exe"):
+                notes.append("نصب‌کننده هنوز روی سرور بارگذاری نشده است")
+            if not avail.get("ProxGateLocal-Portable.zip"):
+                notes.append("نسخهٔ پرتابل هنوز روی سرور بارگذاری نشده است")
+            if not avail.get("ProxGateLocal.exe"):
+                notes.append("تک‌فایل اجرایی هنوز روی سرور بارگذاری نشده است")
+            note_html = ('<div class="error-box">%s.</div>' % "؛ ".join(notes)) if notes else ""
+            panel_url = str(getattr(controller, "public_url", "") or "").strip().rstrip("/")
+            if not panel_url.startswith(("http://", "https://")):
+                host = (self.headers.get("Host") or "").strip()
+                proto = (self.headers.get("X-Forwarded-Proto") or "http").strip().lower()
+                if proto not in ("http", "https"):
+                    proto = "http"
+                if re.fullmatch(r"[A-Za-z0-9.\-:\[\]]{1,255}", host or ""):
+                    panel_url = "%s://%s%s" % (proto, host, prefix)
+                else:
+                    panel_url = ""
+            html = (LOCAL_CLIENT_PAGE
+                    .replace("__PREFIX__", html_escape(prefix, quote=True))
+                    .replace("__PANEL_URL__", html_escape(panel_url) if panel_url else "آدرس همین صفحه")
+                    .replace("__VERSION__", html_escape(_version()))
+                    .replace("__SETUP_SIZE__", _fmt_size(sizes.get("ProxGateLocal-Setup.exe")))
+                    .replace("__PORTABLE_SIZE__", _fmt_size(sizes.get("ProxGateLocal-Portable.zip")))
+                    .replace("__EXE_SIZE__", _fmt_size(sizes.get("ProxGateLocal.exe")))
+                    .replace("__SETUP_CLASS__", "" if avail.get("ProxGateLocal-Setup.exe") else "hidden")
+                    .replace("__PORTABLE_CLASS__", "" if avail.get("ProxGateLocal-Portable.zip") else "hidden")
+                    .replace("__EXE_CLASS__", "" if avail.get("ProxGateLocal.exe") else "hidden")
+                    .replace("__ASSET_NOTE__", note_html))
+            return self._send_html(html)
+        if parsed.path.startswith("/local-client/"):
+            rel = parsed.path[len("/local-client/"):]
+            if rel in _PUBLIC_ASSETS:
+                path = public_asset_path(rel)
+                if not path:
+                    return self._send_json(404, {"ok": False, "error": "asset not found"})
+                _, ctype, cache = _PUBLIC_ASSETS[rel]
+                return self._send_asset(path, ctype, cache)
+            name = parsed.path.rsplit("/", 1)[-1]
+            if name in ("update.json", "latest.json"):
+                manifest = controller.local_update_manifest()
+                if not manifest:
+                    return self._send_json(503, {"ok": False, "error": "no ProxGateLocal.exe build uploaded yet"})
+                return self._send_json(200, manifest)
+            if name == "local_probe.py":
+                return self._send_download_text(
+                    controller.local_agent_script(), "local_probe.py",
+                    "text/x-python; charset=utf-8")
+            if name in controller._LOCAL_GUI_ASSETS:
+                asset = controller.local_gui_asset(name)
+                if not asset:
+                    return self._send_json(404, {"ok": False, "error": "%s not uploaded yet" % name})
+                ctype = "application/zip" if name.endswith(".zip") else "application/octet-stream"
+                return self._send_file(asset, name, ctype)
+        return self._send_json(404, {"ok": False, "error": "not found"})
+
+    def _is_head(self) -> bool:
+        return self.command == "HEAD"
+
+    def _headers(self, content_type: str, length: int, extra: dict | None = None):
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+
+    def _send_json(self, status: int, payload: dict,
+                   extra_headers: dict | None = None) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._headers("application/json; charset=utf-8", len(body), extra_headers)
+        self.end_headers()
+        if not self._is_head():
+            self.wfile.write(body)
+
+    def _send_html(self, html: str) -> None:
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self._headers(
+            "text/html; charset=utf-8", len(body),
+            {"Content-Security-Policy":
+             "default-src 'none'; style-src 'unsafe-inline'; "
+             "script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+             "font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"},
+        )
+        self.end_headers()
+        if not self._is_head():
+            self.wfile.write(body)
+
+    def _send_asset(self, path: str, content_type: str, cache: str) -> None:
+        size = os.path.getsize(path)
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.end_headers()
+        if self._is_head():
+            return
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
+    def _send_file(self, path: str, filename: str, content_type: str) -> None:
+        size = os.path.getsize(path)
+        self.send_response(200)
+        self._headers(content_type, size,
+                      {"Content-Disposition": 'attachment; filename="%s"' % filename})
+        self.end_headers()
+        if self._is_head():
+            return
+        with open(path, "rb") as handle:
+            while True:
+                chunk = handle.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
+    def _send_download_text(self, text: str, filename: str, content_type: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self._headers(content_type, len(body),
+                      {"Content-Disposition": 'attachment; filename="%s"' % filename})
+        self.end_headers()
+        if not self._is_head():
+            self.wfile.write(body)
+
+    def _deny(self) -> None:
+        self._drain_body()
+        self._record_auth_failure()
+        body = json.dumps({"ok": False, "error": "authentication required"}).encode()
+        self.send_response(401)
+        self._headers("application/json; charset=utf-8", len(body),
+                      {"WWW-Authenticate": 'Basic realm="Proxy Gateway", charset="UTF-8"'})
+        self.end_headers()
+        if not self._is_head():
+            self.wfile.write(body)
+
+    def _drain_body(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            return
+        if 0 < length <= 256 * 1024:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            raise ValueError("bad Content-Length") from None
+        if length < 0 or length > 256 * 1024:
+            raise ValueError("request body too large")
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("invalid JSON: %s" % exc) from None
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
+
+    # -- routes --------------------------------------------------------
+
+    def do_HEAD(self):                             # noqa: N802
+        return self.do_GET()
+
+    def do_GET(self):                              # noqa: N802
+        parsed = urlsplit(self.path)
+        if parsed.path.startswith("/local-client"):
+            return self._handle_public_local_client(parsed)
+        if parsed.path.startswith("/api/local/"):
+            if self._auth_limited():
+                return
+            if not self._authorized_local():
+                return self._deny()
+        else:
+            if self._auth_limited():
+                return
+            if not self._authorized():
+                return self._deny()
+        controller: PanelController = self.server.controller
+        try:
+            if parsed.path in ("/", "/index.html"):
+                return self._send_html(PAGE)
+            if parsed.path == "/favicon.ico":
+                icon = public_asset_path("favicon.ico")
+                if icon:
+                    _, ctype, cache = _PUBLIC_ASSETS["favicon.ico"]
+                    return self._send_asset(icon, ctype, cache)
+                self.send_response(204)
+                self.end_headers()
+                return
+            if parsed.path == "/api/status":
+                return self._send_json(200, controller.status())
+            if parsed.path == "/api/logs":
+                qs = parse_qs(parsed.query)
+                try:
+                    lines = int((qs.get("lines") or ["200"])[0])
+                except ValueError:
+                    lines = 200
+                return self._send_json(200, {"ok": True, "lines": controller.logs(lines)})
+            if parsed.path == "/api/config":
+                return self._send_json(200, controller.get_config())
+            if parsed.path == "/api/local/candidates":
+                qs = parse_qs(parsed.query)
+                try:
+                    limit = int((qs.get("limit") or ["50"])[0])
+                    offset = int((qs.get("offset") or ["0"])[0])
+                except ValueError:
+                    raise ValueError("limit and offset must be integers") from None
+                client = (qs.get("client") or [None])[0]
+                network = (qs.get("network") or [None])[0]
+                force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                return self._send_json(200, controller.local_candidates(
+                    limit, offset, client, force, network))
+            if parsed.path == "/api/local/results":
+                qs = parse_qs(parsed.query)
+                client = (qs.get("client") or [None])[0]
+                network = (qs.get("network") or [None])[0]
+                profile = (qs.get("profile") or [None])[0]
+                return self._send_json(200, controller.local_results_view(
+                    client, network, profile))
+            if parsed.path == "/api/local/export":
+                qs = parse_qs(parsed.query)
+                fmt = (qs.get("format") or ["base64"])[0]
+                category = (qs.get("category") or ["connected"])[0]
+                client = (qs.get("client") or [None])[0]
+                network = (qs.get("network") or [None])[0]
+                profile = (qs.get("profile") or [None])[0]
+                region = (qs.get("region") or [None])[0]
+                country = (qs.get("country") or [None])[0]
+                return self._send_json(200, controller.local_export(
+                    fmt, category, client, region, country, network, profile))
+            if parsed.path == "/api/local/agent":
+                return self._send_download_text(
+                    controller.local_agent_script(), "local_probe.py",
+                    "text/x-python; charset=utf-8")
+            if parsed.path == "/api/local/gui":
+                exe = controller.local_gui_exe()
+                if not exe:
+                    return self._send_json(404, {"ok": False,
+                                                 "error": "ProxGateLocal.exe is not uploaded on the server yet"})
+                return self._send_file(exe, "ProxGateLocal.exe", "application/octet-stream")
+            if parsed.path == "/api/local/setup":
+                asset = controller.local_gui_asset("ProxGateLocal-Setup.exe")
+                if not asset:
+                    return self._send_json(404, {"ok": False,
+                                                 "error": "ProxGateLocal-Setup.exe is not uploaded on the server yet"})
+                return self._send_file(asset, "ProxGateLocal-Setup.exe", "application/octet-stream")
+            if parsed.path == "/api/local/portable":
+                asset = controller.local_gui_asset("ProxGateLocal-Portable.zip")
+                if not asset:
+                    return self._send_json(404, {"ok": False,
+                                                 "error": "ProxGateLocal-Portable.zip is not uploaded on the server yet"})
+                return self._send_file(asset, "ProxGateLocal-Portable.zip", "application/zip")
+            if parsed.path == "/api/local/binary":
+                qs = parse_qs(parsed.query)
+                core = (qs.get("core") or ["sing-box"])[0]
+                os_name = (qs.get("os") or [""])[0]
+                arch = (qs.get("arch") or [""])[0]
+                path = controller.ensure_binary(core, os_name, arch)
+                return self._send_file(path, os.path.basename(path), "application/octet-stream")
+            return self._send_json(404, {"ok": False, "error": "not found"})
+        except ValueError as exc:
+            return self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:                   # noqa: BLE001
+            logger.exception("panel GET %s failed", parsed.path)
+            return self._send_json(500, {"ok": False, "error": str(exc)})
+
+    def do_POST(self):                             # noqa: N802
+        parsed0 = urlsplit(self.path)
+        if parsed0.path.startswith("/api/local/"):
+            if self._auth_limited():
+                return
+            if not self._authorized_local():
+                return self._deny()
+        else:
+            if self._auth_limited():
+                return
+            if not self._authorized():
+                return self._deny()
+        if (self.headers.get("X-Requested-With") or "").lower() != "proxgate-panel":
+            self._drain_body()
+            return self._send_json(403, {"ok": False, "error": "missing X-Requested-With header"})
+        controller: PanelController = self.server.controller
+        parsed = urlsplit(self.path)
+        try:
+            body = self._read_json() if parsed.path in (
+                "/api/config", "/api/blacklist", "/api/unblacklist",
+                "/api/local/results") else {}
+            if parsed.path == "/api/refresh":
+                return self._send_json(200, controller.trigger_refresh())
+            if parsed.path == "/api/restart":
+                return self._send_json(200, controller.restart_cores())
+            if parsed.path == "/api/test-egress":
+                return self._send_json(200, controller.test_egress())
+            if parsed.path == "/api/config":
+                return self._send_json(200, controller.save_config(body))
+            if parsed.path == "/api/blacklist":
+                tag = str(body.get("tag") or "").strip()
+                label = str(body.get("label") or "")
+                if not tag:
+                    raise ValueError("tag is required")
+                return self._send_json(200, controller.blacklist_add(tag, label))
+            if parsed.path == "/api/unblacklist":
+                tag = str(body.get("tag") or "").strip()
+                if not tag:
+                    raise ValueError("tag is required")
+                return self._send_json(200, controller.blacklist_remove(tag))
+            if parsed.path == "/api/local/results":
+                return self._send_json(200, controller.local_record_results(body))
+            return self._send_json(404, {"ok": False, "error": "not found"})
+        except ValueError as exc:
+            return self._send_json(400, {"ok": False, "error": str(exc)})
+        except Exception as exc:                   # noqa: BLE001
+            logger.exception("panel POST %s failed", parsed.path)
+            return self._send_json(500, {"ok": False, "error": str(exc)})
+
+
+def start_panel(controller: PanelController, *, host: str, port: int,
+                username: str, password: str, probe_token: str = "") -> PanelHTTPServer:
+    """Start the panel in a daemon thread; returns the server for shutdown()."""
+    if not password:
+        raise ValueError("panel password must not be empty")
+    if controller.ring is None:
+        controller.ring = RingLogHandler()
+    root = logging.getLogger()
+    if controller.ring not in root.handlers:
+        root.addHandler(controller.ring)
+    server = PanelHTTPServer(
+        (host, port), PanelHandler, controller=controller,
+        username=username or "admin", password=password,
+        probe_token=probe_token,
+    )
+    thread = threading.Thread(target=server.serve_forever, name="proxgate-panel", daemon=True)
+    thread.start()
+    return server

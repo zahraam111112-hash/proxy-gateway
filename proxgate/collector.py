@@ -1,0 +1,489 @@
+"""One refresh cycle: sources -> links -> tested -> configs both cores accept.
+
+The ordering here is the leak protection. A new config is written to a
+temporary path, validated by the core itself, and only then moved into place.
+If any step fails the previous config keeps running untouched — the gateway
+never goes from "working pool" to "empty file" because a refresh went badly.
+
+Two cores, two configs, two swap points. They are independent on purpose: a
+bad Xray config must not cost the sing-box pool, and vice versa. The sing-box
+config reaches Xray's pool over loopback, so as long as Xray's file is valid
+the chained outbound is too.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import time
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+
+from . import cloudflare
+from . import config as config_builder
+from . import geo
+from . import subscription
+from . import xray as xray_builder
+from .links import LinkError, parse_link, parse_many
+from .tester import TestResult, test_many, working
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class CycleResult:
+    sources_ok: int = 0
+    sources_failed: int = 0
+    links: int = 0
+    tested: int = 0
+    working: int = 0
+    blacklisted: int = 0
+    skipped_dead: int = 0
+    cached_ok: int = 0
+    new_dead: int = 0
+    rescue_tested: int = 0
+    rescued: int = 0
+    cf_ips: list[dict] = field(default_factory=list)
+    written: bool = False
+    xray_written: bool = False
+    problems: list[str] = field(default_factory=list)
+    source_reports: list[dict] = field(default_factory=list)
+    singbox_meta: list[dict] = field(default_factory=list)
+    xray_meta: list[dict] = field(default_factory=list)
+    harvest: list[dict] = field(default_factory=list)
+    pool_raw: dict[str, str] = field(default_factory=dict)
+    server_updates: list[dict] = field(default_factory=list)
+
+    @property
+    def summary(self) -> str:
+        return ("sources %d/%d, links %d, tested %d, working %d, "
+                "written=%s, xray=%s"
+                % (self.sources_ok, self.sources_ok + self.sources_failed,
+                   self.links, self.tested, self.working, self.written,
+                   self.xray_written))
+
+
+def _pool_meta(result) -> dict:
+    """Public-safe description of one tested config for the management panel.
+
+    Credentials (uuid/password/keys) are deliberately left out: the panel only
+    needs enough to recognise and blacklist a config by its tag.
+    """
+    link = result.link
+    return {
+        "tag": link.tag,
+        "scheme": link.scheme,
+        "server": link.server,
+        "port": link.port,
+        "transport": link.transport,
+        "tls": bool(link.tls),
+        "latency_ms": round(float(result.latency_ms), 1)
+        if result.latency_ms is not None else None,
+        "rescued": "-cf-" in link.tag,
+        "country": getattr(result, "country", "") or "",
+        "colo": getattr(result, "colo", "") or "",
+        "region": getattr(result, "region", "") or geo.region_for(
+            getattr(result, "country", "")),
+    }
+
+
+async def run_cycle(
+    *,
+    sources: list[dict],
+    binary: str,
+    config_path: str,
+    test_url: str,
+    max_proxies: int = 20,
+    max_test: int = 400,
+    concurrency: int = 24,
+    timeout_s: float = 8.0,
+    socks_port: int = 1080,
+    http_port: int = 8080,
+    xray_binary: str | None = None,
+    xray_config_path: str | None = None,
+    xray_socks_port: int | None = None,
+    blacklist: set[str] | None = None,
+    cf_rescue: bool = False,
+    cf_probe_count: int = 48,
+    cf_keep: int = 6,
+    max_rescue: int = 40,
+    cf_clean_ips: list | None = None,
+    test_memory: dict | None = None,
+    retest_ok_minutes: int = 180,
+) -> CycleResult:
+    result = CycleResult()
+    blacklist = set(blacklist or ())
+
+    fetch = await subscription.fetch_all(sources)
+    result.sources_ok = len(fetch.ok_sources)
+    result.sources_failed = len(fetch.sources) - result.sources_ok
+    result.source_reports = [
+        {"name": s.name, "url": s.url, "ok": not s.error,
+         "links": s.links, "error": s.error[:200]}
+        for s in fetch.sources
+    ]
+
+    links, problems = parse_many(fetch.text)
+    result.problems = problems[:20]
+    result.links = len(links)
+    result.blacklisted = sum(1 for link in links if link.tag in blacklist)
+    # Carried to the local-agent candidate store (not exposed in status).
+    result.harvest = [
+        {"tag": link.tag, "raw": link.raw}
+        for link in links if link.raw
+    ][:4000]
+    logger.info("fetched %d unique links (%d parse problems, %d blacklisted)",
+                len(links), len(problems), result.blacklisted)
+
+    if not links:
+        logger.error("no usable links this cycle; keeping the previous config")
+        return result
+
+    # Persistent server-side test memory: dead tags are never retested, good
+    # ones are reused from cache until their TTL expires, and only unseen or
+    # expired links consume the per-cycle test budget.
+    links_by_tag = {link.tag: link for link in links}
+    memory = test_memory if isinstance(test_memory, dict) else {}
+    now_epoch = time.time()
+    iso_now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    dead_tags = {
+        tag for tag, rec in memory.items()
+        if isinstance(rec, dict) and rec.get("status") == "dead"
+    }
+    ok_records = {
+        tag: rec for tag, rec in memory.items()
+        if isinstance(rec, dict) and rec.get("status") == "ok"
+    }
+    result.skipped_dead = sum(1 for link in links if link.tag in dead_tags)
+    cached_results: list[TestResult] = []
+    due_links = []
+    cached_tags: set[str] = set()
+    due_tags: set[str] = set()
+    for tag, rec in ok_records.items():
+        if tag in blacklist:
+            continue
+        link = links_by_tag.get(tag)
+        if link is None:
+            raw = rec.get("raw") or ""
+            if not raw:
+                continue
+            try:
+                parsed = parse_link(raw)
+            except Exception:                  # noqa: BLE001 — stale/corrupt memory entry
+                continue
+            link = replace(parsed, tag=tag, raw=raw) if parsed.tag != tag else parsed
+        tested_epoch = float(rec.get("epoch") or rec.get("tested_epoch") or 0)
+        if now_epoch - tested_epoch >= max(1, int(retest_ok_minutes)) * 60:
+            due_tags.add(tag)
+            due_links.append(link)
+        else:
+            cached_tags.add(tag)
+            cached_results.append(TestResult(
+                link, True, rec.get("latency_ms"),
+                country=str(rec.get("country") or ""),
+                colo=str(rec.get("colo") or ""),
+                region=str(rec.get("region") or geo.region_for(rec.get("country"))),
+            ))
+    result.cached_ok = len(cached_results)
+    if dead_tags or cached_results or due_tags:
+        logger.info(
+            "test memory: %d dead skipped, %d cached-ok kept, %d due for revalidation",
+            result.skipped_dead, len(cached_results), len(due_links))
+
+    # Cheap first cut so a huge harvest does not mean a huge process count.
+    budget = max(0, int(max_test))
+    if len(due_links) > budget:
+        due_links = due_links[:budget]
+    fresh_budget = max(0, budget - len(due_links))
+    exclude = set(blacklist) | dead_tags | cached_tags | due_tags
+    fresh = sample_fairly(fetch, fresh_budget, exclude=exclude) if fresh_budget else []
+    candidates = due_links + fresh
+    if due_links:
+        logger.info("revalidating %d cached config(s); %d new candidate(s)",
+                    len(due_links), len(fresh))
+    if not candidates and not cached_results:
+        logger.error("no candidates left after memory filtering; keeping the previous config")
+        return result
+    results = await test_many(
+        candidates, binary=binary, test_url=test_url,
+        concurrency=concurrency, timeout_s=timeout_s,
+        xray_binary=xray_binary,
+    ) if candidates else []
+
+    if cf_rescue:
+        failed_cf = [
+            r for r in results
+            if not r.ok and not r.error.startswith("blocked target")
+            and cloudflare.is_cf_fronted(r.link)
+        ]
+        if failed_cf:
+            discovered: list[dict] = []
+            try:
+                discovered = await cloudflare.discover_clean_ips(
+                    probe_count=cf_probe_count, keep=cf_keep,
+                    concurrency=max(1, min(16, int(concurrency))),
+                )
+            except Exception:                  # noqa: BLE001 — rescue is best-effort
+                logger.exception("cloudflare clean-IP discovery failed")
+            clean = discovered or [
+                entry if isinstance(entry, dict) else {"ip": str(entry)}
+                for entry in (cf_clean_ips or [])
+            ]
+            result.cf_ips = clean
+            ips = [entry.get("ip") for entry in clean if entry.get("ip")]
+            if ips:
+                variants = []
+                for index, failed in enumerate(failed_cf[:max(0, int(max_rescue))]):
+                    variant = cloudflare.make_cf_link(failed.link, ips[index % len(ips)])
+                    if variant.tag not in blacklist:
+                        variants.append(variant)
+                if variants:
+                    rescue_results = await test_many(
+                        variants, binary=binary, test_url=test_url,
+                        concurrency=concurrency, timeout_s=timeout_s,
+                        xray_binary=xray_binary,
+                    )
+                    result.rescue_tested = len(rescue_results)
+                    result.rescued = sum(1 for r in rescue_results if r.ok)
+                    results.extend(rescue_results)
+                    results.sort(key=lambda r: (
+                        not r.ok,
+                        r.latency_ms if r.latency_ms is not None else 1e9,
+                    ))
+                    logger.info(
+                        "cloudflare rescue: %d/%d failed CF configs recovered via %s",
+                        result.rescued, len(rescue_results),
+                        ", ".join(ips[:3]),
+                    )
+    result.tested = len(results)
+
+    # Record every real test outcome for the persistent memory. A failed tag
+    # is final for the server (it will not be retried or listed again).
+    updates: list[dict] = []
+    for r in results:
+        rec: dict = {
+            "tag": r.tag,
+            "status": "ok" if r.ok else "dead",
+            "latency_ms": round(float(r.latency_ms), 1)
+            if (r.ok and r.latency_ms is not None) else None,
+            "epoch": now_epoch,
+            "tested_at": iso_now,
+            "error": "" if r.ok else (r.error or "")[:160],
+        }
+        if r.ok:
+            rec["raw"] = r.link.raw
+            rec["country"] = r.country or ""
+            rec["colo"] = r.colo or ""
+            rec["region"] = r.region or geo.region_for(r.country)
+        updates.append(rec)
+    result.server_updates = updates
+    result.new_dead = sum(1 for u in updates if u["status"] == "dead")
+
+    if not results and cached_results:
+        result.working = min(len(cached_results), max_proxies)
+        logger.info("nothing new needed testing; %d cached config(s) stay active",
+                    result.working)
+        return result
+
+    combined_by_tag: dict[str, TestResult] = {}
+    for r in (*results, *cached_results):
+        combined_by_tag[r.tag] = r
+    combined = list(combined_by_tag.values())
+    combined.sort(key=lambda r: (
+        not r.ok,
+        r.latency_ms if r.latency_ms is not None else 1e9,
+    ))
+    healthy = working(combined, max_proxies)
+    result.working = len(healthy)
+    logger.info("%d working (%d active tests: %d new failure(s), %d cached-ok out of %d results)",
+                len(healthy), len(results), result.new_dead,
+                len(cached_results), len(combined))
+
+    if not healthy:
+        logger.error("nothing passed this cycle; keeping the previous config")
+        return result
+
+    # Each core takes only the configs it can actually carry. Filtering through
+    # the real renderer (not just `can_render`) means one unsupported transport
+    # cannot fail the whole Xray config and cost every other Xray config too.
+    singbox_results = [r for r in healthy if _renderable_singbox(r.link)]
+    xray_results = [r for r in healthy if _renderable_xray(r.link)]
+    singbox_links = [r.link for r in singbox_results]
+    xray_links = [r.link for r in xray_results]
+    result.singbox_meta = [_pool_meta(r) for r in singbox_results]
+    result.xray_meta = [_pool_meta(r) for r in xray_results]
+    result.pool_raw = {
+        r.link.tag: r.link.raw
+        for r in (*singbox_results, *xray_results)
+        if r.link.raw
+    }
+
+    if xray_binary and xray_config_path:
+        result.xray_written = _publish_xray(
+            xray_links, xray_binary, xray_config_path, xray_socks_port,
+            test_url=test_url,
+        )
+        if not result.xray_written:
+            result.xray_meta = []
+
+    if not singbox_links and not result.xray_written:
+        logger.error("no config any core could carry; keeping the previous config")
+        return result
+
+    new_config = config_builder.build(
+        singbox_links,
+        socks_port=socks_port, http_port=http_port, test_url=test_url,
+        xray_socks_port=xray_socks_port if result.xray_written else None,
+    )
+
+    # Write to a sibling path, let sing-box judge it, and only then swap.
+    staged = staged_name(config_path)
+    config_builder.write_atomic(new_config, staged)
+    ok, why = config_builder.validate(binary, staged)
+    if not ok:
+        logger.error("sing-box rejected the built config: %s", why)
+        _unlink(staged)
+        return result
+
+    os.replace(staged, config_path)
+    result.written = True
+    logger.info("published a sing-box config with %d configs", len(singbox_links))
+    return result
+
+
+def sample_fairly(fetch, max_test: int, exclude: set[str] | None = None) -> list:
+    """`max_test` candidates, shared out between sources instead of sliced off
+    the front of the concatenated harvest.
+
+    Slicing is what the first version did, and it quietly starved every source
+    but one: with a 490-link source listed first and a 920-link source second,
+    a 400-item cut tested only the first source plus one link of the second.
+    The pool came out 100% shadowsocks while 920 vless links were never even
+    tried — and the day the first source changed format, the pool would empty.
+
+    Proportional by source size, so a bigger source still gets more, plus a
+    guaranteed floor so a small source is never entirely excluded.
+    `exclude` is the panel's blacklist (by config tag).
+    """
+    exclude = set(exclude or ())
+    # Deduplicate across sources: the same link offered by two subscriptions is
+    # one test, not two, and spending a slot on a repeat is a slot the harvest
+    # never gets. `parse_many` only dedupes within a single body.
+    by_source: list[list] = []
+    seen: set[str] = set()
+    for text in fetch.texts:
+        links, _ = parse_many(text)
+        unique = [link for link in links
+                  if link.tag not in seen and link.tag not in exclude]
+        seen.update(link.tag for link in unique)
+        if unique:
+            by_source.append(unique)
+
+    if not by_source:
+        return []
+
+    total = sum(len(group) for group in by_source)
+    if total <= max_test:
+        return [link for group in by_source for link in group]
+
+    floor = max(1, min(10, max_test // (len(by_source) * 4)))
+    quota = {i: max(floor, int(max_test * len(g) / total))
+             for i, g in enumerate(by_source)}
+
+    # Proportional quotas overshoot once floored, and integer division leaves
+    # the budget a slot or two short. Trim from the largest, then top up from
+    # whichever groups still have untaken links.
+    while sum(quota.values()) > max_test:
+        i = max(quota, key=lambda k: quota[k])
+        if quota[i] <= floor:
+            break
+        quota[i] -= 1
+    for i in range(len(by_source)):
+        if sum(quota.values()) >= max_test:
+            break
+        if quota[i] < len(by_source[i]):
+            quota[i] += 1
+
+    picked: list = []
+    for i, group in enumerate(by_source):
+        picked.extend(_spread(group, quota[i]))
+
+    logger.info("testing %d links shared across %d sources (%s)",
+                len(picked), len(by_source),
+                ", ".join("%d/%d" % (quota[i], len(g))
+                          for i, g in enumerate(by_source)))
+    return picked[:max_test]
+
+
+def _spread(group: list, count: int) -> list:
+    """`count` links taken evenly through the source, not from its front.
+
+    Feeds are usually grouped by protocol or by provider, so a prefix is a
+    biased sample: the tail of a source can be a whole transport the front has
+    none of.
+    """
+    if count <= 0:
+        return []
+    if count >= len(group):
+        return list(group)
+    step = len(group) / count
+    return [group[min(len(group) - 1, int(i * step))] for i in range(count)]
+
+
+def _renderable_singbox(link) -> bool:
+    try:
+        link.to_singbox()
+    except Exception:                       # noqa: BLE001 — any refusal disqualifies
+        return False
+    return True
+
+
+def _renderable_xray(link) -> bool:
+    if not xray_builder.can_render(link):
+        return False
+    try:
+        xray_builder.to_xray(link)
+    except Exception:                       # noqa: BLE001 — one bad link must not poison the pool
+        return False
+    return True
+
+
+def _publish_xray(links, binary: str, path: str, socks_port: int | None, *,
+                  test_url: str) -> bool:
+    """Stage, validate, swap — the same order, for the other core."""
+    if socks_port is None or not links:
+        return False
+
+    try:
+        config = xray_builder.build(links, socks_port=socks_port, test_url=test_url)
+    except LinkError as exc:
+        logger.error("xray could not render this pool: %s", exc)
+        return False
+    staged = staged_name(path)
+    xray_builder.write_atomic(config, staged)
+    ok, why = config_builder.validate_xray(binary, staged)
+    if not ok:
+        logger.error("xray rejected the built config: %s", why)
+        _unlink(staged)
+        return False
+
+    os.replace(staged, path)
+    logger.info("published an xray config with %d configs", len(links))
+    return True
+
+
+def staged_name(path: str) -> str:
+    """A sibling path that still ends in `.json`.
+
+    Xray picks the config format from the file extension and refuses anything
+    it does not recognise, so a staged file called `xray.json.staged` is
+    rejected as "failed to get format" even when its contents are perfect.
+    """
+    stem = path[:-len(".json")] if path.endswith(".json") else path
+    return stem + ".staged.json"
+
+
+def _unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass

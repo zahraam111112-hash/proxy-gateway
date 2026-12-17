@@ -1,0 +1,76 @@
+# One container on this host, reachable by name from its neighbours.
+#
+# The proxy ports are NOT published to the host interface: the gateway exists
+# to be used by other containers on the network below, and a proxy exposed on
+# 0.0.0.0 is an open relay the moment the firewall is misread.
+#
+# The management panel IS published, but only on host loopback (127.0.0.1)
+# and protected by HTTP Basic Auth. Reach it through an SSH tunnel:
+#   ssh -N -L 8790:127.0.0.1:8790 <your-host>
+#   open http://127.0.0.1:8790/
+#
+#   docker compose -p proxy-gateway up -d --build
+#
+# A consumer joins the network and sets:
+#   HTTP_PROXY=http://proxy-gateway:8080
+#   ALL_PROXY=socks5h://proxy-gateway:1080
+
+services:
+  proxy-gateway:
+    build:
+      context: .
+      args:
+        SINGBOX_VERSION: "1.14.9"
+        XRAY_VERSION: "26.11.9"
+    container_name: proxy-gateway
+    restart: unless-stopped
+    init: true
+
+    volumes:
+      - proxgate-state:/var/lib/proxgate
+
+    networks:
+      - egress
+
+    ports:
+      - "127.0.0.1:${PROXGATE_PANEL_HOST_PORT:-8790}:8787"
+
+    environment:
+      PROXGATE_PANEL_USER: ${PROXGATE_PANEL_USER:-admin}
+      PROXGATE_PANEL_PASSWORD: ${PROXGATE_PANEL_PASSWORD:-}
+      PROXGATE_PANEL_PORT: "8787"
+      PROXGATE_PANEL_HOST: "0.0.0.0"
+      PROXGATE_DEFAULT_CONFIG: "/app/sources.yaml"
+      PROXGATE_PROBE_TOKEN: ${PROXGATE_PROBE_TOKEN:-}
+      PROXGATE_PUBLIC_URL: ${PROXGATE_PUBLIC_URL:-}
+
+    # Batched test cores + stdlib probe keep the measured cycle around 12 s CPU
+    # and a ~120 MiB memory peak; these caps leave headroom without letting a
+    # bad harvest disturb the shared host.
+    mem_limit: 256m
+    cpus: 1.0
+    pids_limit: 160
+    stop_grace_period: 20s
+
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=128m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  egress:
+    name: proxy-gateway-net
+    driver: bridge
+
+volumes:
+  proxgate-state:
+    name: proxy-gateway-state

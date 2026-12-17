@@ -1,0 +1,709 @@
+"""Management panel: auth, API, config editing, blacklist and HTML."""
+import base64
+import json
+
+import httpx
+import pytest
+
+from proxgate import __main__ as main
+from proxgate import panel
+from proxgate.collector import CycleResult
+from proxgate.store import Store
+
+
+class FakeCore:
+    def __init__(self, path):
+        self.binary = "fake-core"
+        self.config_path = str(path)
+        self.proc = None
+
+    def running(self):
+        return True
+
+
+@pytest.fixture
+def panel_env(tmp_path):
+    config_path = tmp_path / "sources.yaml"
+    main.write_config(config_path, {
+        "sources": [{"name": "s1", "url": "https://example.com/sub.txt"}],
+        "config_path": str(tmp_path / "singbox.json"),
+        "xray_config_path": str(tmp_path / "xray.json"),
+        "max_test": 50,
+        "max_proxies": 5,
+        "concurrency": 4,
+        "timeout_s": 3.0,
+        "refresh_minutes": 10,
+    })
+    store = Store(str(tmp_path / "status.json"))
+    result = CycleResult(
+        sources_ok=1, sources_failed=0, links=10, tested=5, working=2,
+        written=True, xray_written=True,
+        source_reports=[{"name": "s1", "url": "https://example.com/sub.txt",
+                         "ok": True, "links": 10, "error": ""}],
+        singbox_meta=[{"tag": "ss-1", "scheme": "ss", "server": "1.1.1.1",
+                       "port": 8388, "transport": "tcp", "tls": False, "latency_ms": 120,
+                       "country": "DE", "region": "europe"}],
+        xray_meta=[{"tag": "vless-2", "scheme": "vless", "server": "2.2.2.2",
+                    "port": 443, "transport": "xhttp", "tls": True, "latency_ms": 80}],
+        cf_ips=[{"ip": "104.19.192.190", "port": 443, "colo": "ORD", "latency_ms": 150.0}],
+        harvest=[
+            {"tag": "ss-1", "raw": "ss://YWVzLTI1Ni1nY206cGFzcw==@5.6.7.8:8388#local"},
+            {"tag": "vless-2", "raw": "vless://u@1.2.3.4:443?security=tls&sni=a.com&type=ws#extra"},
+        ],
+        pool_raw={"ss-1": "ss://YWVzLTI1Ni1nY206cGFzcw==@5.6.7.8:8388#local"},
+    )
+    store.record_cycle(result, started_at="2026-12-17T00:00:00+00:00",
+                       duration_s=2.5, swap_ok=True, xray_swap_ok=True)
+    refreshed = []
+    controller = panel.PanelController(
+        config_path=str(config_path),
+        store=store,
+        singbox=FakeCore(tmp_path / "singbox.json"),
+        xray=FakeCore(tmp_path / "xray.json"),
+        loop=None,
+        started_at=__import__("time").time() - 10,
+        refresh_cb=lambda: refreshed.append(True),
+        restart_cb=None,
+        read_config=main.read_config,
+        write_config=main.write_config,
+        validate_config=main.validate_config,
+        health_hint_cb=lambda _s: None,
+        initial_settings=main.read_config(str(config_path)),
+        probe_token="tok-test-123",
+        public_url="https://example.test/proxgate",
+    )
+    controller.refreshed = refreshed
+    server = panel.start_panel(controller, host="127.0.0.1", port=0,
+                               username="admin", password="s3cret",
+                               probe_token="tok-test-123")
+    base = "http://127.0.0.1:%d" % server.server_address[1]
+    try:
+        yield controller, base, config_path, store, refreshed
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _auth(user="admin", password="s3cret"):
+    token = base64.b64encode(("%s:%s" % (user, password)).encode()).decode()
+    return {"Authorization": "Basic " + token}
+
+
+def test_panel_requires_auth(panel_env):
+    _, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        assert client.get("/api/status").status_code == 401
+        assert client.get("/api/status", headers=_auth(password="wrong")).status_code == 401
+        assert client.get("/api/status", headers=_auth(user="bob")).status_code == 401
+        assert client.get("/", headers=_auth()).status_code == 200
+        res = client.get("/api/status", headers=_auth())
+        assert res.status_code == 200
+
+
+def test_panel_html_is_served_with_security_headers(panel_env):
+    _, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        res = client.get("/", headers=_auth())
+    assert res.status_code == 200
+    assert "پنل مدیریت Proxy Gateway" in res.text
+    assert "X-Frame-Options" in res.headers
+    assert res.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_status_exposes_pool_sources_and_cores(panel_env):
+    _, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        data = client.get("/api/status", headers=_auth()).json()
+    assert data["ok"] is True
+    assert data["pool"]["singbox"][0]["tag"] == "ss-1"
+    assert data["pool"]["xray"][0]["tag"] == "vless-2"
+    assert data["cores"]["singbox"]["running"] is True
+    assert data["sources"][0]["name"] == "s1"
+    assert data["sources"][0]["ok"] is True
+    assert data["last_cycle"]["working"] == 2
+    assert data["blacklist"] == []
+    assert data["cf_ips"][0]["ip"] == "104.19.192.190"
+    assert data["pool"]["singbox"][0]["country"] == "DE"
+    assert data["pool"]["singbox"][0]["region"] == "europe"
+    assert data["region_summary"]["europe"] == 1
+    assert "server_memory" in data and "dead" in data["server_memory"]
+
+
+def test_post_requires_custom_header(panel_env):
+    _, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        res = client.post("/api/refresh", headers=_auth())
+    assert res.status_code == 403
+
+
+def test_refresh_calls_callback(panel_env):
+    _, base, _, _, refreshed = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        res = client.post("/api/refresh", headers=headers)
+    assert res.status_code == 200
+    assert res.json()["ok"] is True
+    assert refreshed == [True]
+
+
+def test_config_get_and_save_validates_and_writes(panel_env):
+    _, base, config_path, _, _ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        conf = client.get("/api/config", headers=_auth()).json()["config"]
+        assert conf["max_test"] == 50
+        conf["max_test"] = 77
+        conf["sources"].append({"name": "s2", "url": "https://example.com/b.txt"})
+        res = client.post("/api/config", headers=headers, content=json.dumps(conf))
+        assert res.status_code == 200
+        saved = res.json()["config"]
+        assert saved["max_test"] == 77
+        assert len(saved["sources"]) == 2
+        assert main.read_config(str(config_path))["max_test"] == 77
+
+        bad = dict(conf, sources=[])
+        res_bad = client.post("/api/config", headers=headers, content=json.dumps(bad))
+        assert res_bad.status_code == 400
+        assert "error" in res_bad.json()
+
+
+def test_blacklist_and_unblacklist_roundtrip(panel_env):
+    _, base, _, store, _ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        res = client.post("/api/blacklist", headers=headers,
+                          content=json.dumps({"tag": "ss-1", "label": "ss 1.1.1.1"}))
+        assert res.status_code == 200
+        assert store.blacklist_tags() == {"ss-1"}
+        st = client.get("/api/status", headers=_auth()).json()
+        assert "ss-1" in st["blacklist_tags"]
+        res = client.post("/api/unblacklist", headers=headers,
+                          content=json.dumps({"tag": "ss-1"}))
+        assert res.status_code == 200
+        assert store.blacklist_tags() == set()
+        res_missing = client.post("/api/blacklist", headers=headers, content="{}")
+        assert res_missing.status_code == 400
+
+
+def test_logs_endpoint_returns_ring_lines(panel_env):
+    _, base, *_ = panel_env
+    import logging
+    logging.getLogger("proxgate.test").info("hello-panel-log")
+    with httpx.Client(base_url=base) as client:
+        res = client.get("/api/logs?lines=50", headers=_auth())
+    assert res.status_code == 200
+    assert res.json()["ok"] is True
+
+
+def test_local_candidates_results_and_export(panel_env):
+    _, base, *_ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        res = client.get("/api/local/candidates?limit=10", headers=_auth())
+        assert res.status_code == 200
+        data = res.json()
+        assert data["ok"] is True
+        tags = [c["tag"] for c in data["candidates"]]
+        assert tags[0] == "ss-1"                     # server pool first
+        assert "vless-2" in tags
+        ss_cand = next(c for c in data["candidates"] if c["tag"] == "ss-1")
+        assert ss_cand["in_server_pool"] is True
+        assert isinstance(ss_cand["profile"], dict)
+        assert ss_cand["profile"]["type"] == "shadowsocks"
+
+        report = {
+            "client": "test-laptop",
+            "results": [
+                {"tag": "ss-1", "ok": True, "latency_ms": 55.0, "speed_mbps": 2.5,
+                 "speed_bytes": 1000000, "speed_ok": True, "connected": True, "fast": True,
+                 "google_ok": True, "gemini_ok": False, "country": "US",
+                 "server": "5.6.7.8", "port": 8388, "scheme": "ss"},
+                {"tag": "vless-2", "ok": False, "latency_ms": None, "error": "timeout",
+                 "connected": False, "fast": False, "google_ok": None, "gemini_ok": None,
+                 "server": "1.2.3.4", "port": 443, "scheme": "vless"},
+            ],
+        }
+        res = client.post("/api/local/results", headers=headers, content=json.dumps(report))
+        assert res.status_code == 200
+        assert res.json()["ok"] is True and res.json()["last_run"]["ok"] == 1
+
+        view = client.get("/api/local/results", headers=_auth()).json()
+        assert view["summary"] == {"tested": 2, "ok": 1, "failed": 1,
+                                   "connected": 1, "fast": 1, "google": 1, "gemini": 0,
+                                   "clean_ip": 0, "sni_blocked": 0, "sni_ok": 0,
+                                   "cf_variant": 0,
+                                   "regions": {"north-america": 1},
+                                   "countries": {"US": 1}}
+        assert view["results"][0]["tag"] == "ss-1"   # working first
+        assert view["results"][0]["ok"] is True
+        assert view["results"][0]["speed_mbps"] == 2.5
+        assert view["results"][0]["connected"] is True
+        assert view["results"][0]["gemini_ok"] is False
+
+        plain = client.get("/api/local/export?format=plain", headers=_auth()).json()
+        assert plain["count"] == 1
+        assert "YWVzLTI1Ni1nY206cGFzcw==" in plain["content"]
+        b64 = client.get("/api/local/export?format=base64", headers=_auth()).json()
+        import base64 as _b64
+        assert _b64.b64decode(b64["content"]).decode() == plain["content"]
+
+        google = client.get("/api/local/export?format=plain&category=google", headers=_auth()).json()
+        assert google["count"] == 1
+        gemini = client.get("/api/local/export?format=plain&category=gemini", headers=_auth()).json()
+        assert gemini["count"] == 0
+        fast = client.get("/api/local/export?format=plain&category=fast", headers=_auth()).json()
+        assert fast["count"] == 1
+
+        bad = client.get("/api/local/export?format=xml", headers=_auth())
+        assert bad.status_code == 400
+        bad_cat = client.get("/api/local/export?format=plain&category=nope", headers=_auth())
+        assert bad_cat.status_code == 400
+
+        agent = client.get("/api/local/agent", headers=_auth())
+        assert agent.status_code == 200
+        assert "def main" in agent.text
+        assert "attachment" in agent.headers["Content-Disposition"]
+
+        bad_bin = client.get("/api/local/binary?core=sing-box&os=plan9&arch=amd64", headers=_auth())
+        assert bad_bin.status_code == 400
+        bad_core = client.get("/api/local/binary?core=curl&os=linux&arch=amd64", headers=_auth())
+        assert bad_core.status_code == 400
+
+
+def test_local_candidates_generate_clean_ip_variants_and_sni_outputs(panel_env):
+    controller, base, _config_path, store, _ = panel_env
+    cf_raw = ("vless://uuid-1@104.16.0.5:443?security=tls&sni=w.demo.workers.dev"
+              "&type=ws&host=w.demo.workers.dev&path=%2Fws#worker")
+    cf_tag = "vless-worker-base"
+    store.save_candidates([{"tag": cf_tag, "raw": cf_raw}])
+    store.set_cf_ips([
+        {"ip": "104.19.192.190", "colo": "ORD", "latency_ms": 120.0},
+        {"ip": "104.20.1.2", "colo": "PIT", "latency_ms": 140.0},
+    ])
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        data = client.get("/api/local/candidates?limit=50&force=1", headers=_auth()).json()
+        assert data["cf_ips"][0]["ip"] == "104.19.192.190"
+        assert data["clean_ip_variants"] >= 2
+        variants = [c for c in data["candidates"] if c.get("cf_variant")]
+        base_cand = next(c for c in data["candidates"] if c["tag"] == cf_tag)
+        assert base_cand["cf_fronted"] is True
+        assert base_cand["sni"] == "w.demo.workers.dev"
+        assert variants and variants[0]["server"] == "104.19.192.190"
+        assert variants[0]["clean_ip"] == "104.19.192.190"
+        assert variants[0]["variant_of"] == cf_tag
+        assert "w.demo.workers.dev" in variants[0]["raw"]
+        assert "104.19.192.190" in variants[0]["raw"]
+        variant_tag = variants[0]["tag"]
+
+        report = {
+            "client": "sni-laptop", "network": "wifi",
+            "results": [
+                {"tag": cf_tag, "ok": False, "connected": False, "server": "104.16.0.5",
+                 "port": 443, "scheme": "vless", "cf_fronted": True, "cf_variant": False,
+                 "sni": "w.demo.workers.dev", "host": "w.demo.workers.dev",
+                 "sni_ok": False, "sni_blocked": True, "sni_status": "blocked",
+                 "sni_error": "connection reset"},
+                {"tag": variant_tag, "ok": True, "connected": True, "fast": True,
+                 "speed_mbps": 5.0, "server": "104.19.192.190", "port": 443,
+                 "scheme": "vless", "cf_fronted": True, "cf_variant": True,
+                 "variant_of": cf_tag, "clean_ip": "104.19.192.190",
+                 "sni": "w.demo.workers.dev", "sni_ok": True, "sni_blocked": False,
+                 "sni_status": "ok"},
+            ],
+        }
+        res = client.post("/api/local/results", headers=headers, content=json.dumps(report))
+        assert res.status_code == 200
+        view = client.get("/api/local/results?client=sni-laptop&network=wifi",
+                          headers=_auth()).json()
+        assert view["summary"]["clean_ip"] == 1
+        assert view["summary"]["sni_blocked"] == 1
+        assert view["summary"]["cf_variant"] == 1
+        by_tag = {r["tag"]: r for r in view["results"]}
+        assert by_tag[cf_tag]["sni_blocked"] is True
+        assert by_tag[variant_tag]["clean_ip"] == "104.19.192.190"
+
+        clean = client.get("/api/local/export?format=plain&category=clean_ip",
+                           headers=_auth()).json()
+        assert clean["count"] == 1
+        assert "104.19.192.190" in clean["content"]
+        assert "w.demo.workers.dev" in clean["content"]
+
+
+def test_local_results_post_requires_auth_and_header(panel_env):
+    _, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        assert client.post("/api/local/results", content="{}").status_code == 401
+        res = client.post("/api/local/results", headers=_auth(), content="{}")
+        assert res.status_code == 403
+
+
+def test_local_candidates_parse_cache_avoids_reparsing(panel_env, monkeypatch):
+    controller, base, *_ = panel_env
+    from proxgate import panel as panel_module
+    original = panel_module.parse_link
+    calls = []
+
+    def counted(raw):
+        calls.append(raw)
+        return original(raw)
+
+    monkeypatch.setattr(panel_module, "parse_link", counted)
+    first = controller.local_candidates(limit=10)
+    count_after_first = len(calls)
+    second = controller.local_candidates(limit=10)
+    assert count_after_first > 0
+    assert len(calls) == count_after_first
+    assert [c["tag"] for c in first["candidates"]] == [c["tag"] for c in second["candidates"]]
+
+
+def test_local_candidates_use_per_client_memory_and_region_export(panel_env):
+    _, base, *_ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        report = {
+            "client": "mem-user",
+            "results": [
+                {"tag": "ss-1", "ok": True, "latency_ms": 40.0, "speed_mbps": 3.0,
+                 "speed_ok": True, "connected": True, "fast": True,
+                 "google_ok": True, "gemini_ok": False, "country": "de",
+                 "server": "5.6.7.8", "port": 8388, "scheme": "ss"},
+                {"tag": "vless-2", "ok": False, "connected": False,
+                 "error": "timeout", "server": "1.2.3.4", "port": 443,
+                 "scheme": "vless"},
+            ],
+        }
+        assert client.post("/api/local/results", headers=headers, content=json.dumps(report)).status_code == 200
+        # This client already tested both candidates: one cached-good, one dead.
+        filtered = client.get("/api/local/candidates?limit=10&client=mem-user", headers=_auth()).json()
+        assert filtered["total"] == 0
+        assert filtered["skipped_client_dead"] == 1
+        assert filtered["skipped_client_cached"] == 1
+        # Another user still gets them.
+        other = client.get("/api/local/candidates?limit=10&client=other-user", headers=_auth()).json()
+        assert other["total"] == 2
+        # Explicit force retests the selection.
+        forced = client.get("/api/local/candidates?limit=10&client=mem-user&force=1", headers=_auth()).json()
+        assert forced["total"] == 2
+
+        view = client.get("/api/local/results?client=mem-user", headers=_auth()).json()
+        assert view["summary"]["regions"] == {"europe": 1}
+        assert view["summary"]["countries"] == {"DE": 1}
+        result_entry = next(r for r in view["results"] if r["tag"] == "ss-1")
+        assert result_entry["region"] == "europe" and result_entry["country"] == "DE"
+
+        euro = client.get("/api/local/export?format=plain&category=connected&region=europe&client=mem-user",
+                          headers=_auth()).json()
+        assert euro["count"] == 1
+        asia = client.get("/api/local/export?format=plain&category=connected&region=asia&client=mem-user",
+                          headers=_auth()).json()
+        assert asia["count"] == 0
+        by_country = client.get("/api/local/export?format=base64&category=connected&country=DE&client=mem-user",
+                                headers=_auth()).json()
+        assert by_country["count"] == 1
+        bad_region = client.get("/api/local/export?category=connected&region=mars", headers=_auth())
+        assert bad_region.status_code == 400
+
+
+def test_probe_token_allows_only_local_endpoints(panel_env):
+    _, base, *_ = panel_env
+    token_headers = {"X-Probe-Token": "tok-test-123"}
+    with httpx.Client(base_url=base) as client:
+        # admin-only endpoints stay closed to the probe token
+        assert client.get("/api/status", headers=token_headers).status_code == 401
+        assert client.get("/api/config", headers=token_headers).status_code == 401
+        assert client.get("/api/local/candidates?limit=5", headers=token_headers).status_code == 200
+        assert client.get("/api/local/results", headers=token_headers).status_code == 200
+        assert client.get("/api/local/export?format=plain&category=connected",
+                          headers=token_headers).status_code == 200
+        assert client.get("/api/local/candidates?limit=5",
+                          headers={"X-Probe-Token": "wrong"}).status_code == 401
+        assert client.post("/api/local/results", headers=token_headers, content="{}").status_code == 403
+        res = client.post(
+            "/api/local/results",
+            headers={**token_headers, "X-Requested-With": "proxgate-panel"},
+            content=json.dumps({"client": "tok-client", "results": [
+                {"tag": "ss-1", "ok": True, "connected": True, "speed_mbps": 1.5}]}),
+        )
+        assert res.status_code == 200
+        assert res.json()["client"] == "tok-client"
+        # admin Basic auth still works on local endpoints too
+        assert client.get("/api/local/results", headers=_auth()).status_code == 200
+
+
+def test_public_local_client_page_and_gui_download(panel_env):
+    import os
+    controller, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        page = client.get("/local-client/")
+        assert page.status_code == 200
+        assert "ProxGateLocal.exe" in page.text
+        assert "ProxGateLocal-Setup.exe" in page.text
+        assert "ProxGateLocal-Portable.zip" in page.text
+        assert "/local-client/local_probe.py" in page.text
+        agent = client.get("/local-client/local_probe.py")
+        assert agent.status_code == 200 and "def main" in agent.text
+        assert client.get("/local-client/ProxGateLocal.exe").status_code == 404
+        assert client.get("/local-client/ProxGateLocal-Setup.exe").status_code == 404
+        assert client.get("/local-client/ProxGateLocal-Portable.zip").status_code == 404
+        assert client.get("/api/local/gui", headers=_auth()).status_code == 404
+        bin_dir = os.path.join(os.path.dirname(controller.store.path), "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        fake = os.path.join(bin_dir, "ProxGateLocal.exe")
+        with open(fake, "wb") as handle:
+            handle.write(b"MZ" + b"\0" * (1024 * 1024 + 10))
+        setup = os.path.join(bin_dir, "ProxGateLocal-Setup.exe")
+        with open(setup, "wb") as handle:
+            handle.write(b"MZ" + b"\0" * (1024 * 1024 + 20))
+        portable = os.path.join(bin_dir, "ProxGateLocal-Portable.zip")
+        with open(portable, "wb") as handle:
+            handle.write(b"PK" + b"\0" * (512 * 1024 + 10))
+        res = client.get("/local-client/ProxGateLocal.exe")
+        assert res.status_code == 200
+        assert "ProxGateLocal.exe" in res.headers.get("Content-Disposition", "")
+        res_setup = client.get("/local-client/ProxGateLocal-Setup.exe")
+        assert res_setup.status_code == 200
+        assert "ProxGateLocal-Setup.exe" in res_setup.headers.get("Content-Disposition", "")
+        res_zip = client.get("/local-client/ProxGateLocal-Portable.zip")
+        assert res_zip.status_code == 200
+        assert res_zip.headers["Content-Type"] == "application/zip"
+        assert client.get("/local-client/not-allowed.exe").status_code == 404
+        assert client.get("/api/local/setup", headers=_auth()).status_code == 200
+        assert client.get("/api/local/portable", headers=_auth()).status_code == 200
+        assert client.get("/api/local/setup", headers={"X-Probe-Token": "tok-test-123"}).status_code == 200
+        gui = client.get("/api/local/gui", headers=_auth())
+        assert gui.status_code == 200 and len(gui.content) > 1024 * 1024
+        gui_token = client.get("/api/local/gui", headers={"X-Probe-Token": "tok-test-123"})
+        assert gui_token.status_code == 200
+        assert "X-Forwarded-Prefix" not in res.headers
+
+
+def test_local_results_are_separated_per_client(panel_env):
+    _, base, *_ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "client-A", "results": [
+                {"tag": "ss-1", "ok": True, "connected": True, "fast": False,
+                 "speed_mbps": 1.2, "google_ok": True, "gemini_ok": False}]}))
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "client-B", "results": [
+                {"tag": "vless-2", "ok": True, "connected": True, "fast": True,
+                 "speed_mbps": 5.0, "google_ok": True, "gemini_ok": True}]}))
+        view_a = client.get("/api/local/results?client=client-A", headers=_auth()).json()
+        assert view_a["client"] == "client-A"
+        assert [r["tag"] for r in view_a["results"]] == ["ss-1"]
+        assert {c["client"] for c in view_a["clients"]} == {"client-A", "client-B"}
+        view_latest = client.get("/api/local/results", headers=_auth()).json()
+        assert view_latest["client"] == "client-B"
+        assert view_latest["summary"]["gemini"] == 1
+        exp_a = client.get("/api/local/export?format=plain&category=connected&client=client-A",
+                           headers=_auth()).json()
+        assert exp_a["count"] == 1 and "YWVzLTI1Ni1nY206cGFzcw==" in exp_a["content"]
+        exp_gem = client.get("/api/local/export?format=plain&category=gemini&client=client-A",
+                             headers=_auth()).json()
+        assert exp_gem["count"] == 0
+        exp_b_gem = client.get("/api/local/export?format=plain&category=gemini&client=client-B",
+                               headers=_auth()).json()
+        assert exp_b_gem["count"] == 1
+
+
+def test_local_profiles_are_separated_by_network_and_server_dead_still_local(panel_env, monkeypatch):
+    controller, base, _, store, _ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        report_wifi = {
+            "client": "laptop-a", "network": "wifi",
+            "results": [{"tag": "ss-1", "ok": False, "connected": False,
+                         "error": "wifi reset", "server": "5.6.7.8", "port": 8388,
+                         "scheme": "ss"}],
+        }
+        res = client.post("/api/local/results", headers=headers,
+                          content=json.dumps(report_wifi))
+        assert res.status_code == 200
+        assert res.json()["network"] == "wifi"
+        assert res.json()["profile"] == "laptop-a::wifi"
+
+        # Same device on Irancell is a fresh profile: ss-1 is testable again.
+        wifi_cands = client.get(
+            "/api/local/candidates?limit=10&client=laptop-a&network=wifi",
+            headers=_auth()).json()
+        assert wifi_cands["skipped_client_dead"] == 1
+        assert "ss-1" not in [c["tag"] for c in wifi_cands["candidates"]]
+        mci_cands = client.get(
+            "/api/local/candidates?limit=10&client=laptop-a&network=mci",
+            headers=_auth()).json()
+        assert mci_cands["skipped_client_dead"] == 0
+        assert mci_cands["profile"] == "laptop-a::mci"
+        assert mci_cands["network_label"] == "همراه اول"
+        assert "ss-1" in [c["tag"] for c in mci_cands["candidates"]]
+
+        # Server-dead configs remain available to local testers.
+        store.record_cycle(CycleResult(
+            sources_ok=1, written=False, xray_written=False,
+            server_updates=[{"tag": "vless-2", "status": "dead", "epoch": 1.0,
+                             "error": "server blocked"}],
+        ), started_at="t", duration_s=1, swap_ok=None)
+        cands = client.get(
+            "/api/local/candidates?limit=10&client=laptop-a&network=irancell",
+            headers=_auth()).json()
+        assert "vless-2" in [c["tag"] for c in cands["candidates"]]
+
+        # Report on Irancell and confirm each network profile has its own result set.
+        report_mci = {
+            "client": "laptop-a", "network": "mci",
+            "results": [{"tag": "ss-1", "ok": True, "connected": True,
+                         "fast": True, "speed_mbps": 4.0, "country": "DE",
+                         "server": "5.6.7.8", "port": 8388, "scheme": "ss"}],
+        }
+        client.post("/api/local/results", headers=headers, content=json.dumps(report_mci))
+        wifi_view = client.get("/api/local/results?profile=laptop-a%3A%3Awifi",
+                               headers=_auth()).json()
+        mci_view = client.get("/api/local/results?profile=laptop-a%3A%3Amci",
+                              headers=_auth()).json()
+        assert wifi_view["summary"]["connected"] == 0
+        assert mci_view["summary"]["connected"] == 1
+        assert mci_view["client"] == "laptop-a" and mci_view["network"] == "mci"
+        # Exports follow the selected profile/network, not another network.
+        wifi_exp = client.get(
+            "/api/local/export?format=plain&category=connected&client=laptop-a&network=wifi",
+            headers=_auth()).json()
+        mci_exp = client.get(
+            "/api/local/export?format=plain&category=connected&client=laptop-a&network=mci",
+            headers=_auth()).json()
+        assert wifi_exp["count"] == 0 and mci_exp["count"] == 1
+
+
+def test_public_update_manifest(panel_env):
+    import hashlib
+    import os
+    controller, base, *_ = panel_env
+    bin_dir = os.path.join(os.path.dirname(controller.store.path), "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    exe = os.path.join(bin_dir, "ProxGateLocal.exe")
+    payload = b"MZ" + b"\x01" * (300 * 1024)
+    with open(exe, "wb") as handle:
+        handle.write(payload)
+    with open(os.path.join(bin_dir, "latest.json"), "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"version": "0.9.0", "notes": "نسخه آزمایشی"}))
+    with httpx.Client(base_url=base) as client:
+        res = client.get("/local-client/update.json")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["ok"] is True
+    assert data["version"] == "0.9.0"
+    assert data["size"] == len(payload)
+    assert data["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert data["notes"] == "نسخه آزمایشی"
+
+
+def test_public_update_manifest_missing_build(panel_env):
+    _, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        res = client.get("/local-client/update.json")
+    assert res.status_code == 503
+
+
+def test_public_local_client_page_branding_assets_and_head(panel_env):
+    import os
+    controller, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        page = client.get("/local-client/", headers={"X-Forwarded-Prefix": "/proxgate"})
+        assert page.status_code == 200
+        for token in ("__PREFIX__", "__VERSION__", "__SETUP_SIZE__", "__PORTABLE_SIZE__",
+                      "__EXE_SIZE__", "__SETUP_CLASS__", "__PORTABLE_CLASS__",
+                      "__EXE_CLASS__", "__ASSET_NOTE__", "__PANEL_URL__"):
+            assert token not in page.text
+        assert "https://example.test/proxgate" in page.text
+        assert "Vazirmatn" in page.text
+        assert "/proxgate/local-client/logo.png" in page.text
+        assert "/proxgate/local-client/favicon.ico" in page.text
+        assert "به‌روزرسانی خودکار" in page.text
+        assert ("v" + panel._version()) in page.text
+
+        # HEAD returns headers (including Content-Length) without a body.
+        head = client.head("/local-client/", headers={"X-Forwarded-Prefix": "/proxgate"})
+        assert head.status_code == 200
+        assert int(head.headers["Content-Length"]) == len(page.content)
+        assert head.content == b""
+
+        logo = client.get("/local-client/logo.png")
+        assert logo.status_code == 200
+        assert logo.headers["Content-Type"] == "image/png"
+        assert logo.content.startswith(b"\x89PNG")
+        logo_head = client.head("/local-client/logo.png")
+        assert logo_head.status_code == 200
+        assert int(logo_head.headers["Content-Length"]) == len(logo.content)
+        assert logo_head.content == b""
+
+        favicon = client.get("/local-client/favicon.ico")
+        assert favicon.status_code == 200
+        assert favicon.headers["Content-Type"] == "image/x-icon"
+        assert len(favicon.content) > 1000
+
+        font = client.get("/local-client/fonts/Vazirmatn-Variable.woff2")
+        assert font.status_code == 200
+        assert font.headers["Content-Type"] == "font/woff2"
+        assert "immutable" in font.headers.get("Cache-Control", "")
+        assert font.content[:4] == b"wOF2" and len(font.content) > 50000
+        font_head = client.head("/local-client/fonts/Vazirmatn-Variable.woff2")
+        assert font_head.status_code == 200
+        assert int(font_head.headers["Content-Length"]) == len(font.content)
+        assert font_head.content == b""
+
+        missing = client.head("/local-client/ProxGateLocal.exe")
+        assert missing.status_code == 404 and missing.content == b""
+
+        bin_dir = os.path.join(os.path.dirname(controller.store.path), "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        exe = os.path.join(bin_dir, "ProxGateLocal.exe")
+        with open(exe, "wb") as handle:
+            handle.write(b"MZ" + b"\0" * (1024 * 1024 + 10))
+        exe_head = client.head("/local-client/ProxGateLocal.exe")
+        assert exe_head.status_code == 200
+        assert int(exe_head.headers["Content-Length"]) == os.path.getsize(exe)
+        assert exe_head.content == b""
+        assert "مگابایت" in client.get("/local-client/").text
+
+        manifest_get = client.get("/local-client/update.json")
+        assert manifest_get.status_code == 200
+        manifest_head = client.head("/local-client/update.json")
+        assert manifest_head.status_code == 200
+        assert manifest_head.content == b""
+        assert int(manifest_head.headers["Content-Length"]) == len(manifest_get.content)
+
+        icon = client.get("/favicon.ico", headers=_auth())
+        assert icon.status_code == 200
+        assert icon.headers["Content-Type"] == "image/x-icon"
+        status_head = client.head("/api/status", headers=_auth())
+        assert status_head.status_code == 200 and status_head.content == b""
+
+
+def test_public_page_sanitizes_forwarded_prefix_and_security_headers(panel_env):
+    _, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        res = client.get(
+            "/local-client/",
+            headers={"X-Forwarded-Prefix": '/x"><script>alert(1)</script>'})
+        assert res.status_code == 200
+        assert '"><script>' not in res.text
+        assert 'href="/local-client/ProxGateLocal-Setup.exe"' in res.text
+        csp = res.headers["Content-Security-Policy"]
+        assert "default-src 'none'" in csp and "font-src 'self'" in csp
+        assert res.headers["X-Frame-Options"] == "DENY"
+        assert res.headers["Referrer-Policy"] == "no-referrer"
+        assert res.headers["Permissions-Policy"].startswith("geolocation=()")
+        assert res.headers["Cross-Origin-Resource-Policy"] == "same-origin"
+
+
+def test_panel_auth_failure_throttle(panel_env):
+    import base64 as _b64
+    _, base, *_ = panel_env
+    wrong = "Basic " + _b64.b64encode(b"admin:wrong").decode()
+    with httpx.Client(base_url=base) as client:
+        for _ in range(panel._AUTH_FAIL_LIMIT):
+            assert client.get("/api/status", headers={"Authorization": wrong}).status_code == 401
+        blocked = client.get("/api/status", headers={"Authorization": wrong})
+        assert blocked.status_code == 429
+        assert "Retry-After" in blocked.headers
+        assert client.get("/api/status", headers=_auth()).status_code == 429

@@ -1,0 +1,2549 @@
+"""Local GUI launcher for the proxy-gateway local probe (Windows-friendly).
+
+Double-click `ProxGateLocal.exe` (built from this module): a small local HTTP
+server starts on 127.0.0.1, opens the default browser on a Persian graphical
+page, and runs the same tests as local_probe.py through the public panel API.
+No terminal, no SSH tunnel, no Python install is required on the user's PC.
+
+The local server binds loopback only. Credentials/token typed in the browser
+are kept in this process's memory and forwarded only to the configured panel
+URL.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import html
+import io
+import ipaddress
+import json
+import os
+import platform
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+import urllib.parse
+import urllib.request
+import webbrowser
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import local_probe
+
+# The panel URL is entered by the user on first run (or supplied with
+# --server / the public download page); no deployment-specific URL is baked in.
+DEFAULT_SERVER = ""
+_PLACEHOLDER_SERVER = "https://your-panel.example/proxgate"
+DEFAULT_SPEED_URL = local_probe.DEFAULT_SPEED_URL
+CATEGORIES = local_probe.CATEGORIES
+USER_AGENT = "proxgate-local-gui/1"
+SETTINGS_FILENAME = "settings.json"
+SAVED_SETTING_KEYS = (
+    "server", "client", "network", "limit", "offset", "concurrency",
+    "min_speed", "fast_mbps", "timeout", "speed_bytes", "speed_timeout",
+)
+MODE_LABELS = {
+    "portable": "پرتابل",
+    "installed": "نصب‌شده",
+    "custom": "پوشهٔ سفارشی",
+    "appdata": "AppData",
+    "dev": "توسعه",
+}
+
+
+def app_version() -> str:
+    try:
+        from . import __version__
+
+        return __version__
+    except Exception:                              # noqa: BLE001
+        try:
+            from importlib.metadata import version
+
+            return version("proxgate")
+        except Exception:                          # noqa: BLE001
+            return "0.4.1"
+
+
+def _dir_writable(path: str) -> bool:
+    try:
+        os.makedirs(path, exist_ok=True)
+        fd, probe = tempfile.mkstemp(prefix=".write-test-", dir=path)
+        os.close(fd)
+        os.unlink(probe)
+        return True
+    except OSError:
+        return False
+
+
+def resolve_runtime(data_dir_arg: str | None = None) -> dict:
+    """Decide where this run keeps its portable data.
+
+    Priority: explicit --data-dir / PROXGATE_DATA_DIR, then an install.json
+    marker next to the exe (installed build), then a writable
+    ``ProxGateLocal-data`` folder next to the exe (portable build), then
+    %LOCALAPPDATA% as a last resort. CLI development keeps ~/.proxgate-local.
+    """
+    explicit = (data_dir_arg or os.environ.get("PROXGATE_DATA_DIR") or "").strip()
+    frozen = bool(getattr(sys, "frozen", False))
+    exe_path = os.path.abspath(sys.executable) if frozen else ""
+    exe_dir = os.path.dirname(exe_path) if frozen else os.getcwd()
+    mode = "dev"
+    if explicit:
+        data_dir = os.path.abspath(os.path.expanduser(explicit))
+        mode = "custom"
+    elif frozen:
+        marker = os.path.join(exe_dir, "install.json")
+        marker_data_dir = ""
+        if os.path.isfile(marker):
+            try:
+                with open(marker, encoding="utf-8") as handle:
+                    info = json.load(handle)
+                if isinstance(info, dict) and isinstance(info.get("data_dir"), str):
+                    marker_data_dir = info["data_dir"]
+            except (OSError, ValueError):
+                marker_data_dir = ""
+        if marker_data_dir:
+            data_dir = os.path.abspath(marker_data_dir)
+            mode = "installed"
+        else:
+            candidate = os.path.join(exe_dir, "ProxGateLocal-data")
+            if _dir_writable(candidate):
+                data_dir = candidate
+                mode = "portable"
+            else:
+                data_dir = os.path.join(
+                    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+                    "ProxGateLocal", "data")
+                mode = "appdata"
+    else:
+        data_dir = local_probe.default_data_dir()
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+    except OSError:
+        pass
+    os.environ["PROXGATE_DATA_DIR"] = data_dir
+    return {
+        "mode": mode,
+        "mode_label": MODE_LABELS.get(mode, mode),
+        "data_dir": data_dir,
+        "exe_dir": exe_dir,
+        "frozen": frozen,
+        "version": app_version(),
+    }
+
+
+def _settings_path(data_dir: str) -> str:
+    return os.path.join(data_dir, SETTINGS_FILENAME)
+
+
+def load_saved_settings(data_dir: str) -> dict:
+    """Non-secret UI settings saved from the last start (token/password are never stored)."""
+    try:
+        with open(_settings_path(data_dir), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for key in SAVED_SETTING_KEYS:
+        value = data.get(key)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            out[key] = value
+    return out
+
+
+def save_saved_settings(data_dir: str, body: dict) -> None:
+    if not isinstance(body, dict):
+        return
+    values = {}
+    for key in SAVED_SETTING_KEYS:
+        value = body.get(key)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+            values[key] = value if not isinstance(value, str) else value[:500]
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        tmp = "%s.tmp.%d" % (_settings_path(data_dir), os.getpid())
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(values, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, _settings_path(data_dir))
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Auto-update (ProxGateLocal)
+# ---------------------------------------------------------------------------
+
+UPDATE_LOCK = threading.Lock()
+UPDATE_DEFAULT = {
+    "status": "idle",            # idle | checking | up_to_date | available | downloading | verifying | installing | error
+    "current_version": "",
+    "latest_version": "",
+    "notes": "",
+    "size": 0,
+    "downloaded": 0,
+    "progress": 0,
+    "error": "",
+    "check_error": "",
+    "manifest": None,
+    "server": "",
+    "last_checked": 0,
+}
+UPDATE_STATE = dict(UPDATE_DEFAULT)
+
+
+def _is_loopback_host(host: str) -> bool:
+    value = str(host or "").strip().strip("[]").rstrip(".").lower()
+    if value == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_secure_update_url(url: str) -> bool:
+    """Auto-update downloads require HTTPS (plain HTTP is allowed only for loopback)."""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or ""))
+    except (ValueError, TypeError):
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if parsed.scheme == "https":
+        return True
+    return _is_loopback_host(parsed.hostname)
+
+def parse_version(value) -> tuple:
+    parts = []
+    for token in str(value or "").strip().lstrip("vV").split("."):
+        digits = "".join(ch for ch in token if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts) or (0,)
+
+
+def is_newer_version(remote, local) -> bool:
+    a, b = parse_version(remote), parse_version(local)
+    n = max(len(a), len(b))
+    a = a + (0,) * (n - len(a))
+    b = b + (0,) * (n - len(b))
+    return a > b
+
+
+def update_snapshot() -> dict:
+    with UPDATE_LOCK:
+        out = dict(UPDATE_STATE)
+        if isinstance(out.get("manifest"), dict):
+            out["manifest"] = dict(out["manifest"])
+        if not out.get("current_version"):
+            out["current_version"] = app_version()
+        return out
+
+
+def reset_update_state() -> None:
+    with UPDATE_LOCK:
+        UPDATE_STATE.clear()
+        UPDATE_STATE.update(UPDATE_DEFAULT)
+
+
+def fetch_update_manifest(server: str, timeout: float = 10.0) -> dict:
+    if not _is_secure_update_url(server):
+        raise ValueError("آدرس پنل برای به‌روزرسانی باید HTTPS باشد")
+    url = server.rstrip("/") + "/local-client/update.json"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if getattr(resp, "status", 200) != 200:
+            raise RuntimeError("HTTP %s" % getattr(resp, "status", 0))
+        raw = resp.read(65536)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        raise ValueError("پاسخ سرور برای به‌روزرسانی معتبر نیست") from exc
+    if not isinstance(data, dict) or not data.get("version") or not data.get("sha256"):
+        raise ValueError("اطلاعات به‌روزرسانی ناقص است")
+    sha = str(data.get("sha256") or "").strip().lower()
+    if len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
+        raise ValueError("اطلاعات به‌روزرسانی معتبر نیست")
+    data["sha256"] = sha
+    try:
+        size = int(data.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size < 0 or size > 300 * 1024 * 1024:
+        raise ValueError("حجم فایل به‌روزرسانی معتبر نیست")
+    return data
+
+
+def check_for_update(server: str, current_version: str | None = None) -> dict:
+    server = (server or "").strip().rstrip("/")
+    current = current_version or app_version()
+    with UPDATE_LOCK:
+        UPDATE_STATE.update(status="checking", current_version=current,
+                            check_error="", error="", server=server)
+    try:
+        if not server or not _is_secure_update_url(server):
+            raise ValueError("آدرس پنل برای بررسی به‌روزرسانی باید HTTPS باشد")
+        manifest = fetch_update_manifest(server)
+    except Exception as exc:                       # noqa: BLE001
+        with UPDATE_LOCK:
+            UPDATE_STATE.update(status="idle", check_error=str(exc), last_checked=time.time())
+        return update_snapshot()
+    latest = str(manifest.get("version") or "")
+    notes = str(manifest.get("notes") or "")
+    try:
+        size = int(manifest.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    clean = {"version": latest, "sha256": str(manifest.get("sha256") or "").strip().lower(),
+             "size": size, "notes": notes}
+    with UPDATE_LOCK:
+        if is_newer_version(latest, current):
+            UPDATE_STATE.update(status="available", latest_version=latest, notes=notes,
+                                size=size, downloaded=0, progress=0, manifest=clean,
+                                error="", check_error="", last_checked=time.time())
+        else:
+            UPDATE_STATE.update(status="up_to_date", latest_version=latest, notes=notes,
+                                size=size, downloaded=0, progress=0, manifest=clean,
+                                error="", check_error="", last_checked=time.time())
+    return update_snapshot()
+
+
+def start_update_check(server: str) -> bool:
+    with UPDATE_LOCK:
+        if UPDATE_STATE.get("status") in ("checking", "downloading", "verifying", "installing"):
+            return False
+        UPDATE_STATE.update(status="checking", check_error="", error="",
+                            server=(server or "").strip())
+    threading.Thread(target=check_for_update, args=(server,), daemon=True).start()
+    return True
+
+
+def _auto_update_loop(server: str, data_dir: str | None) -> None:
+    current_server = server
+    while True:
+        try:
+            if data_dir:
+                saved = load_saved_settings(data_dir).get("server")
+                if saved:
+                    current_server = str(saved)
+            if current_server and _is_secure_update_url(current_server):
+                start_update_check(current_server)
+        except Exception:                          # noqa: BLE001
+            pass
+        time.sleep(6 * 3600)
+
+
+def cleanup_update_files(data_dir: str) -> None:
+    update_dir = os.path.join(data_dir, "update")
+    if not os.path.isdir(update_dir):
+        return
+    try:
+        names = os.listdir(update_dir)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(update_dir, name)
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            else:
+                os.remove(path)
+        except OSError:
+            pass
+    try:
+        os.rmdir(update_dir)
+    except OSError:
+        pass
+
+
+def start_update_install(server: str, runtime: dict, launch_args: list) -> tuple[bool, str]:
+    server = (server or "").strip().rstrip("/")
+    with UPDATE_LOCK:
+        snap = dict(UPDATE_STATE)
+        status = snap.get("status")
+        if status in ("downloading", "verifying", "installing"):
+            return False, "به‌روزرسانی از قبل در حال انجام است"
+        if status not in ("available", "error") or not isinstance(snap.get("manifest"), dict):
+            if status == "up_to_date":
+                return False, "برنامه به‌روز است"
+            return False, "ابتدا به‌روزرسانی را بررسی کنید"
+        manifest = dict(snap["manifest"])
+        if not is_newer_version(manifest.get("version"), app_version()):
+            return False, "نسخهٔ جدیدی موجود نیست"
+        if not server:
+            server = str(snap.get("server") or "")
+        if not _is_secure_update_url(server):
+            return False, "آدرس به‌روزرسانی باید HTTPS باشد"
+        UPDATE_STATE.update(status="downloading", downloaded=0, progress=0,
+                            error="", size=int(manifest.get("size") or 0))
+    threading.Thread(target=_update_worker,
+                     args=(server, manifest, runtime or {}, list(launch_args or [])),
+                     daemon=True).start()
+    return True, ""
+
+
+def _update_worker(server: str, manifest: dict, runtime: dict, launch_args: list) -> None:
+    part = ""
+    try:
+        if not getattr(sys, "frozen", False):
+            raise RuntimeError("به‌روزرسانی خودکار فقط در نسخهٔ ویندوزی برنامه پشتیبانی می‌شود")
+        if not _is_secure_update_url(server):
+            raise RuntimeError("آدرس به‌روزرسانی باید HTTPS باشد")
+        expected = str(manifest.get("sha256") or "").strip().lower()
+        if len(expected) != 64 or any(ch not in "0123456789abcdef" for ch in expected):
+            raise RuntimeError("اطلاعات به‌روزرسانی معتبر نیست")
+        data_dir = runtime.get("data_dir") or local_probe.default_data_dir()
+        update_dir = os.path.join(data_dir, "update")
+        os.makedirs(update_dir, exist_ok=True)
+        latest = str(manifest.get("version") or "new")
+        safe = "".join(ch for ch in latest if ch.isalnum() or ch in "._-") or "new"
+        final = os.path.join(update_dir, "ProxGateLocal-%s.exe" % safe)
+        part = final + ".part"
+        url = server.rstrip("/") + "/local-client/ProxGateLocal.exe"
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        total = int(manifest.get("size") or 0)
+        with UPDATE_LOCK:
+            UPDATE_STATE.update(status="downloading", downloaded=0, progress=0, size=total, error="")
+        digest = hashlib.sha256()
+        got = 0
+        last_pct = -1
+        with urllib.request.urlopen(req, timeout=90) as resp, open(part, "wb") as out:
+            if getattr(resp, "status", 200) != 200:
+                raise RuntimeError("دریافت فایل به‌روزرسانی ناموفق بود")
+            if not total:
+                try:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                except Exception:                  # noqa: BLE001
+                    total = 0
+                with UPDATE_LOCK:
+                    UPDATE_STATE["size"] = total
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                out.write(chunk)
+                digest.update(chunk)
+                got += len(chunk)
+                pct = min(100, int(got * 100 / total)) if total else 0
+                if pct != last_pct:
+                    last_pct = pct
+                    with UPDATE_LOCK:
+                        UPDATE_STATE.update(downloaded=got, progress=pct)
+        if got < 1024 * 1024:
+            raise RuntimeError("فایل به‌روزرسانی نامعتبر است")
+        with open(part, "rb") as check_handle:
+            if check_handle.read(2) != b"MZ":
+                raise RuntimeError("فایل به‌روزرسانی معتبر نیست")
+        with UPDATE_LOCK:
+            UPDATE_STATE.update(status="verifying", downloaded=got, progress=100)
+        actual = digest.hexdigest().lower()
+        if actual != expected:
+            raise RuntimeError("بررسی سالم بودن فایل به‌روزرسانی ناموفق بود")
+        os.replace(part, final)
+        part = ""
+        with UPDATE_LOCK:
+            UPDATE_STATE.update(status="installing", progress=100)
+        relaunch_b64 = base64.b64encode(
+            json.dumps(launch_args, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        target_exe = os.path.abspath(sys.executable)
+        creationflags = 0
+        if platform.system() == "Windows":
+            creationflags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                             | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        subprocess.Popen(
+            [final, "--apply-update", "--target", target_exe, "--relaunch", relaunch_b64],
+            cwd=update_dir, close_fds=True, creationflags=creationflags)
+
+        def _exit_soon():
+            time.sleep(0.9)
+            os._exit(0)
+
+        threading.Thread(target=_exit_soon, daemon=True).start()
+    except Exception as exc:                       # noqa: BLE001
+        if part:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+        with UPDATE_LOCK:
+            UPDATE_STATE.update(status="error", error=str(exc))
+
+
+def apply_update(target_exe: str, relaunch_b64: str = "", *, new_self: str | None = None,
+                 timeout_s: float = 45.0) -> int:
+    """Replace the old executable with this one once it has exited, then relaunch."""
+    new_exe = os.path.abspath(new_self or sys.executable)
+    target = os.path.abspath(target_exe)
+    try:
+        args = json.loads(base64.b64decode(relaunch_b64.encode("ascii")).decode("utf-8")) if relaunch_b64 else []
+        if not isinstance(args, list):
+            args = []
+    except Exception:                              # noqa: BLE001
+        args = []
+    deadline = time.time() + max(1.0, float(timeout_s))
+    tmp = target + ".update.tmp"
+    while time.time() < deadline:
+        try:
+            shutil.copyfile(new_exe, tmp)
+            os.replace(tmp, target)
+            break
+        except (PermissionError, OSError):
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            time.sleep(0.25)
+    else:
+        return 1
+    if platform.system() != "Windows":
+        try:
+            os.chmod(target, 0o755)
+        except OSError:
+            pass
+    creationflags = 0
+    if platform.system() == "Windows":
+        creationflags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    try:
+        subprocess.Popen([target] + [str(a) for a in args],
+                         cwd=os.path.dirname(target), close_fds=True,
+                         creationflags=creationflags)
+    except Exception:                              # noqa: BLE001
+        return 1
+    return 0
+
+
+def _apply_update_cli(argv: list) -> int:
+    target = ""
+    relaunch = ""
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--target" and i + 1 < len(argv):
+            target = argv[i + 1]
+            i += 2
+            continue
+        if argv[i] == "--relaunch" and i + 1 < len(argv):
+            relaunch = argv[i + 1]
+            i += 2
+            continue
+        i += 1
+    if not target:
+        return 1
+    return apply_update(target, relaunch)
+
+
+class State:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.running = False
+        self.phase = "idle"
+        self.message = "آماده"
+        self.error = ""
+        self.total = 0
+        self.done = 0
+        self.results: list[dict] = []
+        self.summary: dict = {}
+        self.last_run = None
+        self.test_url = ""
+        self.params: dict = {}
+        self.creds: dict = {}
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            results = sorted(self.results, key=lambda r: (
+                not bool(r.get("connected")),
+                -(float(r["speed_mbps"]) if r.get("speed_mbps") is not None else -1.0),
+                float(r["latency_ms"]) if r.get("latency_ms") is not None else 1e9,
+            ))
+            return {
+                "running": self.running,
+                "phase": self.phase,
+                "message": self.message,
+                "error": self.error,
+                "total": self.total,
+                "done": self.done,
+                "results": results,
+                "summary": dict(self.summary),
+                "last_run": self.last_run,
+                "test_url": self.test_url,
+                "client": self.params.get("client", ""),
+                "network": self.params.get("network", ""),
+                "network_label": local_probe.NETWORK_LABELS_FA.get(self.params.get("network", ""), ""),
+                "server": self.params.get("server", ""),
+            }
+
+    def update(self, **kwargs):
+        with self.lock:
+            for key, value in kwargs.items():
+                setattr(self, key, value)
+
+
+STATE = State()
+STOP_EVENT = threading.Event()
+GEMINI_LOCK = threading.Lock()
+GEMINI_INFO = {"browser": False, "logged_in": False, "checking": False, "message": ""}
+
+
+def refresh_gemini_info() -> dict:
+    info = {"browser": False, "logged_in": False, "checking": False, "message": ""}
+    try:
+        browser = local_probe.find_browser()
+        info["browser"] = bool(browser)
+        if browser:
+            profile = local_probe.default_gemini_profile()
+            info["logged_in"] = bool(local_probe.cookies_logged_in(profile))
+    except Exception as exc:                   # noqa: BLE001
+        info["message"] = str(exc)
+    with GEMINI_LOCK:
+        GEMINI_INFO.update(info)
+        return dict(GEMINI_INFO)
+
+
+def gemini_login_worker() -> None:
+    with GEMINI_LOCK:
+        GEMINI_INFO.update(checking=True, message="در حال باز کردن پنجرهٔ ورود گوگل…")
+    try:
+        args = types.SimpleNamespace(gemini_browser=None, gemini_profile=None, login_proxy=None)
+        rc = local_probe.gemini_login(args)
+        msg = "ورود انجام شد." if rc == 0 else "ورود کامل نشد؛ دوباره تلاش کنید."
+    except Exception as exc:                   # noqa: BLE001
+        msg = "خطا: %s" % exc
+    with GEMINI_LOCK:
+        GEMINI_INFO.update(checking=False, message=msg)
+    refresh_gemini_info()
+
+
+def _clamp_int(value, name: str, lo: int, hi: int, default: int) -> int:
+    try:
+        number = int(float(str(value).strip()))
+    except (TypeError, ValueError):
+        raise ValueError("%s must be a number" % name) from None
+    if not lo <= number <= hi:
+        raise ValueError("%s must be between %d and %d" % (name, lo, hi))
+    return number
+
+
+def _clamp_float(value, name: str, lo: float, hi: float, default: float) -> float:
+    if value is None or str(value).strip() == "":
+        return default
+    try:
+        number = float(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError("%s must be a number" % name) from None
+    if not lo <= number <= hi:
+        raise ValueError("%s must be between %s and %s" % (name, lo, hi))
+    return number
+
+
+def parse_start_request(body: dict) -> tuple[dict, dict]:
+    if not isinstance(body, dict):
+        raise ValueError("body must be an object")
+    server = str(body.get("server") or DEFAULT_SERVER).strip().rstrip("/")
+    if not server:
+        raise ValueError("آدرس پنل را وارد کنید")
+    if not server.startswith(("http://", "https://")):
+        raise ValueError("آدرس پنل باید با http:// یا https:// شروع شود")
+    if not _is_secure_update_url(server):
+        raise ValueError("آدرس پنل باید با https:// شروع شود (http فقط برای 127.0.0.1 و localhost مجاز است)")
+    token = str(body.get("token") or "").strip()
+    user = str(body.get("user") or "admin").strip()[:64]
+    password = str(body.get("password") or "")
+    if not token and not password:
+        raise ValueError("کد دسترسی تست (توکن) یا نام کاربری/رمز پنل را وارد کنید")
+    client = str(body.get("client") or "local").strip()[:64] or "local"
+    network_raw = str(body.get("network") or "").strip()
+    if not network_raw:
+        raise ValueError("شبکه/اپراتور فعلی را مشخص کنید (وای‌فای / ایرانسل / همراه اول / سایر)")
+    network = local_probe.normalize_network(network_raw)
+    params = {
+        "server": server,
+        "client": client,
+        "network": network,
+        "limit": _clamp_int(body.get("limit", 50), "limit", 1, 500, 50),
+        "offset": _clamp_int(body.get("offset", 0), "offset", 0, 100000, 0),
+        "concurrency": _clamp_int(body.get("concurrency", 3), "concurrency", 1, 8, 3),
+        "timeout_s": _clamp_float(body.get("timeout", 6.0), "timeout", 1.0, 90.0, 6.0),
+        "startup_s": _clamp_float(body.get("startup", 4.0), "startup", 1.0, 30.0, 4.0),
+        "speed_url": str(body.get("speed_url") or DEFAULT_SPEED_URL).strip(),
+        "speed_bytes": _clamp_int(body.get("speed_bytes", 1_000_000), "speed_bytes", 65536, 10_000_000, 1_000_000),
+        "speed_timeout_s": _clamp_float(body.get("speed_timeout", 12.0), "speed_timeout", 2.0, 90.0, 12.0),
+        "min_speed_mbps": _clamp_float(body.get("min_speed", 0.5), "min_speed", 0.0, 100.0, 0.5),
+        "fast_mbps": _clamp_float(body.get("fast_mbps", 2.0), "fast_mbps", 0.0, 200.0, 2.0),
+    }
+    creds = {"server": server, "token": token, "user": user, "password": password}
+    return params, creds
+
+
+def run_job(params: dict, creds: dict) -> None:
+    server = creds["server"]
+    token = creds["token"]
+    user = creds["user"]
+    password = creds["password"]
+    client = params["client"]
+    try:
+        STATE.update(running=True, phase="fetching", message="در حال دریافت کاندیداها از سرور…",
+                     error="", results=[], done=0, total=0, summary={}, last_run=None,
+                     params=dict(params), creds=dict(creds))
+        query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s" % (
+            params["limit"], params["offset"], urllib.parse.quote(client),
+            urllib.parse.quote(params.get("network") or "unknown"))
+        data = local_probe.api_request(server, query, user=user, password=password,
+                                       token=token, timeout=60)
+        candidates = data.get("candidates") or []
+        cf_ips = data.get("cf_ips") or []
+        test_url = data.get("test_url") or "https://www.gstatic.com/generate_204"
+        total_available = data.get("total", len(candidates))
+        STATE.update(test_url=test_url)
+        if not candidates:
+            STATE.update(running=False, phase="done", message="کاندیدایی برای تست پیدا نشد (موجودی: %s)" % total_available)
+            return
+        STATE.update(phase="binary", message="دریافت sing-box (%d کاندیدا)…" % len(candidates))
+        cache_dir = local_probe.default_data_dir()
+        binary = local_probe.download_binary(server, user, password, cache_dir, None, token=token)
+        if STOP_EVENT.is_set():
+            STATE.update(running=False, phase="stopped", message="متوقف شد")
+            return
+        STATE.update(phase="testing", message="در حال تست از اینترنت شما…", total=len(candidates))
+
+        def progress(res, done, total):
+            with STATE.lock:
+                STATE.results.append(res)
+                STATE.done = done
+                STATE.summary = local_probe.summarize(STATE.results)
+
+        results = local_probe.probe_candidates(
+            candidates, binary=binary, test_url=test_url,
+            timeout_s=params["timeout_s"], startup_s=params["startup_s"],
+            speed_url=params["speed_url"], speed_bytes=params["speed_bytes"],
+            speed_timeout_s=params["speed_timeout_s"],
+            min_speed_mbps=params["min_speed_mbps"], fast_mbps=params["fast_mbps"],
+            concurrency=params["concurrency"], progress_cb=progress,
+            stop_event=STOP_EVENT, gemini_check="auto",
+            cf_ips=cf_ips,
+        )
+        with STATE.lock:
+            STATE.results = results
+            STATE.done = len(results)
+            STATE.summary = local_probe.summarize(results)
+        if STOP_EVENT.is_set():
+            STATE.update(running=False, phase="stopped", message="تست متوقف شد")
+            return
+        STATE.update(phase="reporting", message="ثبت نتایج در پنل…")
+        reply = local_probe.api_request(
+            server, "/api/local/results", user=user, password=password, token=token,
+            timeout=60, method="POST",
+            body={"client": client, "network": params.get("network") or "unknown",
+                  "results": results},
+        )
+        STATE.update(running=False, phase="done",
+                     message="تست تمام شد — %d کانفیگ متصل از %d" % (
+                         (STATE.summary or {}).get("connected", 0), len(results)),
+                     last_run=reply.get("last_run"))
+    except Exception as exc:  # noqa: BLE001
+        STATE.update(running=False, phase="failed", message="خطا", error=str(exc))
+
+
+def _local_export(creds: dict, params: dict, category: str, fmt: str,
+                  region: str | None = None) -> dict:
+    client = urllib.parse.quote(str(params.get("client") or ""))
+    network = urllib.parse.quote(str(params.get("network") or "unknown"))
+    region_q = ("&region=" + urllib.parse.quote(str(region))) if region else ""
+    path = "/api/local/export?format=%s&category=%s&client=%s&network=%s%s" % (
+        urllib.parse.quote(fmt), urllib.parse.quote(category), client, network, region_q)
+    return local_probe.api_request(
+        creds["server"], path, user=creds.get("user", ""),
+        password=creds.get("password", ""), token=creds.get("token", ""), timeout=60)
+
+
+PAGE_TEMPLATE = r"""<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProxGate Local — تست هوشمند کانفیگ</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="preload" href="/fonts/Vazirmatn-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"Vazirmatn";src:url("/fonts/Vazirmatn-Variable.woff2") format("woff2");font-weight:100 900;font-style:normal;font-display:swap}
+:root{
+  --bg:#070c12; --bg2:#0c141e; --panel:#101a26; --panel2:#142131; --panel3:#18283b;
+  --line:rgba(125,168,200,.16); --line2:rgba(125,168,200,.28);
+  --text:#e9f1fa; --muted:#8ba0b8; --dim:#63788f;
+  --accent:#2dd4bf; --accent2:#38bdf8; --violet:#a78bfa;
+  --ok:#34d399; --warn:#fbbf24; --bad:#f87171;
+  --radius:18px; --radius-sm:12px;
+  --mono:ui-monospace,"Cascadia Code",Consolas,monospace;
+  --shadow:0 18px 50px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0; min-height:100vh; overflow-x:hidden; color:var(--text); font-size:14px; line-height:1.55;
+  font-family:"Vazirmatn","Segoe UI",Tahoma,Arial,sans-serif;
+  background:
+    radial-gradient(1100px 560px at 88% -12%,rgba(45,212,191,.16) 0%,transparent 55%),
+    radial-gradient(900px 520px at 8% 0%,rgba(56,189,248,.13) 0%,transparent 52%),
+    radial-gradient(700px 400px at 50% 110%,rgba(167,139,250,.08) 0%,transparent 60%),
+    var(--bg);
+  background-attachment:fixed;
+}
+body::before{
+  content:""; position:fixed; inset:0; pointer-events:none; opacity:.35;
+  background-image:linear-gradient(rgba(125,168,200,.045) 1px,transparent 1px),
+                   linear-gradient(90deg,rgba(125,168,200,.045) 1px,transparent 1px);
+  background-size:42px 42px; mask-image:radial-gradient(ellipse at top,#000 20%,transparent 75%);
+}
+.wrap{position:relative; max-width:1260px; margin:0 auto; padding:22px 20px 56px}
+::selection{background:rgba(45,212,191,.35)}
+
+/* header */
+.topbar{
+  display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+  padding:14px 18px; margin-bottom:16px; border-radius:20px;
+  background:linear-gradient(135deg,rgba(20,33,49,.92),rgba(12,20,30,.92));
+  border:1px solid var(--line); box-shadow:var(--shadow);
+  backdrop-filter:blur(14px);
+}
+.brand{display:flex; align-items:center; gap:13px; min-width:0}
+.brand-logo{
+  width:52px; height:52px; border-radius:15px; flex:none;
+  box-shadow:0 10px 26px rgba(45,212,191,.28), inset 0 0 0 1px rgba(255,255,255,.06);
+  background:var(--panel2); object-fit:cover;
+}
+.brand h1{margin:0; font-size:18px; letter-spacing:-.2px; display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+.brand h1 .ver{font-size:11px; color:var(--accent); background:rgba(45,212,191,.10); border:1px solid rgba(45,212,191,.25); padding:1px 7px; border-radius:999px; font-weight:600; direction:ltr}
+.brand p{margin:2px 0 0; font-size:12px; color:var(--muted)}
+.top-right{margin-inline-start:auto; display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+.chip{
+  display:inline-flex; align-items:center; gap:6px; padding:5px 11px; border-radius:999px;
+  border:1px solid var(--line); background:rgba(12,20,30,.7); color:var(--muted);
+  font-size:11.5px; white-space:nowrap;
+}
+.chip .dot{width:7px; height:7px; border-radius:50%; background:var(--dim)}
+.chip.ok{color:#a7f3d0; border-color:rgba(52,211,153,.3); background:rgba(52,211,153,.08)}
+.chip.ok .dot{background:var(--ok); box-shadow:0 0 8px var(--ok)}
+.chip.bad{color:#fecaca; border-color:rgba(248,113,113,.32); background:rgba(248,113,113,.08)}
+.chip.bad .dot{background:var(--bad); box-shadow:0 0 8px var(--bad)}
+.chip.info{color:#bae6fd; border-color:rgba(56,189,248,.3); background:rgba(56,189,248,.08)}
+.chip.info .dot{background:var(--accent2); box-shadow:0 0 8px var(--accent2); animation:pulse 1.4s infinite}
+.chip.warn{color:#fde68a; border-color:rgba(251,191,36,.3); background:rgba(251,191,36,.08)}
+.chip.warn .dot{background:var(--warn); box-shadow:0 0 8px var(--warn)}
+@keyframes pulse{0%,100%{opacity:1; transform:scale(1)} 50%{opacity:.45; transform:scale(.8)}}
+
+/* layout */
+.layout{display:grid; grid-template-columns:minmax(0,1.55fr) minmax(320px,.85fr); gap:16px; align-items:start}
+.stack{display:flex; flex-direction:column; gap:16px; min-width:0}
+@media(max-width:1040px){ .layout{grid-template-columns:1fr} }
+
+.card{
+  position:relative; border-radius:var(--radius); border:1px solid var(--line);
+  background:linear-gradient(180deg,rgba(18,30,44,.94),rgba(12,20,30,.94));
+  box-shadow:0 14px 36px rgba(0,0,0,.24); padding:18px; min-width:0;
+  overflow:hidden;
+}
+.card::before{
+  content:""; position:absolute; inset:0 0 auto 0; height:1px;
+  background:linear-gradient(90deg,transparent,rgba(45,212,191,.55),rgba(56,189,248,.55),transparent);
+  opacity:.65;
+}
+.card-head{display:flex; align-items:center; gap:10px; margin-bottom:14px; flex-wrap:wrap}
+.card-head .ico{
+  width:34px; height:34px; border-radius:10px; display:grid; place-items:center; flex:none;
+  background:rgba(45,212,191,.10); color:var(--accent); border:1px solid rgba(45,212,191,.2);
+}
+.card-head h2{margin:0; font-size:14.5px; font-weight:700}
+.card-head .hint{margin-inline-start:auto; font-size:11.5px; color:var(--dim)}
+
+/* forms */
+.section-label{font-size:11.5px; font-weight:700; color:var(--muted); margin:2px 0 10px; display:flex; align-items:center; gap:7px}
+.section-label::after{content:""; flex:1; height:1px; background:var(--line)}
+.form-grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px}
+.field{display:flex; flex-direction:column; gap:6px; font-size:12px; color:var(--muted); min-width:0}
+.field.span2{grid-column:span 2}
+.field>span{display:flex; align-items:center; gap:5px}
+.field .opt{color:var(--dim); font-size:10.5px; font-weight:400}
+.input-wrap{position:relative; display:flex; align-items:center}
+input[type=text],input[type=password],input[type=number],select{
+  width:100%; font-family:inherit; font-size:13px; color:var(--text);
+  background:rgba(8,14,22,.85); border:1px solid var(--line); border-radius:11px;
+  padding:9px 11px; outline:none; transition:border-color .15s, box-shadow .15s, background .15s;
+  min-height:39px;
+}
+input:hover,select:hover{border-color:var(--line2)}
+input:focus,select:focus{border-color:rgba(45,212,191,.65); box-shadow:0 0 0 3px rgba(45,212,191,.13); background:rgba(8,14,22,1)}
+input.invalid,select.invalid{border-color:rgba(248,113,113,.75); box-shadow:0 0 0 3px rgba(248,113,113,.12)}
+input[dir=ltr]{direction:ltr; text-align:left; font-family:var(--mono); font-size:12px; padding-inline-end:36px}
+select{appearance:none; -webkit-appearance:none; padding-inline-start:32px; background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238ba0b8' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); background-repeat:no-repeat; background-position:left 11px center}
+select option{background:#101a26; color:var(--text)}
+.input-action{
+  position:absolute; left:6px; top:50%; transform:translateY(-50%);
+  border:0; background:transparent; color:var(--dim); padding:5px; border-radius:7px; cursor:pointer;
+  display:grid; place-items:center; min-width:28px; min-height:28px;
+}
+.input-action:hover{color:var(--accent); background:rgba(45,212,191,.1)}
+.field-help{font-size:11px; color:var(--dim); margin-top:2px}
+
+.row{display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+.spacer{flex:1}
+.presets{display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:11px}
+.presets .lbl{font-size:11.5px; color:var(--dim); margin-inline-end:4px}
+.preset{
+  border:1px solid var(--line); background:rgba(8,14,22,.55); color:var(--muted);
+  border-radius:999px; padding:5px 12px; font-size:11.5px; cursor:pointer; font-family:inherit;
+  transition:.15s;
+}
+.preset:hover{border-color:var(--line2); color:var(--text)}
+.preset.active{border-color:rgba(45,212,191,.55); color:#99f6e4; background:rgba(45,212,191,.12)}
+
+details.advanced{margin-top:14px; border:1px dashed var(--line); border-radius:12px; padding:10px 12px; background:rgba(8,14,22,.35)}
+details.advanced summary{cursor:pointer; color:var(--muted); font-size:12px; user-select:none; list-style:none; display:flex; align-items:center; gap:7px}
+details.advanced summary::-webkit-details-marker{display:none}
+details.advanced summary .arrow{transition:transform .2s; display:inline-block; color:var(--dim)}
+details.advanced[open] summary .arrow{transform:rotate(180deg)}
+details.advanced .form-grid{margin-top:12px}
+
+/* buttons */
+button,.btn{
+  font-family:inherit; font-size:13px; font-weight:600; color:var(--text);
+  border-radius:11px; border:1px solid var(--line); background:rgba(20,33,49,.85);
+  padding:9px 15px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; gap:7px;
+  transition:transform .12s, border-color .15s, background .15s, box-shadow .15s, opacity .15s;
+  min-height:39px; text-decoration:none;
+}
+button:hover:not(:disabled),.btn:hover{border-color:var(--line2); background:rgba(26,43,64,.95); transform:translateY(-1px)}
+button:active:not(:disabled),.btn:active{transform:translateY(0)}
+button:focus-visible,.btn:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
+button:disabled{opacity:.42; cursor:not-allowed}
+button.primary,.btn.primary{
+  background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#03222b; border:none;
+  box-shadow:0 8px 22px rgba(45,212,191,.22);
+}
+button.primary:hover:not(:disabled),.btn.primary:hover{box-shadow:0 10px 26px rgba(45,212,191,.32)}
+button.danger,.btn.danger{color:#fecaca; border-color:rgba(248,113,113,.35); background:rgba(248,113,113,.08)}
+button.danger:hover:not(:disabled),.btn.danger:hover{background:rgba(248,113,113,.14); border-color:rgba(248,113,113,.55)}
+button.ghost{background:transparent}
+button.small,.btn.small{padding:6px 10px; font-size:12px; min-height:32px; border-radius:9px}
+button.big{min-height:46px; padding:11px 20px; font-size:14px; flex:1}
+.btn-ico{display:inline-flex; flex:none}
+
+/* run card */
+.run-card .phase-line{display:flex; align-items:center; gap:10px; margin-bottom:4px}
+.phase-title{font-size:15px; font-weight:800}
+.phase-msg{font-size:12px; color:var(--muted); min-height:18px}
+.progress-track{height:9px; background:rgba(8,14,22,.9); border:1px solid var(--line); border-radius:999px; overflow:hidden; margin-top:10px}
+.progress-bar{height:100%; width:0; border-radius:999px; background:linear-gradient(90deg,var(--accent),var(--accent2)); transition:width .35s ease; position:relative}
+.progress-bar.active::after{content:""; position:absolute; inset:0; background:linear-gradient(90deg,transparent,rgba(255,255,255,.35),transparent); animation:shimmer 1.4s infinite}
+@keyframes shimmer{from{transform:translateX(100%)} to{transform:translateX(-100%)}}
+.progress-meta{display:flex; justify-content:space-between; font-size:11px; color:var(--dim); margin-top:6px}
+.steps{display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:12px}
+.step{
+  display:flex; flex-direction:column; align-items:center; gap:4px; text-align:center;
+  padding:7px 4px; border-radius:10px; border:1px solid var(--line); background:rgba(8,14,22,.35);
+  font-size:10.5px; color:var(--dim); transition:.2s;
+}
+.step .sdot{width:18px; height:18px; border-radius:50%; display:grid; place-items:center; border:1px solid var(--line2); font-size:10px; background:rgba(12,20,30,.9)}
+.step.active{border-color:rgba(56,189,248,.45); color:#bae6fd; background:rgba(56,189,248,.08)}
+.step.active .sdot{border-color:var(--accent2); color:var(--accent2)}
+.step.done{border-color:rgba(52,211,153,.35); color:#a7f3d0; background:rgba(52,211,153,.07)}
+.step.done .sdot{border-color:var(--ok); color:var(--ok); background:rgba(52,211,153,.15)}
+.run-actions{display:flex; gap:8px; margin-top:14px}
+.gemini-box{
+  margin-top:12px; padding:10px 11px; border-radius:12px; border:1px solid var(--line);
+  background:rgba(8,14,22,.45); display:flex; gap:10px; align-items:flex-start;
+}
+.gemini-box .g-ico{flex:none; width:28px; height:28px; border-radius:8px; display:grid; place-items:center; background:rgba(167,139,250,.12); color:#c4b5fd; border:1px solid rgba(167,139,250,.25)}
+.gemini-box .g-body{flex:1; min-width:0}
+.gemini-box .g-title{font-size:12px; font-weight:700; display:flex; align-items:center; gap:6px}
+.gemini-box .g-text{font-size:11.5px; color:var(--muted); margin-top:2px; line-height:1.7}
+.gemini-box button{margin-top:7px}
+.gemini-box.logged{border-color:rgba(52,211,153,.28); background:rgba(52,211,153,.05)}
+.gemini-box.logged .g-ico{background:rgba(52,211,153,.12); color:var(--ok); border-color:rgba(52,211,153,.25)}
+.gemini-box.warn{border-color:rgba(251,191,36,.25)}
+.gemini-box.warn .g-ico{background:rgba(251,191,36,.12); color:var(--warn); border-color:rgba(251,191,36,.25)}
+
+/* alerts */
+.alert{display:flex; gap:9px; align-items:flex-start; border-radius:12px; padding:10px 12px; font-size:12px; margin-top:12px; border:1px solid}
+.alert.bad{background:rgba(248,113,113,.08); border-color:rgba(248,113,113,.30); color:#fecaca}
+.alert.ok{background:rgba(52,211,153,.08); border-color:rgba(52,211,153,.30); color:#bbf7d0}
+.alert.warn{background:rgba(251,191,36,.07); border-color:rgba(251,191,36,.26); color:#fde68a}
+.hidden{display:none!important}
+
+/* summary */
+.summary-grid{display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px}
+@media(max-width:900px){ .summary-grid{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))} }
+.stat{
+  position:relative; border-radius:14px; border:1px solid var(--line); padding:12px 12px 11px;
+  background:linear-gradient(180deg,rgba(20,33,49,.75),rgba(11,19,29,.75)); overflow:hidden;
+  transition:border-color .15s, transform .15s;
+}
+.stat:hover{border-color:var(--line2); transform:translateY(-1px)}
+.stat .s-top{display:flex; align-items:center; gap:7px; color:var(--muted); font-size:11.5px; font-weight:600}
+.stat .s-ico{width:24px; height:24px; border-radius:7px; display:grid; place-items:center; flex:none}
+.stat .s-val{font-size:26px; font-weight:800; line-height:1.2; margin-top:8px; letter-spacing:-.5px}
+.stat .s-sub{font-size:10.5px; color:var(--dim); margin-top:2px}
+.stat::after{content:""; position:absolute; inset:auto 0 0 0; height:2px; background:var(--sc,var(--accent)); opacity:.55}
+.stat.total{--sc:var(--accent2)} .stat.total .s-ico{background:rgba(56,189,248,.12); color:var(--accent2)}
+.stat.conn{--sc:var(--accent)} .stat.conn .s-ico{background:rgba(45,212,191,.12); color:var(--accent)}
+.stat.fast{--sc:var(--warn)} .stat.fast .s-ico{background:rgba(251,191,36,.12); color:var(--warn)}
+.stat.google{--sc:#60a5fa} .stat.google .s-ico{background:rgba(96,165,250,.12); color:#93c5fd}
+.stat.gemini{--sc:var(--violet)} .stat.gemini .s-ico{background:rgba(167,139,250,.12); color:#c4b5fd}
+
+/* exports */
+.exports-grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:11px}
+.export-card{
+  border-radius:14px; border:1px solid var(--line); padding:13px; background:rgba(10,18,28,.62);
+  display:flex; flex-direction:column; gap:8px; transition:.15s;
+}
+.export-card:hover{border-color:var(--line2); background:rgba(14,24,36,.78)}
+.export-card .e-head{display:flex; align-items:center; gap:8px}
+.export-card .e-ico{width:30px; height:30px; border-radius:9px; display:grid; place-items:center; flex:none}
+.export-card .e-title{font-size:12.5px; font-weight:700}
+.export-card .e-count{margin-inline-start:auto; font-size:18px; font-weight:800; color:var(--accent)}
+.export-card .e-desc{font-size:11px; color:var(--dim); line-height:1.65; flex:1}
+.export-card .e-actions{display:flex; gap:6px; flex-wrap:wrap}
+.export-card.connected .e-ico{background:rgba(45,212,191,.12); color:var(--accent)}
+.export-card.fast .e-ico{background:rgba(251,191,36,.12); color:var(--warn)}
+.export-card.google .e-ico{background:rgba(96,165,250,.12); color:#93c5fd}
+.export-card.gemini .e-ico{background:rgba(167,139,250,.12); color:#c4b5fd}
+
+/* results */
+.results-tools{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px}
+.filter-chip{
+  border:1px solid var(--line); background:rgba(8,14,22,.5); color:var(--muted);
+  border-radius:999px; padding:5px 11px; font-size:11.5px; cursor:pointer; font-family:inherit;
+  display:inline-flex; align-items:center; gap:5px;
+}
+.filter-chip b{font-weight:700; color:var(--dim); font-size:10.5px}
+.filter-chip:hover{color:var(--text); border-color:var(--line2)}
+.filter-chip.active{border-color:rgba(45,212,191,.5); color:#99f6e4; background:rgba(45,212,191,.10)}
+.filter-chip.active b{color:#99f6e4}
+.search-wrap{position:relative; min-width:190px; flex:1; max-width:280px}
+.search-wrap input{padding-inline-start:32px; font-family:inherit; font-size:12px; text-align:right; direction:rtl}
+.search-wrap .s-ico{position:absolute; inset-inline-start:9px; top:50%; transform:translateY(-50%); color:var(--dim); pointer-events:none}
+select.sort-select{width:auto; min-width:140px; font-size:12px; padding:8px 10px; padding-inline-start:28px; min-height:36px}
+.tablewrap{overflow:auto; max-height:560px; border:1px solid var(--line); border-radius:13px; background:rgba(7,12,18,.55)}
+table{width:100%; border-collapse:collapse; font-size:12.5px; min-width:880px}
+th,td{text-align:right; padding:9px 10px; border-bottom:1px solid rgba(125,168,200,.09); vertical-align:middle; white-space:nowrap}
+th{color:var(--muted); font-size:11px; font-weight:700; position:sticky; top:0; z-index:2; background:#0e1824; border-bottom:1px solid var(--line)}
+tbody tr{transition:background .12s}
+tbody tr:hover{background:rgba(45,212,191,.045)}
+tbody tr:last-child td{border-bottom:none}
+td.wrap{white-space:normal; min-width:150px; max-width:290px}
+.mono{font-family:var(--mono); font-size:11px; direction:ltr; display:inline-block; text-align:left}
+.muted{color:var(--muted)}
+.dim{color:var(--dim)}
+.badge{display:inline-flex; align-items:center; gap:4px; padding:2px 8px; border-radius:999px; font-size:10.5px; font-weight:600; border:1px solid transparent; white-space:nowrap}
+.badge .b-dot{width:5px; height:5px; border-radius:50%; background:currentColor}
+.badge.ok{color:#6ee7b7; background:rgba(52,211,153,.10); border-color:rgba(52,211,153,.25)}
+.badge.bad{color:#fca5a5; background:rgba(248,113,113,.10); border-color:rgba(248,113,113,.25)}
+.badge.warn{color:#fcd34d; background:rgba(251,191,36,.10); border-color:rgba(251,191,36,.25)}
+.badge.muted{color:var(--muted); background:rgba(142,163,186,.08); border-color:var(--line)}
+.badge.info{color:#7dd3fc; background:rgba(56,189,248,.10); border-color:rgba(56,189,248,.25)}
+.badge.violet{color:#c4b5fd; background:rgba(167,139,250,.10); border-color:rgba(167,139,250,.25)}
+.speed-cell{display:flex; flex-direction:column; gap:3px; min-width:82px}
+.speed-val{font-weight:700; font-size:11.5px}
+.spark{height:3px; border-radius:999px; background:rgba(125,168,200,.14); overflow:hidden}
+.spark i{display:block; height:100%; border-radius:999px; background:linear-gradient(90deg,var(--accent),var(--accent2))}
+.empty{text-align:center; padding:34px 16px; color:var(--muted)}
+.empty .e-ico{width:44px; height:44px; margin:0 auto 10px; border-radius:14px; display:grid; place-items:center; background:rgba(56,189,248,.08); color:var(--accent2); border:1px solid rgba(56,189,248,.18)}
+.empty .e-title{font-weight:700; color:var(--text); margin-bottom:4px}
+.empty .e-desc{font-size:12px; color:var(--dim)}
+
+/* auto-update */
+.chip-btn{cursor:pointer; font-family:inherit; min-height:30px; padding:5px 11px; transition:.15s}
+.chip-btn:hover:not(:disabled){color:var(--text); border-color:var(--line2); background:rgba(20,33,49,.9)}
+.chip-btn:disabled{opacity:.5; cursor:not-allowed}
+.update-banner{
+  display:flex; gap:13px; align-items:flex-start; flex-wrap:wrap; margin-bottom:16px;
+  padding:14px 16px; border-radius:16px; border:1px solid rgba(56,189,248,.38);
+  background:linear-gradient(135deg,rgba(56,189,248,.14),rgba(45,212,191,.08));
+  box-shadow:0 12px 32px rgba(0,0,0,.25); animation:toastIn .25s ease;
+}
+.u-ico{
+  width:42px; height:42px; border-radius:12px; display:grid; place-items:center; flex:none;
+  background:rgba(56,189,248,.16); color:var(--accent2); border:1px solid rgba(56,189,248,.3);
+}
+.u-body{flex:1; min-width:220px}
+.u-head{display:flex; align-items:center; gap:8px; flex-wrap:wrap}
+.u-title{font-weight:800; font-size:14px}
+.u-text{font-size:12.5px; color:var(--muted); margin-top:4px; line-height:1.8; white-space:pre-line}
+.u-actions{display:flex; gap:8px; align-items:center; flex-wrap:wrap}
+.u-progress{margin-top:10px}
+.u-track{height:9px; border-radius:999px; background:rgba(8,14,22,.9); border:1px solid var(--line); overflow:hidden}
+.u-fill{height:100%; width:0; border-radius:999px; background:linear-gradient(90deg,var(--accent),var(--accent2)); transition:width .25s ease}
+.u-fill.indeterminate{width:35%!important; animation:updSlide 1.2s ease-in-out infinite}
+@keyframes updSlide{0%{transform:translateX(180%)}100%{transform:translateX(-120%)}}
+.update-banner.error{border-color:rgba(248,113,113,.42); background:linear-gradient(135deg,rgba(248,113,113,.13),rgba(248,113,113,.04))}
+.update-banner.error .u-ico{background:rgba(248,113,113,.14); color:var(--bad); border-color:rgba(248,113,113,.3)}
+.update-banner.installing{border-color:rgba(52,211,153,.42); background:linear-gradient(135deg,rgba(52,211,153,.13),rgba(56,189,248,.06))}
+.update-banner.installing .u-ico{background:rgba(52,211,153,.14); color:var(--ok); border-color:rgba(52,211,153,.3)}
+
+/* footer */
+.footer{margin-top:18px; display:flex; gap:10px; align-items:center; justify-content:space-between; flex-wrap:wrap; color:var(--dim); font-size:11.5px; padding:0 4px}
+.footer .path{font-family:var(--mono); font-size:10.5px; direction:ltr; color:var(--muted); word-break:break-all}
+.footer-actions{display:flex; align-items:center; gap:10px; flex-wrap:wrap}
+.footer-btn{
+  display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-family:inherit;
+  font-size:11.5px; font-weight:700; color:var(--muted); background:rgba(20,33,49,.7);
+  border:1px solid var(--line); border-radius:9px; padding:5px 10px; transition:.15s;
+}
+.footer-btn:hover:not(:disabled){color:#fecaca; border-color:rgba(248,113,113,.45); background:rgba(248,113,113,.08)}
+.footer-btn:disabled{opacity:.5; cursor:not-allowed}
+.quit-overlay{position:fixed; inset:0; z-index:120; display:grid; place-items:center; padding:18px; background:rgba(4,8,13,.72); backdrop-filter:blur(3px)}
+.quit-card{width:100%; max-width:390px; border-radius:18px; border:1px solid var(--line2); background:linear-gradient(180deg,#141f2e,#0c141e); box-shadow:0 24px 60px rgba(0,0,0,.5); padding:20px; text-align:center; animation:toastIn .2s ease}
+.quit-ico{width:48px; height:48px; margin:0 auto 10px; border-radius:14px; display:grid; place-items:center; background:rgba(248,113,113,.12); color:#fca5a5; border:1px solid rgba(248,113,113,.3)}
+.quit-card h3{margin:0 0 6px; font-size:15px}
+.quit-card p{margin:0 0 14px; color:var(--muted); font-size:12.5px; line-height:1.85}
+.quit-actions{display:flex; gap:8px; justify-content:center; flex-wrap:wrap}
+.quit-actions:empty{display:none}
+
+/* toast */
+#toast{position:fixed; left:18px; bottom:18px; display:flex; flex-direction:column; gap:8px; z-index:100; max-width:380px}
+#toast .item{
+  display:flex; align-items:flex-start; gap:8px; background:#142131; border:1px solid var(--line2);
+  border-radius:12px; padding:11px 13px; box-shadow:0 14px 34px rgba(0,0,0,.45); font-size:12.5px;
+  animation:toastIn .22s ease; line-height:1.7;
+}
+#toast .item.ok{border-color:rgba(52,211,153,.45)}
+#toast .item.bad{border-color:rgba(248,113,113,.5)}
+#toast .item.warn{border-color:rgba(251,191,36,.45)}
+@keyframes toastIn{from{opacity:0; transform:translateY(10px)} to{opacity:1; transform:none}}
+@media(max-width:760px){
+  .wrap{padding:12px 10px 40px}
+  .topbar{padding:11px 12px; border-radius:16px}
+  .brand-logo{width:44px; height:44px; border-radius:13px}
+  .brand h1{font-size:15.5px}
+  .steps{grid-template-columns:repeat(2,1fr)}
+  .card{padding:14px}
+  .tablewrap{max-height:440px}
+  .field.span2{grid-column:auto}
+  .brand p{font-size:11px}
+  .card-head .hint{width:100%; margin-inline-start:0}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation:none!important; transition:none!important; scroll-behavior:auto!important}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand">
+      <img class="brand-logo" src="/logo.png" alt="ProxGate" onerror="this.style.display='none'">
+      <div>
+        <h1>ProxGate Local Tester <span class="ver" id="verTag"></span></h1>
+        <p>تست کانفیگ‌ها از اینترنت واقعی این سیستم • اتصال، سرعت دانلود، گوگل و جمینای</p>
+      </div>
+    </div>
+    <div class="top-right">
+      <button type="button" id="btnCheckUpdate" class="chip chip-btn" title="بررسی وجود نسخهٔ جدید" aria-label="بررسی به‌روزرسانی"><span class="dot"></span><span id="checkUpdateText">بررسی آپدیت</span></button>
+      <span id="phasePill" class="chip"><span class="dot"></span><span id="phasePillText">آماده</span></span>
+      <span id="runtimeChip" class="chip"><span class="dot"></span><span id="runtimeChipText">حالت پرتابل</span></span>
+    </div>
+  </header>
+
+  <section id="updateBanner" class="update-banner hidden" role="status" aria-live="polite">
+    <div class="u-ico" id="icoUpdate"></div>
+    <div class="u-body">
+      <div class="u-head">
+        <span class="u-title" id="updateTitle">نسخهٔ جدید موجود است</span>
+        <span class="badge info" id="updateVersions"></span>
+      </div>
+      <div class="u-text" id="updateText"></div>
+      <div class="u-progress hidden" id="updateProgressWrap">
+        <div class="u-track"><div class="u-fill" id="updateBar"></div></div>
+        <div class="progress-meta"><span id="updateProgressText"></span><span id="updateProgressPct"></span></div>
+      </div>
+    </div>
+    <div class="u-actions" id="updateActions">
+      <button type="button" id="btnUpdateInstall" class="primary"></button>
+      <button type="button" id="btnUpdateDismiss" class="ghost small">فعلاً نه</button>
+    </div>
+  </section>
+
+  <div class="layout">
+    <div class="stack">
+      <section class="card" id="setupCard">
+        <div class="card-head">
+          <div class="ico" id="icoServer"></div>
+          <h2>اتصال به پنل و تنظیمات تست</h2>
+          <span class="hint">تنظیمات غیرحساس به‌صورت خودکار ذخیره می‌شود</span>
+        </div>
+
+        <div class="section-label">اتصال به سرور</div>
+        <div class="form-grid">
+          <label class="field span2">
+            <span>آدرس پنل <small class="opt">Panel URL</small></span>
+            <input type="text" id="server" dir="ltr" value="__DEFAULT_SERVER__" placeholder="https://your-panel.example/proxgate" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>کد دسترسی تست <small class="opt">X-Probe-Token</small></span>
+            <span class="input-wrap">
+              <input type="password" id="token" dir="ltr" placeholder="probe token" autocomplete="off" spellcheck="false">
+              <button type="button" class="input-action" id="toggleToken" title="نمایش / پنهان کردن توکن" aria-label="نمایش توکن"></button>
+            </span>
+          </label>
+          <label class="field">
+            <span>نام این سیستم <small class="opt">برای نمایش در پنل</small></span>
+            <input type="text" id="client" dir="ltr" value="__DEFAULT_CLIENT__" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field" id="networkField">
+            <span>شبکه / اپراتور فعلی <small class="opt">الزامی</small></span>
+            <select id="network" required>
+              <option value="">— انتخاب کنید —</option>
+              <option value="wifi">وای‌فای (WiFi)</option>
+              <option value="irancell">ایرانسل</option>
+              <option value="mci">همراه اول (MCI)</option>
+              <option value="other">سایر</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="section-label" style="margin-top:16px">پارامترهای تست</div>
+        <div class="presets" id="presets">
+          <span class="lbl">پیش‌تنظیم سریع:</span>
+          <button type="button" class="preset" data-preset="quick" data-limit="20" data-concurrency="4" data-timeout="5">سریع</button>
+          <button type="button" class="preset active" data-preset="balanced" data-limit="50" data-concurrency="3" data-timeout="6">متعادل</button>
+          <button type="button" class="preset" data-preset="full" data-limit="150" data-concurrency="3" data-timeout="8">کامل</button>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span>تعداد کانفیگ برای تست <small class="opt">limit</small></span>
+            <input type="number" id="limit" min="1" max="500" value="50" inputmode="numeric">
+          </label>
+          <label class="field">
+            <span>شروع از ردیف <small class="opt">offset</small></span>
+            <input type="number" id="offset" min="0" value="0" inputmode="numeric">
+          </label>
+          <label class="field">
+            <span>تست هم‌زمان <small class="opt">concurrency</small></span>
+            <input type="number" id="concurrency" min="1" max="8" value="3" inputmode="numeric">
+          </label>
+          <label class="field">
+            <span>حداقل سرعت متصل <small class="opt">Mbps</small></span>
+            <input type="number" id="min_speed" min="0" max="100" step="0.1" value="0.5" inputmode="decimal">
+          </label>
+          <label class="field">
+            <span>آستانهٔ سریع <small class="opt">Mbps</small></span>
+            <input type="number" id="fast_mbps" min="0" max="200" step="0.1" value="2" inputmode="decimal">
+          </label>
+          <label class="field">
+            <span>تایم‌اوت اتصال <small class="opt">ثانیه</small></span>
+            <input type="number" id="timeout" min="1" max="90" step="1" value="6" inputmode="numeric">
+          </label>
+        </div>
+
+        <details class="advanced">
+          <summary><span class="arrow">▾</span> تنظیمات پیشرفته — ورود مدیر به‌جای توکن، حجم نمونهٔ سرعت و تایم‌اوت‌ها</summary>
+          <div class="form-grid">
+            <label class="field">
+              <span>نام کاربری پنل <small class="opt">در صورت نداشتن توکن</small></span>
+              <input type="text" id="user" dir="ltr" value="admin" autocomplete="off">
+            </label>
+            <label class="field">
+              <span>رمز پنل <small class="opt">در صورت نداشتن توکن</small></span>
+              <span class="input-wrap">
+                <input type="password" id="password" dir="ltr" autocomplete="off">
+                <button type="button" class="input-action" id="togglePassword" title="نمایش / پنهان کردن رمز" aria-label="نمایش رمز"></button>
+              </span>
+            </label>
+            <label class="field">
+              <span>حجم نمونهٔ دانلود <small class="opt">بایت</small></span>
+              <input type="number" id="speed_bytes" min="65536" max="10000000" step="65536" value="1000000" inputmode="numeric">
+            </label>
+            <label class="field">
+              <span>تایم‌اوت تست سرعت <small class="opt">ثانیه</small></span>
+              <input type="number" id="speed_timeout" min="2" max="90" step="1" value="12" inputmode="numeric">
+            </label>
+          </div>
+        </details>
+      </section>
+    </div>
+
+    <div class="stack">
+      <section class="card run-card">
+        <div class="card-head">
+          <div class="ico" id="icoRun"></div>
+          <h2>وضعیت اجرای تست</h2>
+          <span class="hint" id="elapsedText"></span>
+        </div>
+        <div class="phase-line">
+          <div class="phase-title" id="phaseTitle">آماده برای شروع</div>
+        </div>
+        <div class="phase-msg" id="statusText">پس از تنظیمات، «شروع تست» را بزنید.</div>
+        <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
+        <div class="progress-meta"><span id="progressCount">۰ از ۰</span><span id="progressPct">۰٪</span></div>
+
+        <div class="steps" id="steps">
+          <div class="step" data-step="fetching"><span class="sdot">۱</span><span>دریافت کاندیداها</span></div>
+          <div class="step" data-step="binary"><span class="sdot">۲</span><span>دریافت sing-box</span></div>
+          <div class="step" data-step="testing"><span class="sdot">۳</span><span>تست کانفیگ‌ها</span></div>
+          <div class="step" data-step="reporting"><span class="sdot">۴</span><span>ثبت نتایج</span></div>
+        </div>
+
+        <div class="run-actions">
+          <button id="btnStart" class="primary big"></button>
+          <button id="btnStop" class="danger" disabled></button>
+        </div>
+        <div class="alert bad hidden" id="errorBox"></div>
+
+        <div class="gemini-box" id="geminiBox">
+          <div class="g-ico" id="icoGemini"></div>
+          <div class="g-body">
+            <div class="g-title" id="geminiTitle">تست دقیق جمینای</div>
+            <div class="g-text" id="geminiInfo">در حال بررسی وضعیت مرورگر و ورود گوگل…</div>
+            <button type="button" id="btnGeminiLogin" class="small"></button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <section class="card" style="margin-top:16px">
+    <div class="card-head">
+      <div class="ico" id="icoSummary"></div>
+      <h2>خلاصهٔ نتایج</h2>
+      <span class="hint" id="summaryHint">—</span>
+    </div>
+    <div class="summary-grid" id="summaryCards"></div>
+  </section>
+
+  <section class="card" style="margin-top:16px">
+    <div class="card-head">
+      <div class="ico" id="icoExport"></div>
+      <h2>خروجی‌های آماده برای v2rayN</h2>
+      <span class="hint">فایل‌های .txt و -sub.txt</span>
+    </div>
+    <div class="row" style="margin-bottom:12px">
+      <button class="primary" id="btnZip" disabled></button>
+      <span class="dim" style="font-size:11.5px">ساخت ZIP شامل همهٔ دسته‌ها و کشورها؛ پس از پایان تست فعال می‌شود.</span>
+    </div>
+    <div class="exports-grid" id="exportCards"></div>
+  </section>
+
+  <section class="card" style="margin-top:16px">
+    <div class="card-head">
+      <div class="ico" id="icoResults"></div>
+      <h2>نتایج لحظه‌ای <span class="badge muted" id="resultCount" style="margin-inline-start:4px">۰</span></h2>
+      <span class="hint" id="resultHint">به‌روزرسانی خودکار هر ۰٫۷ ثانیه</span>
+    </div>
+    <div class="results-tools">
+      <div class="row" id="filterChips"></div>
+      <span class="spacer"></span>
+      <div class="search-wrap">
+        <span class="s-ico" id="icoSearch"></span>
+        <input type="text" id="searchInput" placeholder="جستجو در تگ یا سرور…" autocomplete="off">
+      </div>
+      <select id="sortSelect" class="sort-select" aria-label="مرتب‌سازی">
+        <option value="default">مرتب‌سازی: پیش‌فرض</option>
+        <option value="speed">بیشترین سرعت</option>
+        <option value="ping">کمترین پینگ</option>
+        <option value="tag">نام (تگ)</option>
+      </select>
+    </div>
+    <div class="tablewrap" id="tableWrap">
+      <table id="resultsTable"></table>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span>ProxGate Local — ساخته‌شده برای تست واقعی از شبکهٔ ایران</span>
+    <span class="footer-actions">
+      <span class="path" id="runtimeInfo"></span>
+      <button type="button" id="btnQuitApp" class="footer-btn" title="بستن کامل برنامهٔ محلی"></button>
+    </span>
+  </footer>
+</div>
+<div id="quitOverlay" class="quit-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="quitTitle">
+  <div class="quit-card">
+    <div class="quit-ico" id="icoQuit"></div>
+    <h3 id="quitTitle">بستن برنامهٔ ProxGate Local</h3>
+    <p id="quitText">با بستن برنامه، سرور محلی متوقف می‌شود و این صفحه دیگر به‌روزرسانی نمی‌گیرد. هر تست در حال اجرا نیز متوقف خواهد شد.</p>
+    <div class="quit-actions" id="quitActions">
+      <button type="button" id="btnQuitConfirm" class="danger">بستن برنامه</button>
+      <button type="button" id="btnQuitCancel" class="ghost">انصراف</button>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+<script>
+(function(){
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const state = {data:{running:false, phase:'idle', results:[], summary:{}}, filter:'all', search:'', sort:'default', startedAt:0, updateDismissedVersion:'', pendingCheck:false};
+  const esc = (v) => String(v === null || v === undefined ? '' : v);
+  const faNum = (n) => { try { return Number(n || 0).toLocaleString('fa-IR'); } catch(e) { return String(n || 0); } };
+
+  const ICONS = {
+    server: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>',
+    run: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 10-13h-7l1-7Z"/></svg>',
+    summary: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/></svg>',
+    export: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></svg>',
+    results: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/></svg>',
+    eye: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>',
+    eyeOff: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3l18 18"/><path d="M10.6 10.6a2 2 0 0 0 2.8 2.8"/><path d="M9.9 4.2A10.8 10.8 0 0 1 12 4c6.5 0 10 8 10 8a18 18 0 0 1-2.2 3.2M6.6 6.6A18 18 0 0 0 2 12s3.5 7 10 7a10.8 10.8 0 0 0 4.1-.8"/></svg>',
+    play: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
+    stop: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+    gem: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3Z"/></svg>',
+    google: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>',
+    speed: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19a9 9 0 1 1 14.2 0"/><path d="m12 13 4-4"/></svg>',
+    check: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+    link: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.1.1l2-2A5 5 0 0 0 12 4.1l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 19.9l1.1-1.1"/></svg>',
+    download: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></svg>',
+    search: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>',
+    shield: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v6c0 4.6 3.2 7.6 7.5 9 4.3-1.4 7.5-4.4 7.5-9V6L12 3Z"/></svg>',
+    inbox: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z"/><path d="M4 13h4l2 3h4l2-3h4"/></svg>',
+    update: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg>',
+    power: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>'
+  };
+
+  function setIcons(){
+    $('icoServer').innerHTML = ICONS.server;
+    $('icoRun').innerHTML = ICONS.run;
+    $('icoSummary').innerHTML = ICONS.summary;
+    $('icoExport').innerHTML = ICONS.export;
+    $('icoResults').innerHTML = ICONS.results;
+    $('icoGemini').innerHTML = ICONS.gem;
+    $('icoSearch').innerHTML = ICONS.search;
+    $('icoUpdate').innerHTML = ICONS.update;
+    $('icoQuit').innerHTML = ICONS.power;
+    $('btnQuitApp').innerHTML = ICONS.power + ' خروج از برنامه';
+    $('btnUpdateInstall').innerHTML = ICONS.update + ' به‌روزرسانی و راه‌اندازی مجدد';
+    $('toggleToken').innerHTML = ICONS.eye;
+    $('togglePassword').innerHTML = ICONS.eye;
+    $('btnStart').innerHTML = ICONS.play + ' شروع تست';
+    $('btnStop').innerHTML = ICONS.stop + ' توقف';
+    $('btnGeminiLogin').innerHTML = ICONS.gem + ' ورود به گوگل (برای دقت جمینای)';
+    $('btnZip').innerHTML = ICONS.download + ' دانلود همهٔ خروجی‌ها (ZIP)';
+  }
+
+  function el(tag, attrs, children){
+    const n = document.createElement(tag);
+    if (attrs) for (const [k,v] of Object.entries(attrs)) {
+      if (v === null || v === undefined) continue;
+      if (k === 'text') n.textContent = v;
+      else if (k === 'cls') n.className = v;
+      else if (k === 'html') n.innerHTML = v;
+      else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+      else n.setAttribute(k, v);
+    }
+    if (children) for (const c of children) {
+      if (c === null || c === undefined) continue;
+      n.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+    }
+    return n;
+  }
+  function toast(msg, kind){
+    const icon = kind === 'bad' ? '✕' : (kind === 'warn' ? '!' : '✓');
+    const item = el('div', {cls:'item ' + (kind || 'ok')}, [el('span', {text:icon}), el('span', {text:msg})]);
+    $('toast').appendChild(item);
+    setTimeout(() => item.remove(), 4200);
+  }
+  function badge(text, kind, dot){
+    return el('span', {cls:'badge ' + (kind || 'muted')}, [dot ? el('span', {cls:'b-dot'}) : null, el('span', {text:text})]);
+  }
+  function fmtMs(v){ return (v === null || v === undefined) ? '—' : (faNum(Math.round(v)) + ' ms'); }
+  function yesNo(v){ return v === true ? badge('سالم','ok',true) : (v === false ? badge('ناموفق','bad',true) : badge('—','muted',false)); }
+  function flag(raw){ return raw ? '1' : '0'; }
+
+  function setupToggles(){
+    const bind = (btnId, inputId) => {
+      const btn = $(btnId), inp = $(inputId);
+      if (!btn || !inp) return;
+      btn.addEventListener('click', () => {
+        const show = inp.type === 'password';
+        inp.type = show ? 'text' : 'password';
+        btn.innerHTML = show ? ICONS.eyeOff : ICONS.eye;
+        btn.setAttribute('aria-label', show ? 'پنهان کردن' : 'نمایش');
+      });
+    };
+    bind('toggleToken', 'token');
+    bind('togglePassword', 'password');
+  }
+
+  function setupPresets(){
+    document.querySelectorAll('#presets .preset').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#presets .preset').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        $('limit').value = btn.dataset.limit;
+        $('concurrency').value = btn.dataset.concurrency;
+        $('timeout').value = btn.dataset.timeout;
+      });
+    });
+    ['limit','concurrency','timeout'].forEach(id => {
+      $(id).addEventListener('input', () => {
+        document.querySelectorAll('#presets .preset').forEach(b => {
+          const match = b.dataset.limit === $('limit').value && b.dataset.concurrency === $('concurrency').value && b.dataset.timeout === $('timeout').value;
+          b.classList.toggle('active', match);
+        });
+      });
+    });
+  }
+
+  function updateRuntime(rt){
+    rt = rt || {};
+    const labels = {portable:'پرتابل', installed:'نصب‌شده', custom:'پوشهٔ سفارشی', appdata:'AppData', dev:'توسعه'};
+    const label = labels[rt.mode] || rt.mode || '—';
+    const chip = $('runtimeChip');
+    chip.className = 'chip ' + (rt.mode === 'portable' ? 'ok' : (rt.mode === 'installed' ? 'info' : ''));
+    $('runtimeChipText').textContent = 'حالت: ' + label;
+    $('verTag').textContent = rt.version ? ('v' + rt.version) : '';
+    $('runtimeInfo').textContent = (rt.mode ? ('داده‌ها: ' + (rt.data_dir || '')) : '');
+    chip.title = rt.data_dir || '';
+  }
+
+  function renderRun(st){
+    const running = !!st.running;
+    const phase = st.phase || 'idle';
+    $('btnStart').disabled = running;
+    $('btnStop').disabled = !running;
+    const pill = $('phasePill');
+    const pillText = $('phasePillText');
+    const pillKind = phase === 'done' ? 'ok' : (phase === 'failed' ? 'bad' : (running ? 'info' : (phase === 'stopped' ? 'warn' : '')));
+    pill.className = 'chip ' + pillKind;
+    const pillLabels = {idle:'آماده', starting:'در حال شروع', running:'در حال اجرا', fetching:'دریافت کاندیداها', binary:'دریافت هسته', testing:'در حال تست', reporting:'ثبت نتایج', done:'پایان یافته', stopped:'متوقف شده', failed:'خطا'};
+    pillText.textContent = pillLabels[phase] || st.message || phase;
+    const titleLabels = {idle:'آماده برای شروع', starting:'آماده‌سازی…', fetching:'دریافت کاندیداها از سرور', binary:'دریافت sing-box', testing:'تست کانفیگ‌ها از اینترنت شما', reporting:'ثبت نتایج در پنل', done:'تست با موفقیت تمام شد', stopped:'تست متوقف شد', failed:'اجرا با خطا مواجه شد'};
+    $('phaseTitle').textContent = titleLabels[phase] || (running ? 'در حال اجرا…' : 'آماده برای شروع');
+    $('statusText').textContent = st.error ? '' : (st.message || (phase === 'idle' ? 'پس از تنظیمات، «شروع تست» را بزنید.' : ''));
+    const errBox = $('errorBox');
+    if (st.error) { errBox.classList.remove('hidden'); errBox.textContent = 'خطا: ' + st.error; }
+    else errBox.classList.add('hidden');
+
+    const total = Number(st.total || 0), done = Number(st.done || 0);
+    const pct = total ? Math.min(100, Math.round(done * 100 / total)) : (phase === 'done' ? 100 : 0);
+    const bar = $('progressBar');
+    bar.style.width = pct + '%';
+    bar.classList.toggle('active', running);
+    $('progressCount').textContent = faNum(done) + ' از ' + faNum(total);
+    $('progressPct').textContent = faNum(pct) + '٪';
+
+    const order = {fetching:0, binary:1, testing:2, reporting:3};
+    const idx = order[phase];
+    document.querySelectorAll('#steps .step').forEach((s, i) => {
+      s.classList.remove('active','done');
+      if (phase === 'done') s.classList.add('done');
+      else if (idx !== undefined) {
+        if (i < idx) s.classList.add('done');
+        else if (i === idx) s.classList.add('active');
+      }
+    });
+
+    if (running && state.startedAt) {
+      const sec = Math.max(0, Math.round((Date.now() - state.startedAt) / 1000));
+      $('elapsedText').textContent = 'زمان سپری‌شده: ' + faNum(sec) + ' ثانیه';
+    } else if (!running) {
+      $('elapsedText').textContent = phase === 'done' ? 'تمام شد' : '';
+    }
+
+    const gm = (st.gemini) || {};
+    const box = $('geminiBox');
+    box.classList.remove('logged','warn');
+    const btn = $('btnGeminiLogin');
+    btn.disabled = !!gm.checking;
+    if (gm.checking) {
+      box.classList.add('warn');
+      $('geminiInfo').textContent = gm.message || 'در حال باز کردن پنجرهٔ ورود گوگل…';
+      btn.innerHTML = ICONS.gem + ' در حال باز کردن پنجره…';
+    } else if (!gm.browser) {
+      box.classList.add('warn');
+      $('geminiInfo').textContent = 'مرورگر Chrome / Edge / Brave پیدا نشد؛ تست دقیق جمینای غیرفعال است و خروجی gemini خالی می‌ماند.';
+      btn.innerHTML = ICONS.gem + ' ورود به گوگل (مرورگر یافت نشد)';
+    } else if (!gm.logged_in) {
+      $('geminiInfo').textContent = 'برای تست دقیق جمینای یک‌بار روی دکمهٔ زیر بزنید و در پنجرهٔ بازشده وارد حساب گوگل خود شوید. تا قبل از ورود، خروجی gemini خالی می‌ماند.';
+      btn.innerHTML = ICONS.gem + ' ورود به گوگل (برای دقت جمینای)';
+    } else {
+      box.classList.add('logged');
+      $('geminiInfo').textContent = 'حساب گوگل برای تست دقیق جمینای متصل است؛ نتایج جمینای بر اساس حساب شما بررسی می‌شود.';
+      btn.innerHTML = ICONS.gem + ' ورود مجدد به گوگل';
+    }
+  }
+
+  function renderSummary(st){
+    const s = st.summary || {};
+    const tested = Number(s.tested || 0);
+    $('summaryHint').textContent = tested ? ('از ' + faNum(tested) + ' کانفیگ تست‌شده') : 'هنوز تستی شروع نشده';
+    const defs = [
+      ['total', ICONS.results, 'تست‌شده', tested, 'کل کاندیداهای بررسی‌شده'],
+      ['conn', ICONS.shield, 'متصل با اسپید', s.connected || 0, 'اتصال ۲xx + دانلود موفق'],
+      ['fast', ICONS.speed, 'سریع', s.fast || 0, 'بالای آستانهٔ سرعت سریع'],
+      ['google', ICONS.google, 'گوگل', s.google || 0, 'دسترسی google.com'],
+      ['gemini', ICONS.gem, 'جمینای', s.gemini || 0, 'تأیید شده با حساب گوگل']
+    ];
+    const box = $('summaryCards');
+    box.innerHTML = '';
+    for (const [cls, ico, title, val, sub] of defs) {
+      box.appendChild(el('div', {cls:'stat ' + cls}, [
+        el('div', {cls:'s-top'}, [el('span', {cls:'s-ico', html:ico}), el('span', {text:title})]),
+        el('div', {cls:'s-val', text:faNum(val)}),
+        el('div', {cls:'s-sub', text:sub})
+      ]));
+    }
+  }
+
+  function renderExports(st){
+    const s = st.summary || {};
+    const defs = [
+      ['connected', ICONS.shield, 'کانفیگ‌های متصل', 'اتصال ۲xx + دانلود موفق با سرعت بالای حد مجاز'],
+      ['fast', ICONS.speed, 'کانفیگ‌های سریع', 'متصل با سرعت بالای آستانهٔ سریع'],
+      ['google', ICONS.google, 'کانفیگ‌های گوگل', 'متصل + دسترسی سالم به google.com'],
+      ['gemini', ICONS.gem, 'کانفیگ‌های جمینای', 'متصل + تأیید دسترسی جمینای با حساب گوگل'],
+      ['clean_ip', ICONS.shield, 'نسخه‌های IP تمیز', 'کانفیگ‌های متصل با IP جایگزین Cloudflare (همان SNI/Host)']
+    ];
+    const box = $('exportCards');
+    box.innerHTML = '';
+    for (const [key, ico, title, desc] of defs) {
+      const count = Number(s[key] || 0);
+      const disabled = count === 0;
+      const btnPlain = el('button', {cls:'small', title:'کپی/دانلود لینک‌های ساده'}, [el('span', {cls:'btn-ico', html:ICONS.link}), el('span', {text:'.txt'})]);
+      const btnSub = el('button', {cls:'small primary', title:'دانلود سابسکریپشن base64'}, [el('span', {cls:'btn-ico', html:ICONS.download}), el('span', {text:'-sub.txt'})]);
+      btnPlain.disabled = disabled; btnSub.disabled = disabled;
+      btnPlain.addEventListener('click', () => { window.location.href = '/api/export?category=' + key + '&format=plain'; });
+      btnSub.addEventListener('click', () => { window.location.href = '/api/export?category=' + key + '&format=base64'; });
+      box.appendChild(el('div', {cls:'export-card ' + key}, [
+        el('div', {cls:'e-head'}, [
+          el('div', {cls:'e-ico', html:ico}),
+          el('div', {cls:'e-title', text:title}),
+          el('div', {cls:'e-count', text:faNum(count)})
+        ]),
+        el('div', {cls:'e-desc', text:desc}),
+        el('div', {cls:'e-actions'}, [btnPlain, btnSub])
+      ]));
+    }
+    $('btnZip').disabled = !(st.phase === 'done' && s.connected !== undefined);
+  }
+
+  function setupResultsTools(){
+    const defs = [
+      ['all','همه'], ['connected','متصل'], ['fast','سریع'], ['google','گوگل'], ['gemini','جمینای'], ['failed','ناموفق']
+    ];
+    const box = $('filterChips');
+    box.innerHTML = '';
+    for (const [key, label] of defs) {
+      const b = el('button', {cls:'filter-chip' + (key === 'all' ? ' active' : ''), 'data-filter':key}, [el('span', {text:label}), el('b', {id:'count-' + key, text:'۰'})]);
+      b.addEventListener('click', () => {
+        state.filter = key;
+        document.querySelectorAll('#filterChips .filter-chip').forEach(x => x.classList.toggle('active', x.dataset.filter === key));
+        renderResults(state.data || {});
+      });
+      box.appendChild(b);
+    }
+    $('searchInput').addEventListener('input', () => { state.search = $('searchInput').value.trim().toLowerCase(); renderResults(state.data || {}); });
+    $('sortSelect').addEventListener('change', () => { state.sort = $('sortSelect').value; renderResults(state.data || {}); });
+  }
+
+  function filteredResults(st){
+    let results = Array.isArray(st.results) ? st.results.slice() : [];
+    const counts = {all: results.length, connected:0, fast:0, google:0, gemini:0, failed:0};
+    for (const r of results) {
+      if (r.connected) counts.connected++;
+      if (r.fast) counts.fast++;
+      if (r.google_ok) counts.google++;
+      if (r.gemini_ok) counts.gemini++;
+      if (!r.ok) counts.failed++;
+    }
+    const prev = state._counts || {};
+    for (const k of Object.keys(counts)) {
+      if (prev[k] !== counts[k]) {
+        const node = $('count-' + k);
+        if (node) node.textContent = faNum(counts[k]);
+      }
+    }
+    state._counts = counts;
+    if (state.filter === 'connected') results = results.filter(r => r.connected);
+    else if (state.filter === 'fast') results = results.filter(r => r.fast);
+    else if (state.filter === 'google') results = results.filter(r => r.google_ok);
+    else if (state.filter === 'gemini') results = results.filter(r => r.gemini_ok);
+    else if (state.filter === 'failed') results = results.filter(r => !r.ok);
+    if (state.search) {
+      results = results.filter(r => ((r.tag || '') + ' ' + (r.server || '') + ' ' + (r.scheme || '')).toLowerCase().includes(state.search));
+    }
+    if (state.sort === 'speed') results.sort((a,b) => (Number(b.speed_mbps || -1)) - (Number(a.speed_mbps || -1)));
+    else if (state.sort === 'ping') results.sort((a,b) => (Number(a.latency_ms || 1e12)) - (Number(b.latency_ms || 1e12)));
+    else if (state.sort === 'tag') results.sort((a,b) => String(a.tag || '').localeCompare(String(b.tag || '')));
+    return {results, counts};
+  }
+
+  function renderResults(st){
+    const all = Array.isArray(st.results) ? st.results : [];
+    const {results} = filteredResults(st);
+    $('resultCount').textContent = faNum(all.length);
+    const maxSpeed = Math.max(1, ...all.map(r => Number(r.speed_mbps || 0)));
+    const table = $('resultsTable');
+    table.innerHTML = '';
+    const cols = ['وضعیت','تگ','پروتکل','سرور','تاخیر','دانلود اسپید','SNI / Cloudflare','جمینای','گوگل','کشور','خطا'];
+    table.appendChild(el('thead', {}, [el('tr', {}, cols.map(t => el('th', {text:t})))]));
+    const body = el('tbody');
+    if (!results.length) {
+      const empty = el('div', {cls:'empty'}, [
+        el('div', {cls:'e-ico', html:ICONS.inbox}),
+        el('div', {cls:'e-title', text: all.length ? 'نتیجه‌ای با این فیلتر پیدا نشد' : 'هنوز نتیجه‌ای نیست'}),
+        el('div', {cls:'e-desc', text: all.length ? 'فیلتر یا جستجو را تغییر دهید.' : 'پس از شروع تست، نتایج به‌صورت زنده اینجا نمایش داده می‌شوند.'})
+      ]);
+      body.appendChild(el('tr', {}, [el('td', {colspan:'11', style:'border:none;padding:0'}, [empty])]));
+    }
+    for (const r of results) {
+      let stBadge;
+      if (r.connected) stBadge = badge('متصل با اسپید', 'ok', true);
+      else if (r.ok) stBadge = badge('اسپید ناکافی', 'warn', true);
+      else stBadge = badge('ناموفق', 'bad', true);
+      const speedVal = (r.speed_mbps !== null && r.speed_mbps !== undefined) ? Number(r.speed_mbps) : null;
+      const speedCell = el('td', {}, [el('div', {cls:'speed-cell'}, [
+        el('span', {cls:'speed-val', text: speedVal !== null ? (speedVal.toFixed(2) + ' Mbps') : '—'}),
+        speedVal !== null ? el('span', {cls:'spark'}, [el('i', {style:'width:' + Math.min(100, Math.max(4, Math.round(speedVal / maxSpeed * 100))) + '%'})]) : null
+      ])]);
+      const err = r.error || r.speed_error || '';
+      let sniCell;
+      if (r.sni_blocked) sniCell = badge('SNI مسدود', 'bad', false);
+      else if (r.sni_ok === true) sniCell = badge('SNI سالم', 'ok', false);
+      else if (r.sni_status === 'edge_unreachable') sniCell = badge('لبهٔ CF نیست', 'warn', false);
+      else sniCell = el('span', {cls:'dim', text:'—'});
+      const isVariant = r.cf_variant || /-cf-/.test(r.tag || '');
+      const row = el('tr', {}, [
+        el('td', {}, [stBadge, r.fast ? badge('FAST', 'warn', false) : null,
+          isVariant ? badge('IP تمیز', 'info', false) : null]),
+        el('td', {}, [el('span', {cls:'mono', text:esc(r.tag || '')})]),
+        el('td', {}, [badge(esc(r.scheme || '?'), 'info', false)]),
+        el('td', {}, [el('span', {cls:'mono', text:esc((r.server || '') + (r.port ? ':' + r.port : ''))})]),
+        el('td', {text: fmtMs(r.latency_ms)}),
+        speedCell,
+        el('td', {}, [sniCell]),
+        el('td', {}, [yesNo(r.gemini_ok)]),
+        el('td', {}, [yesNo(r.google_ok)]),
+        el('td', {}, [r.country ? badge(esc(r.country), 'violet', false) : el('span', {cls:'dim', text:'—'})]),
+        el('td', {cls:'wrap'}, [el('span', {cls:'dim', title:err, text:esc((r.sni_blocked ? (r.sni_error || err) : err).slice(0, 110)) || '—'})])
+      ]);
+      body.appendChild(row);
+    }
+    table.appendChild(body);
+  }
+
+  function fmtBytes(n){
+    n = Number(n || 0);
+    if (n < 1024) return faNum(Math.round(n)) + ' بایت';
+    if (n < 1024 * 1024) return faNum(Math.round(n / 1024)) + ' کیلوبایت';
+    return faNum((n / (1024 * 1024)).toFixed(1)) + ' مگابایت';
+  }
+
+  function renderUpdate(st){
+    const up = st.update || {};
+    const status = up.status || 'idle';
+    const cur = up.current_version || (st.runtime && st.runtime.version) || '';
+    const latest = up.latest_version || '';
+    const checkBtn = $('btnCheckUpdate');
+    const checking = status === 'checking';
+    if (checkBtn) {
+      checkBtn.disabled = checking;
+      $('checkUpdateText').textContent = checking ? 'در حال بررسی…' : 'بررسی آپدیت';
+    }
+    if (state.pendingCheck && status !== 'checking') {
+      state.pendingCheck = false;
+      if (status === 'available') toast('نسخهٔ جدید ' + (latest ? 'v' + latest : '') + ' موجود است.', 'ok');
+      else if (status === 'up_to_date') toast('برنامه به‌روز است (v' + cur + ').', 'ok');
+      else toast('بررسی به‌روزرسانی ناموفق بود: ' + (up.check_error || 'خطای نامشخص'), 'bad');
+    }
+    const banner = $('updateBanner');
+    let show = false;
+    if (status === 'available') {
+      if (state.updateDismissedVersion !== latest) show = true;
+    } else if (['downloading', 'verifying', 'installing', 'error'].includes(status)) {
+      show = true;
+    }
+    if (!show) { banner.classList.add('hidden'); return; }
+    banner.classList.remove('hidden');
+    banner.classList.toggle('error', status === 'error');
+    banner.classList.toggle('installing', status === 'installing');
+    const actions = $('updateActions');
+    const progWrap = $('updateProgressWrap');
+    const bar = $('updateBar');
+    if (status !== 'installing') bar.classList.remove('indeterminate');
+    if (status === 'available') {
+      $('updateTitle').textContent = 'نسخهٔ جدید ' + (latest ? 'v' + latest : '') + ' موجود است';
+      $('updateVersions').textContent = 'نسخهٔ فعلی: v' + cur;
+      $('updateText').textContent = up.notes ? up.notes : 'برای دریافت نسخهٔ جدید و راه‌اندازی مجدد، دکمهٔ به‌روزرسانی را بزنید.';
+      actions.classList.remove('hidden');
+      progWrap.classList.add('hidden');
+      $('btnUpdateInstall').disabled = false;
+      $('btnUpdateInstall').innerHTML = ICONS.update + ' به‌روزرسانی و راه‌اندازی مجدد';
+    } else if (status === 'downloading' || status === 'verifying') {
+      const pct = Math.max(0, Math.min(100, Number(up.progress || 0)));
+      $('updateTitle').textContent = status === 'verifying' ? 'در حال بررسی فایل به‌روزرسانی…' : 'در حال دانلود به‌روزرسانی ' + (latest ? 'v' + latest : '') + '…';
+      $('updateVersions').textContent = '';
+      $('updateText').textContent = 'لطفاً صبر کنید؛ پس از دانلود، برنامه به‌صورت خودکار به‌روزرسانی می‌شود و همین صفحه دوباره وصل خواهد شد.';
+      actions.classList.add('hidden');
+      progWrap.classList.remove('hidden');
+      bar.style.width = pct + '%';
+      $('updateProgressPct').textContent = faNum(pct) + '٪';
+      $('updateProgressText').textContent = status === 'downloading'
+        ? (fmtBytes(up.downloaded || 0) + ' از ' + fmtBytes(up.size || 0))
+        : 'کنترل صحت فایل…';
+    } else if (status === 'installing') {
+      $('updateTitle').textContent = 'در حال نصب و راه‌اندازی مجدد…';
+      $('updateVersions').textContent = '';
+      $('updateText').textContent = 'برنامه در حال جایگزینی فایل اجرایی است و دوباره روی همان نشانی و پورت فعلی راه‌اندازی می‌شود؛ همین صفحه به‌صورت خودکار دوباره وصل می‌شود.';
+      actions.classList.add('hidden');
+      progWrap.classList.remove('hidden');
+      bar.classList.add('indeterminate');
+      $('updateProgressText').textContent = 'در حال نصب…';
+      $('updateProgressPct').textContent = '';
+    } else if (status === 'error') {
+      $('updateTitle').textContent = 'به‌روزرسانی ناموفق بود';
+      $('updateVersions').textContent = '';
+      $('updateText').textContent = up.error || 'خطای ناشناخته در به‌روزرسانی';
+      actions.classList.remove('hidden');
+      progWrap.classList.add('hidden');
+      $('btnUpdateInstall').disabled = false;
+      $('btnUpdateInstall').innerHTML = ICONS.update + ' تلاش مجدد برای به‌روزرسانی';
+    }
+  }
+
+  function render(){
+    const st = state.data || {};
+    updateRuntime(st.runtime || {});
+    renderUpdate(st);
+    renderRun(st);
+    renderSummary(st);
+    renderExports(st);
+    renderResults(st);
+  }
+
+  async function poll(){
+    try {
+      const res = await fetch('/api/state', {cache:'no-store'});
+      if (res.ok) {
+        const st = await res.json();
+        if (st.running && !state.data.running) state.startedAt = Date.now();
+        state.data = st;
+        render();
+      }
+    } catch (e) { /* local server down */ }
+  }
+
+  function markInvalid(el, on){ if (el) el.classList.toggle('invalid', !!on); }
+
+  async function startTest(){
+    const errBox = $('errorBox');
+    errBox.classList.add('hidden');
+    const server = $('server').value.trim();
+    const token = $('token').value.trim();
+    const password = $('password').value;
+    const network = $('network').value;
+    let bad = null;
+    markInvalid($('server'), !/^https?:\/\//i.test(server)); if (!/^https?:\/\//i.test(server)) bad = bad || $('server');
+    markInvalid($('network'), !network); if (!network) bad = bad || $('network');
+    if (!token && !password) { bad = bad || $('token'); markInvalid($('token'), true); }
+    if (bad) {
+      bad.focus();
+      bad.scrollIntoView({behavior:'smooth', block:'center'});
+      const msg = !network ? 'لطفاً شبکه / اپراتور فعلی را انتخاب کنید.' : (!/^https?:\/\//i.test(server) ? 'آدرس پنل باید با http:// یا https:// شروع شود.' : 'کد دسترسی تست (توکن) یا رمز پنل را وارد کنید.');
+      toast(msg, 'bad');
+      return;
+    }
+    const payload = {
+      server: server, token: token, user: $('user').value.trim(), password: password,
+      client: $('client').value.trim(), network: network,
+      limit: $('limit').value, offset: $('offset').value, concurrency: $('concurrency').value,
+      min_speed: $('min_speed').value, fast_mbps: $('fast_mbps').value, timeout: $('timeout').value,
+      speed_bytes: $('speed_bytes').value, speed_timeout: $('speed_timeout').value
+    };
+    const btn = $('btnStart');
+    btn.disabled = true;
+    try {
+      const res = await fetch('/api/start', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+      const data = await res.json();
+      if (!data.ok) { toast(data.error || 'خطا در شروع تست', 'bad'); return; }
+      state.startedAt = Date.now();
+      state.filter = 'all'; state.search = ''; state.sort = 'default';
+      $('searchInput').value = ''; $('sortSelect').value = 'default';
+      document.querySelectorAll('#filterChips .filter-chip').forEach(x => x.classList.toggle('active', x.dataset.filter === 'all'));
+      toast('تست شروع شد؛ نتایج به‌صورت زنده نمایش داده می‌شوند.', 'ok');
+      poll();
+    } catch (e) {
+      toast('خطا در ارتباط با سرور محلی: ' + e.message, 'bad');
+    } finally {
+      btn.disabled = !!(state.data && state.data.running);
+    }
+  }
+
+  function setupEvents(){
+    $('btnStart').addEventListener('click', startTest);
+    $('btnStop').addEventListener('click', async () => {
+      $('btnStop').disabled = true;
+      try {
+        await fetch('/api/stop', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+        toast('درخواست توقف ارسال شد.', 'warn');
+      } catch (e) { toast('خطا در توقف: ' + e.message, 'bad'); }
+    });
+    $('btnGeminiLogin').addEventListener('click', async () => {
+      const btn = $('btnGeminiLogin');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/gemini-login', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+        const data = await res.json();
+        if (data.ok) toast('پنجرهٔ ورود گوگل باز شد؛ وارد شوید تا به‌صورت خودکار تشخیص داده شود.', 'ok');
+        else toast(data.error || 'خطا', 'bad');
+        poll();
+      } catch (e) { toast('خطا: ' + e.message, 'bad'); }
+      finally { btn.disabled = false; }
+    });
+    $('btnZip').addEventListener('click', () => { window.location.href = '/api/export-all'; });
+    $('btnCheckUpdate').addEventListener('click', async () => {
+      state.pendingCheck = true;
+      const btn = $('btnCheckUpdate');
+      btn.disabled = true;
+      $('checkUpdateText').textContent = 'در حال بررسی…';
+      try {
+        const res = await fetch('/api/update/check', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({server: $('server').value.trim()})
+        });
+        const data = await res.json();
+        if (state.data) state.data.update = data.update || state.data.update;
+        if (!data.ok) { state.pendingCheck = false; toast(data.error || 'خطا در بررسی آپدیت', 'bad'); }
+        renderUpdate(state.data || {});
+        poll();
+      } catch (e) { state.pendingCheck = false; toast('خطا در بررسی آپدیت: ' + e.message, 'bad'); }
+      finally { btn.disabled = false; $('checkUpdateText').textContent = 'بررسی آپدیت'; }
+    });
+    $('btnUpdateInstall').addEventListener('click', async () => {
+      const btn = $('btnUpdateInstall');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/update/install', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({server: $('server').value.trim()})
+        });
+        const data = await res.json();
+        if (state.data) state.data.update = data.update || state.data.update;
+        if (!data.ok) {
+          toast(data.error || 'شروع به‌روزرسانی ناموفق بود', 'bad');
+          if (state.data) { state.data.update = Object.assign({}, state.data.update || {}, {status:'error', error:data.error || 'خطا'}); }
+        }
+        state.updateDismissedVersion = '';
+        renderUpdate(state.data || {});
+        poll();
+      } catch (e) { toast('خطا در به‌روزرسانی: ' + e.message, 'bad'); }
+    });
+    $('btnUpdateDismiss').addEventListener('click', () => {
+      const up = (state.data && state.data.update) || {};
+      state.updateDismissedVersion = up.latest_version || '';
+      renderUpdate(state.data || {});
+    });
+    $('btnQuitApp').addEventListener('click', () => {
+      $('quitOverlay').classList.remove('hidden');
+      $('btnQuitConfirm').disabled = false;
+      $('quitText').textContent = 'با بستن برنامه، سرور محلی متوقف می‌شود و این صفحه دیگر به‌روزرسانی نمی‌گیرد. هر تست در حال اجرا نیز متوقف خواهد شد.';
+    });
+    $('btnQuitCancel').addEventListener('click', () => $('quitOverlay').classList.add('hidden'));
+    $('btnQuitConfirm').addEventListener('click', async () => {
+      const btn = $('btnQuitConfirm');
+      btn.disabled = true;
+      try {
+        await fetch('/api/quit', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+      } catch (e) { /* local server may exit before the response is read */ }
+      $('quitTitle').textContent = 'برنامه بسته شد';
+      $('quitText').textContent = 'سرور محلی متوقف شد. می‌توانید این تب مرورگر را ببندید و برای اجرای دوباره، فایل اجرایی را باز کنید.';
+      $('quitActions').innerHTML = '';
+    });
+    $('network').addEventListener('change', () => markInvalid($('network'), !$('network').value));
+    $('token').addEventListener('input', () => markInvalid($('token'), false));
+    $('password').addEventListener('input', () => markInvalid($('token'), false));
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') $('quitOverlay').classList.add('hidden');
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !(state.data && state.data.running)) { ev.preventDefault(); startTest(); }
+    });
+  }
+
+  async function loadSavedSettings(){
+    try {
+      const res = await fetch('/api/settings', {cache:'no-store'});
+      if (!res.ok) return;
+      const data = await res.json();
+      const s = data.settings || {};
+      for (const k of ['server','client','network','limit','offset','concurrency','min_speed','fast_mbps','timeout','speed_bytes','speed_timeout']) {
+        if ($(k) && s[k] !== undefined && s[k] !== null) $(k).value = s[k];
+      }
+      if (s.limit || s.concurrency || s.timeout) {
+        document.querySelectorAll('#presets .preset').forEach(b => {
+          b.classList.toggle('active', b.dataset.limit === String($('limit').value) && b.dataset.concurrency === String($('concurrency').value) && b.dataset.timeout === String($('timeout').value));
+        });
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  setIcons();
+  setupToggles();
+  setupPresets();
+  setupResultsTools();
+  setupEvents();
+  loadSavedSettings();
+  render();
+  poll();
+  setInterval(poll, 700);
+})();
+</script>
+</body>
+</html>
+"""
+
+def asset_path(name: str) -> str | None:
+    """Find a bundled asset (icon/logo) both in dev and in the frozen exe."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        candidates.append(os.path.join(meipass, "assets", name))
+    candidates.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   "assets", name))
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def build_page(default_server: str, default_client: str) -> str:
+    return (PAGE_TEMPLATE
+            .replace("__DEFAULT_SERVER__", html.escape(default_server, quote=True))
+            .replace("__DEFAULT_CLIENT__", html.escape(default_client, quote=True)))
+
+
+class LocalHandler(BaseHTTPRequestHandler):
+    server_version = "ProxGateLocal"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):             # noqa: A003
+        return
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, text: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+            "img-src 'self' data:; font-src 'self'; connect-src 'self'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_download(self, data: bytes, filename: str, content_type: str) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", 'attachment; filename="%s"' % filename)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _allowed_host(self) -> bool:
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            return False
+        if host.startswith("["):
+            name = host[1:].split("]", 1)[0]
+        elif host.count(":") == 1:
+            name = host.rsplit(":", 1)[0]
+        else:
+            name = host
+        return _is_loopback_host(name)
+
+    def _allowed_origin(self) -> bool:
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        try:
+            parts = urllib.parse.urlsplit(origin)
+        except ValueError:
+            return False
+        return parts.scheme in ("http", "https") and _is_loopback_host(parts.hostname or "")
+
+    def _allowed_fetch_site(self) -> bool:
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        return site in ("", "none", "same-origin")
+
+    def _guard_request(self) -> bool:
+        # Reject DNS-rebinding/cross-site requests against the loopback API.
+        if (self._allowed_host() and self._allowed_origin()
+                and self._allowed_fetch_site()):
+            return True
+        self._send_json(403, {"ok": False, "error": "forbidden"})
+        return False
+
+    def _read_json(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(min(length, 256 * 1024))
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def do_GET(self):                              # noqa: N802
+        if not self._guard_request():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path in ("/", "/index.html"):
+            client_name = getattr(self.server, "default_client", "local")
+            default_server = getattr(self.server, "default_server", DEFAULT_SERVER)
+            return self._send_html(build_page(default_server, client_name))
+        if parsed.path in ("/favicon.ico", "/logo.png"):
+            name = "proxgate.ico" if parsed.path == "/favicon.ico" else "proxgate.png"
+            path = asset_path(name)
+            if not path:
+                return self._send_json(404, {"ok": False, "error": "not found"})
+            with open(path, "rb") as handle:
+                data = handle.read()
+            ctype = "image/x-icon" if parsed.path == "/favicon.ico" else "image/png"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if parsed.path.startswith("/fonts/"):
+            name = urllib.parse.unquote(parsed.path[len("/fonts/"):])
+            if ("/" in name or "\\" in name or ".." in name
+                    or not name.lower().endswith((".woff2", ".ttf"))):
+                return self._send_json(404, {"ok": False, "error": "not found"})
+            path = asset_path(os.path.join("fonts", name))
+            if not path:
+                return self._send_json(404, {"ok": False, "error": "not found"})
+            with open(path, "rb") as handle:
+                data = handle.read()
+            ctype = "font/woff2" if name.lower().endswith(".woff2") else "font/ttf"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if parsed.path == "/api/state":
+            with GEMINI_LOCK:
+                gem = dict(GEMINI_INFO)
+            snap = STATE.snapshot()
+            snap["gemini"] = gem
+            serv = dict(getattr(self.server, "runtime_info", {}) or {})
+            snap["runtime"] = {
+                "mode": serv.get("mode"),
+                "mode_label": serv.get("mode_label"),
+                "data_dir": serv.get("data_dir"),
+                "version": serv.get("version"),
+            }
+            snap["update"] = update_snapshot()
+            return self._send_json(200, snap)
+        if parsed.path == "/api/update":
+            return self._send_json(200, {"ok": True, "update": update_snapshot()})
+        if parsed.path == "/api/settings":
+            runtime = getattr(self.server, "runtime_info", {}) or {}
+            data_dir = runtime.get("data_dir") or local_probe.default_data_dir()
+            return self._send_json(200, {"ok": True, "settings": load_saved_settings(data_dir)})
+        if parsed.path == "/api/export":
+            qs = urllib.parse.parse_qs(parsed.query)
+            category = (qs.get("category") or ["connected"])[0]
+            fmt = (qs.get("format") or ["base64"])[0]
+            region = (qs.get("region") or [None])[0]
+            with STATE.lock:
+                creds = dict(STATE.creds)
+                params = dict(STATE.params)
+            if not creds.get("server"):
+                return self._send_json(400, {"ok": False, "error": "ابتدا تست را شروع کنید"})
+            try:
+                res = _local_export(creds, params, category, fmt, region)
+            except Exception as exc:               # noqa: BLE001
+                return self._send_json(500, {"ok": False, "error": str(exc)})
+            content = (res.get("content") or "").encode("utf-8")
+            name = "proxgate-%s%s%s.txt" % (
+                category, ("-" + str(region)) if region else "",
+                "-sub" if fmt == "base64" else "")
+            return self._send_download(content, name, "text/plain; charset=utf-8")
+        if parsed.path == "/api/export-all":
+            with STATE.lock:
+                creds = dict(STATE.creds)
+                params = dict(STATE.params)
+            if not creds.get("server"):
+                return self._send_json(400, {"ok": False, "error": "ابتدا تست را شروع کنید"})
+            buffer = io.BytesIO()
+            try:
+                with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for category in CATEGORIES:
+                        for fmt, suffix in (("plain", ".txt"), ("base64", "-sub.txt")):
+                            res = _local_export(creds, params, category, fmt)
+                            zf.writestr(category + suffix, res.get("content") or "")
+                    try:
+                        info = local_probe.api_request(
+                            creds["server"],
+                            "/api/local/results?client=" + urllib.parse.quote(str(params.get("client") or ""))
+                            + "&network=" + urllib.parse.quote(str(params.get("network") or "unknown")),
+                            user=creds.get("user", ""), password=creds.get("password", ""),
+                            token=creds.get("token", ""), timeout=60)
+                        regions = ((info.get("summary") or {}).get("regions") or {})
+                    except Exception:              # noqa: BLE001
+                        regions = {}
+                    for region, count in sorted(regions.items()):
+                        if not count:
+                            continue
+                        for fmt, suffix in (("plain", ".txt"), ("base64", "-sub.txt")):
+                            res = _local_export(creds, params, "connected", fmt, region)
+                            zf.writestr("connected-%s%s" % (region, suffix),
+                                        res.get("content") or "")
+            except Exception as exc:               # noqa: BLE001
+                return self._send_json(500, {"ok": False, "error": str(exc)})
+            return self._send_download(buffer.getvalue(), "proxgate-local-output.zip", "application/zip")
+        return self._send_json(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):                             # noqa: N802
+        if not self._guard_request():
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+        parsed = urllib.parse.urlsplit(self.path)
+        body = self._read_json()
+        if parsed.path == "/api/start":
+            with STATE.lock:
+                if STATE.running:
+                    return self._send_json(409, {"ok": False, "error": "یک تست در حال اجراست"})
+            try:
+                params, creds = parse_start_request(body)
+            except ValueError as exc:
+                return self._send_json(400, {"ok": False, "error": str(exc)})
+            runtime = getattr(self.server, "runtime_info", {}) or {}
+            save_saved_settings(runtime.get("data_dir") or local_probe.default_data_dir(), body)
+            STOP_EVENT.clear()
+            STATE.update(running=True, phase="starting", message="در حال شروع…", error="",
+                         results=[], done=0, total=0, summary={}, last_run=None,
+                         params=params, creds=creds)
+            thread = threading.Thread(target=run_job, args=(params, creds), daemon=True)
+            thread.start()
+            return self._send_json(200, {"ok": True})
+        if parsed.path == "/api/stop":
+            STOP_EVENT.set()
+            return self._send_json(200, {"ok": True})
+        if parsed.path == "/api/quit":
+            def _shutdown_soon():
+                time.sleep(0.25)
+                STOP_EVENT.set()
+                try:
+                    self.server.shutdown()
+                except Exception:                  # noqa: BLE001
+                    pass
+
+            threading.Thread(target=_shutdown_soon, daemon=True).start()
+            return self._send_json(200, {"ok": True})
+        if parsed.path == "/api/gemini-login":
+            with GEMINI_LOCK:
+                if GEMINI_INFO.get("checking"):
+                    return self._send_json(409, {"ok": False, "error": "پنجرهٔ ورود از قبل باز است"})
+            threading.Thread(target=gemini_login_worker, daemon=True).start()
+            return self._send_json(200, {"ok": True})
+        if parsed.path == "/api/update/check":
+            runtime = getattr(self.server, "runtime_info", {}) or {}
+            server = str(body.get("server") or "").strip()
+            if not server:
+                server = str(load_saved_settings(runtime.get("data_dir") or local_probe.default_data_dir()).get("server") or "")
+            if not server:
+                server = str(getattr(self.server, "default_server", DEFAULT_SERVER))
+            if not _is_secure_update_url(server):
+                return self._send_json(400, {"ok": False, "error": "آدرس پنل معتبر نیست"})
+            started = start_update_check(server)
+            if not started:
+                return self._send_json(409, {"ok": False,
+                                             "error": "بررسی یا به‌روزرسانی از قبل در حال انجام است",
+                                             "update": update_snapshot()})
+            return self._send_json(200, {"ok": True, "started": started, "update": update_snapshot()})
+        if parsed.path == "/api/update/install":
+            runtime = getattr(self.server, "runtime_info", {}) or {}
+            snap = update_snapshot()
+            server = str(body.get("server") or "").strip() or str(snap.get("server") or "")
+            if not server:
+                server = str(load_saved_settings(runtime.get("data_dir") or local_probe.default_data_dir()).get("server") or "")
+            if not server:
+                server = str(getattr(self.server, "default_server", DEFAULT_SERVER))
+            ok, error = start_update_install(server, runtime, runtime.get("launch_args") or [])
+            if not ok:
+                return self._send_json(409, {"ok": False, "error": error, "update": update_snapshot()})
+            return self._send_json(200, {"ok": True, "update": update_snapshot()})
+        return self._send_json(404, {"ok": False, "error": "not found"})
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, handler, *, default_server: str, default_client: str,
+                 runtime_info: dict | None = None):
+        super().__init__(address, handler)
+        self.default_server = default_server
+        self.default_client = default_client
+        self.runtime_info = runtime_info or {}
+
+
+def _relaunch_args(raw_args: list, host: str, port: int) -> list:
+    """Command line for the relaunched process after an auto-update.
+
+    The bound port (and host) is preserved and ``--no-browser`` is added so
+    the existing browser tab reconnects to the same local URL by itself.
+    """
+    out: list = []
+    skip_next = False
+    for arg in raw_args:
+        text = str(arg)
+        if skip_next:
+            skip_next = False
+            continue
+        if text in ("--host", "--port", "--apply-update", "--target", "--relaunch"):
+            skip_next = True
+            continue
+        if (text in ("--no-browser", "--no-instance-lock")
+                or text.startswith("--host=") or text.startswith("--port=")):
+            continue
+        out.append(text)
+    out += ["--no-browser", "--host", str(host or "127.0.0.1"), "--port", str(int(port))]
+    return out
+
+
+def instance_key(data_dir: str) -> str:
+    norm = os.path.normcase(os.path.abspath(data_dir or "."))
+    return hashlib.sha1(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def acquire_instance_lock(data_dir: str):
+    """Take a per-data-dir single-instance lock; None if already running."""
+    if platform.system() == "Windows":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CreateMutexW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            name = "Local\\ProxGateLocal-" + instance_key(data_dir)
+            handle = kernel32.CreateMutexW(None, False, name)
+            err = ctypes.get_last_error()
+            if not handle:
+                return None
+            if err == 183:  # ERROR_ALREADY_EXISTS
+                kernel32.CloseHandle(handle)
+                return None
+            return ("win", kernel32, handle)
+        except Exception:                          # noqa: BLE001
+            return ("noop", None, None)
+    try:
+        import fcntl
+    except ImportError:
+        return ("noop", None, None)
+    handle = None
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        handle = open(os.path.join(data_dir, ".instance.lock"), "a+")
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return ("posix", handle, handle)
+    except OSError:
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        return None
+
+
+def release_instance_lock(lock) -> None:
+    if not lock:
+        return
+    kind = lock[0]
+    try:
+        if kind == "win":
+            lock[1].CloseHandle(lock[2])
+        elif kind == "posix":
+            import fcntl
+
+            fcntl.flock(lock[2].fileno(), fcntl.LOCK_UN)
+            lock[2].close()
+    except Exception:                              # noqa: BLE001
+        pass
+
+
+def _instance_info_path(data_dir: str) -> str:
+    return os.path.join(data_dir, "instance.json")
+
+
+def read_instance_info(data_dir: str) -> dict:
+    try:
+        with open(_instance_info_path(data_dir), encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_instance_info(data_dir: str, info: dict) -> None:
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        path = _instance_info_path(data_dir)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(info, handle, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def clear_instance_info(data_dir: str, pid: int | None = None) -> None:
+    info = read_instance_info(data_dir)
+    if pid is not None and info.get("pid") not in (None, pid):
+        return
+    try:
+        os.remove(_instance_info_path(data_dir))
+    except OSError:
+        pass
+
+
+def existing_instance_url(data_dir: str, wait_s: float = 2.0) -> str:
+    deadline = time.time() + max(0.0, wait_s)
+    while True:
+        info = read_instance_info(data_dir)
+        host = str(info.get("host") or "127.0.0.1")
+        try:
+            port = int(info.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if port > 0:
+            return "http://%s:%d/" % (host, port)
+        if time.time() >= deadline:
+            return ""
+        time.sleep(0.1)
+
+
+def main(argv=None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if "--apply-update" in raw_args:
+        return _apply_update_cli(raw_args)
+    # Windowed PyInstaller builds have no console: sys.stdout/stderr are None,
+    # which makes print() raise. Redirect them to devnull so helpers using
+    # print (e.g. local_probe.gemini_login) keep working.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+    parser = argparse.ArgumentParser(prog="ProxGateLocal")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--server", default=DEFAULT_SERVER)
+    parser.add_argument("--client", default=None)
+    parser.add_argument("--data-dir", default=None,
+                        help="override the portable/installed data directory")
+    parser.add_argument("--version", action="store_true")
+    parser.add_argument("--no-update-check", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--no-instance-lock", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(raw_args)
+    if args.version:
+        print("ProxGateLocal %s" % app_version())
+        return 0
+    if not _is_loopback_host(args.host):
+        try:
+            print("ProxGateLocal refuses to bind a non-loopback host: %s" % args.host,
+                  file=sys.stderr)
+        except Exception:                          # noqa: BLE001
+            pass
+        return 2
+    runtime = resolve_runtime(args.data_dir)
+    runtime["launch_args"] = list(raw_args)
+    data_dir = runtime.get("data_dir") or local_probe.default_data_dir()
+    cleanup_update_files(data_dir)
+    lock = None
+    if not args.no_instance_lock:
+        lock = acquire_instance_lock(data_dir)
+        if lock is None:
+            url = existing_instance_url(data_dir)
+            if url:
+                try:
+                    print("ProxGate Local is already running -> %s" % url, flush=True)
+                except Exception:              # noqa: BLE001
+                    pass
+                if not args.no_browser:
+                    webbrowser.open(url)
+            return 0
+    try:
+        if not args.no_update_check:
+            saved_server = load_saved_settings(data_dir).get("server") or args.server
+            threading.Thread(target=_auto_update_loop,
+                             args=(str(saved_server), data_dir), daemon=True).start()
+        client_name = args.client or "local"
+        try:
+            server = LocalServer((args.host, args.port), LocalHandler,
+                                 default_server=args.server, default_client=client_name,
+                                 runtime_info=runtime)
+        except OSError:
+            server = LocalServer((args.host, 0), LocalHandler,
+                                 default_server=args.server, default_client=client_name,
+                                 runtime_info=runtime)
+        port = server.server_address[1]
+        runtime["launch_args"] = _relaunch_args(raw_args, args.host, port)
+        write_instance_info(data_dir, {"pid": os.getpid(), "host": args.host,
+                                       "port": port, "url": "http://%s:%d/" % (args.host, port)})
+        refresh_gemini_info()
+        url = "http://%s:%d/" % (args.host, port)
+        try:
+            print("ProxGate Local Tester %s (%s: %s) -> %s" % (
+                runtime.get("version"), runtime.get("mode"), runtime.get("data_dir"), url), flush=True)
+        except Exception:                      # noqa: BLE001
+            pass
+        if not args.no_browser:
+            threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            STOP_EVENT.set()
+            server.server_close()
+    finally:
+        clear_instance_info(data_dir, os.getpid())
+        release_instance_lock(lock)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

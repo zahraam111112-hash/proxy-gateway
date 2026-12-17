@@ -1,0 +1,55 @@
+# What the gateway harvests its configs from, and how it tests them.
+#
+# Verified live on 2026-12-17. Add or remove sources here — no code changes.
+# A source that fails is logged and skipped; it never empties the pool.
+# The management panel edits this file (the copy on the state volume).
+
+sources:
+  - name: barry-far-sub1
+    url: https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub1.txt
+
+  - name: ermaozi-get-subscribe
+    url: https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt
+
+  - name: mahdibland-eternity
+    url: https://raw.githubusercontent.com/mahdibland/ShadowsocksAggregator/master/Eternity.txt
+
+# Where the generated configs land. Inside the container this is a mounted
+# volume, so a restart reuses the last good pool instead of starting cold.
+config_path: /var/lib/proxgate/singbox.json
+xray_config_path: /var/lib/proxgate/xray.json
+
+# Listeners. These are reached by service name from the other containers on
+# the same docker network; neither is published to the host interface.
+socks_port: 1080
+http_port: 8080
+
+# Xray's own pool, bound to loopback and reached only by sing-box. It is not a
+# second public entry point — callers still use socks_port/http_port above.
+xray_socks_port: 1081
+
+# A config counts as working only if this URL answers 2xx through it (no
+# redirects followed). It must be something a hung tunnel cannot fake: a 204
+# from a global CDN.
+test_url: https://www.gstatic.com/generate_204
+
+# Keep the fastest N working configs; test at most this many candidates/cycle.
+max_proxies: 20
+max_test: 400
+concurrency: 24
+timeout_s: 8.0
+
+# Re-harvest, re-test and hot-swap this often.
+refresh_minutes: 30
+
+# A passed server/local test stays cached this long before it is retested.
+# Failed configs are remembered as dead and never retested or listed again.
+retest_ok_minutes: 180
+
+# Cloudflare clean-IP rescue (inspired by SenPaiScanner): failed Workers configs
+# are retried with their server address swapped for a live Cloudflare edge IP
+# discovered from Cloudflare's published ranges (SNI/Host/path stay unchanged).
+cf_rescue: true
+cf_probe_count: 48
+cf_keep: 6
+max_rescue: 40

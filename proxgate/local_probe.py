@@ -1,0 +1,1687 @@
+#!/usr/bin/env python3
+"""Local (Iran/laptop) probe agent for proxy-gateway — standalone, stdlib only.
+
+Run this on the laptop/network where the configs are meant to work:
+
+    ssh -N -L 8790:127.0.0.1:8790 <your-server>    # keep open in another terminal
+    python local_probe.py --server http://127.0.0.1:8790 --limit 60
+
+It downloads a matching sing-box binary through the authenticated panel (the
+server reaches GitHub even when this network cannot), fetches the gateway's
+harvested candidate configs, and for each one tests from *this* network:
+
+  1. reachability (the gateway test_url must answer 2xx),
+  2. real download speed (Cloudflare speed sample through the config),
+  3. exit country (Cloudflare trace),
+  4. Google reachability (google.com/generate_204),
+  5. Gemini reachability (Gemini API + Gemini web page; region-wall phrase
+     is treated as blocked).
+
+Per-tag results are posted back to the panel, and separate v2rayN-ready files
+are written for the categories: connected (reachable + speed), fast, google,
+gemini — each as plain share links and as a base64 subscription.
+
+This file is also served by the panel at GET /api/local/agent. It imports only
+the Python standard library.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import copy
+import getpass
+import json
+import os
+import platform
+import shutil
+import socket
+import sqlite3
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+USER_AGENT = "proxgate-local-probe/1"
+
+GOOGLE_URL = "https://www.google.com/generate_204"
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1&key=x"
+GEMINI_WEB_URL = "https://gemini.google.com/app"
+TRACE_URL = "https://speed.cloudflare.com/cdn-cgi/trace"
+DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
+
+NETWORK_LABELS_FA = {
+    "wifi": "وای‌فای",
+    "irancell": "ایرانسل",
+    "mci": "همراه اول",
+    "other": "سایر",
+    "unknown": "نامشخص",
+}
+_NETWORK_ALIASES = {
+    "wifi": "wifi", "wi-fi": "wifi", "wlan": "wifi", "wireless": "wifi", "home": "wifi",
+    "وای فای": "wifi", "وایفای": "wifi", "وای-فای": "wifi", "وای‌فای": "wifi",
+    "irancell": "irancell", "iran cell": "irancell", "mtn": "irancell", "mtn irancell": "irancell",
+    "ایرانسل": "irancell", "ایران‌سل": "irancell",
+    "mci": "mci", "hamrah": "mci", "hamrah aval": "mci", "hamrahe aval": "mci",
+    "همراه اول": "mci", "همراه‌اول": "mci", "همراه": "mci",
+    "other": "other", "سایر": "other",
+}
+
+
+def normalize_network(value) -> str:
+    raw = str(value or "").strip().lower().replace("ي", "ی").replace("ك", "ک")
+    if not raw:
+        return "unknown"
+    compact = " ".join(raw.split())
+    if compact in _NETWORK_ALIASES:
+        return _NETWORK_ALIASES[compact]
+    if compact in NETWORK_LABELS_FA:
+        return compact
+    return "other"
+CATEGORIES = ("connected", "fast", "google", "gemini", "clean_ip")
+LOCAL_BATCH_SIZE = 8
+LOCAL_SPEED_SAMPLE_S = 2.0
+SNI_TIMEOUT_S = 2.0
+EDGE_TRACE_HOST = "speed.cloudflare.com"
+EDGE_TRACE_PATH = "/cdn-cgi/trace"
+CF_HTTPS_PORTS = frozenset({443, 2053, 2083, 2087, 2096, 8443})
+_EDGE_SSL_CTX = None
+_EDGE_SSL_LOCK = threading.Lock()
+_CANARY_CACHE: dict = {}
+_CANARY_LOCK = threading.Lock()
+_REGION_BLOCK_PHRASES = (
+    b"currently supported in your country",
+    b"isn't currently supported",
+    b"is not currently supported",
+    b"not currently supported",
+    b"not supported in your country",
+    b"not available in your country",
+    b"isn't available in your country",
+    b"is not available in your country",
+    b"unavailable in your country",
+)
+_GEMINI_BROWSER_LOCK = threading.Lock()
+_GEMINI_CHALLENGE_PHRASES = (
+    "unusual traffic",
+    "recaptcha",
+    "before you continue",
+    "google.com/sorry",
+    "sign in - google accounts",
+    "gemini.google.com/signin",
+)
+
+
+# ---------------------------------------------------------------------------
+# HTTP / panel helpers
+# ---------------------------------------------------------------------------
+
+def auth_header(user: str, password: str) -> str:
+    token = base64.b64encode(("%s:%s" % (user, password)).encode("utf-8")).decode("ascii")
+    return "Basic " + token
+
+
+def auth_headers(user: str, password: str, token: str = "") -> dict:
+    if token:
+        return {"X-Probe-Token": token, "User-Agent": USER_AGENT}
+    return {"Authorization": auth_header(user, password), "User-Agent": USER_AGENT}
+
+
+def api_request(server: str, path: str, *, user: str, password: str,
+                timeout: float = 30.0, method: str = "GET", body: dict | None = None,
+                token: str = ""):
+    url = server.rstrip("/") + path
+    headers = auth_headers(user, password, token)
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["X-Requested-With"] = "proxgate-panel"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            raw = response.read()
+            ctype = response.headers.get("Content-Type", "")
+            if "application/json" in ctype:
+                return json.loads(raw.decode("utf-8"))
+            return raw.decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+        except Exception:
+            pass
+        if exc.code == 401:
+            raise RuntimeError("authentication failed (HTTP 401) — check token/user/password") from None
+        raise RuntimeError("HTTP %d from %s: %s" % (exc.code, path, detail)) from None
+
+
+def download_binary(server: str, user: str, password: str, cache_dir: str,
+                    binary_arg: str | None = None, token: str = "") -> str:
+    if binary_arg:
+        if not os.path.isfile(binary_arg):
+            raise RuntimeError("binary not found: %s" % binary_arg)
+        return binary_arg
+    env_bin = os.environ.get("SING_BOX_BIN")
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+    os_name = platform.system().lower()
+    if os_name not in ("windows", "linux", "darwin"):
+        os_name = "linux"
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64", "x64"):
+        arch = "amd64"
+    elif machine in ("arm64", "aarch64"):
+        arch = "arm64"
+    else:
+        raise RuntimeError("unsupported CPU architecture: %s" % machine)
+    exe = ".exe" if os_name == "windows" else ""
+    os.makedirs(cache_dir, exist_ok=True)
+    dest = os.path.join(cache_dir, "sing-box-%s-%s%s" % (os_name, arch, exe))
+    if os.path.isfile(dest) and os.path.getsize(dest) > 1024 * 1024:
+        return dest
+    path = "/api/local/binary?core=sing-box&os=%s&arch=%s" % (os_name, arch)
+    url = server.rstrip("/") + path
+    print("downloading sing-box (%s/%s) through the server…" % (os_name, arch), flush=True)
+    headers = auth_headers(user, password, token)
+    req = urllib.request.Request(url, headers=headers)
+    tmp = dest + ".part"
+    try:
+        with urllib.request.urlopen(req, timeout=180) as response, open(tmp, "wb") as out:
+            while True:
+                chunk = response.read(1 << 20)
+                if not chunk:
+                    break
+                out.write(chunk)
+        if os.path.getsize(tmp) < 1024 * 1024:
+            raise RuntimeError("downloaded binary looks truncated")
+        os.replace(tmp, dest)
+        if os_name != "windows":
+            os.chmod(dest, 0o755)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# Gemini signed-in browser checks
+# ---------------------------------------------------------------------------
+
+def default_data_dir() -> str:
+    """Directory for cache/sing-box/Gemini profile (portable-aware).
+
+    PROXGATE_DATA_DIR is set by ProxGateLocal.exe (next to the exe when
+    portable, or the install directory when installed); the standalone CLI
+    keeps the historical ~/.proxgate-local default.
+    """
+    explicit = (os.environ.get("PROXGATE_DATA_DIR") or "").strip()
+    if explicit:
+        return os.path.abspath(os.path.expanduser(explicit))
+    return os.path.join(os.path.expanduser("~"), ".proxgate-local")
+
+def default_gemini_profile() -> str:
+    return os.path.join(default_data_dir(), "gemini-profile")
+
+
+def find_browser(explicit: str | None = None) -> str | None:
+    """Locate a Chromium-based browser (Chrome/Edge/Brave/Chromium)."""
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    for key in ("PROXGATE_BROWSER", "GCC_BROWSER", "CHROME_BIN", "CHROME_PATH"):
+        value = os.environ.get(key)
+        if value:
+            candidates.append(value)
+    system = platform.system().lower()
+    if system == "windows":
+        roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
+        rels = [
+            ("Google", "Chrome", "Application", "chrome.exe"),
+            ("Microsoft", "Edge", "Application", "msedge.exe"),
+            ("BraveSoftware", "Brave-Browser", "Application", "brave.exe"),
+            ("Chromium", "Application", "chrome.exe"),
+            ("Vivaldi", "Application", "vivaldi.exe"),
+            ("Google", "Chrome Beta", "Application", "chrome.exe"),
+            ("Google", "Chrome SxS", "Application", "chrome.exe"),
+        ]
+        for root in roots:
+            if not root:
+                continue
+            for rel in rels:
+                candidates.append(os.path.join(root, *rel))
+    elif system == "darwin":
+        for app, exe in (
+            ("Google Chrome", "Google Chrome"),
+            ("Microsoft Edge", "Microsoft Edge"),
+            ("Brave Browser", "Brave Browser"),
+            ("Chromium", "Chromium"),
+            ("Google Chrome Beta", "Google Chrome Beta"),
+        ):
+            candidates.append("/Applications/%s.app/Contents/MacOS/%s" % (app, exe))
+    else:
+        for name in (
+            "google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+            "microsoft-edge", "microsoft-edge-stable", "brave-browser", "brave",
+        ):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+        candidates.extend([
+            "/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge", "/opt/google/chrome/chrome",
+        ])
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def cookies_logged_in(profile_dir: str) -> bool:
+    """True when the probe Chrome profile holds Google auth cookies (names only).
+
+    Cookie values are encrypted by Chromium; only the cookie names are queried
+    from a temporary copy of the SQLite DB, so no secret ever leaves the
+    profile. Presence of SAPISID/__Secure-3PAPISID and SID/__Secure-3PSID is
+    the same criterion Gemini-Config-Checker uses to consider a session live.
+    """
+    for rel in ("Default/Network/Cookies", "Default/Cookies"):
+        db_path = os.path.join(profile_dir, rel)
+        if not os.path.isfile(db_path):
+            continue
+        tmpdir = tempfile.mkdtemp(prefix="pg-cookies-")
+        try:
+            copy_path = os.path.join(tmpdir, "Cookies")
+            shutil.copy2(db_path, copy_path)
+            for suffix in ("-wal", "-shm"):
+                side = db_path + suffix
+                if os.path.isfile(side):
+                    shutil.copy2(side, copy_path + suffix)
+            conn = sqlite3.connect(copy_path)
+            try:
+                rows = conn.execute(
+                    "select name from cookies where host_key like '%google.com%'"
+                ).fetchall()
+            finally:
+                conn.close()
+            names = {str(row[0]).lower() for row in rows if row}
+            has_sapisid = bool(names & {
+                "sapisid", "__secure-3papisid", "__secure-1papisid"})
+            has_sid = bool(names & {
+                "sid", "__secure-3psid", "__secure-1psid"})
+            return has_sapisid and has_sid
+        except Exception:                          # noqa: BLE001 — locked/corrupt DB means not verified
+            return False
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    return False
+
+
+def classify_gemini_dom(dom: str, logged_in: bool) -> tuple[bool | None, str]:
+    """Verdict from a rendered Gemini page DOM.
+
+    Only a signed-in rendered page can prove Gemini is usable for this user:
+    Google decides the region per signed-in account, so a logged-out HTTP
+    probe produced false positives (reported Gemini OK while the browser
+    showed "Gemini isn't currently supported in your country").
+    """
+    low = (dom or "").lower()
+    for phrase in (
+        "currently supported in your country",
+        "isn't currently supported",
+        "is not currently supported",
+        "not supported in your country",
+        "not available in your country",
+        "isn't available in your country",
+        "is not available in your country",
+        "unavailable in your country",
+    ):
+        if phrase in low:
+            return False, "region blocked: Gemini says it isn't supported in this country"
+    if not logged_in:
+        return None, "Gemini not verified: probe browser profile is not signed in (run --gemini-login once)"
+    if len(low) < 2000:
+        return None, "Gemini page did not render"
+    for phrase in _GEMINI_CHALLENGE_PHRASES:
+        if phrase in low:
+            return None, "Google showed a sign-in/challenge page (%s)" % phrase
+    if "gemini" not in low:
+        return None, "Gemini page did not render"
+    return True, ""
+
+
+def run_gemini_browser(browser: str, profile_dir: str, proxy_port: int,
+                       timeout_s: float = 45.0, virtual_time_ms: int = 15000) -> tuple[str, str]:
+    """Render gemini.google.com/app headlessly through the local proxy.
+
+    Uses the persistent probe profile (signed in once via --gemini-login).
+    Serialised because Chromium locks a profile to one process at a time.
+    Note: `--virtual-time-budget` is deliberately NOT passed: with the
+    signed-in Gemini page (streaming/background requests) headless Chrome
+    never finishes and hits the timeout with no DOM; without it the page
+    dumps after ~10-15s. `virtual_time_ms` is kept for API compatibility.
+    """
+    user_agent = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    args = [
+        browser, "--headless=new", "--disable-gpu", "--no-first-run",
+        "--no-default-browser-check", "--mute-audio", "--disable-extensions",
+        "--window-size=1280,900", "--user-agent=" + user_agent,
+        "--disable-blink-features=AutomationControlled",
+        "--user-data-dir=" + profile_dir,
+        "--proxy-server=http://127.0.0.1:%d" % proxy_port,
+        "--dump-dom", GEMINI_WEB_URL,
+    ]
+    with _GEMINI_BROWSER_LOCK:
+        try:
+            proc = subprocess.run(
+                args, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=max(5.0, float(timeout_s)),
+            )
+        except subprocess.TimeoutExpired:
+            return "", "browser timed out after %.0fs" % timeout_s
+        except Exception as exc:                   # noqa: BLE001
+            return "", "browser failed: %s" % str(exc)[:120]
+    dom = proc.stdout or ""
+    if not dom.strip():
+        return "", "browser returned no DOM (rc=%s)" % proc.returncode
+    return dom, ""
+
+
+def gemini_login(args) -> int:
+    """Open an isolated browser for Google sign-in and detect success automatically.
+
+    Mirrors Gemini-Config-Checker's flow: a dedicated profile, no project proxy
+    by default (the browser uses your normal network/system proxy), live
+    detection of the Google session over the DevTools protocol, and closing the
+    browser automatically once signed in.
+    """
+    browser = find_browser(args.gemini_browser)
+    if not browser:
+        print("error: Chrome/Edge/Brave not found (pass --gemini-browser)", file=sys.stderr)
+        return 1
+    profile = args.gemini_profile or default_gemini_profile()
+    os.makedirs(profile, exist_ok=True)
+    try:
+        os.unlink(os.path.join(profile, "DevToolsActivePort"))
+    except OSError:
+        pass
+    cmd = [
+        browser, "--user-data-dir=" + profile, "--no-first-run",
+        "--no-default-browser-check", "--new-window",
+        "--remote-debugging-port=0", "--remote-allow-origins=*",
+    ]
+    if args.login_proxy:
+        cmd.append("--proxy-server=" + args.login_proxy)
+    cmd.append("https://accounts.google.com/ServiceLogin?continue="
+               "https%3A%2F%2Fgemini.google.com%2Fapp")
+    print("opening Google sign-in in an isolated browser profile:", profile, flush=True)
+    print("1) sign in with the Google account you use for Gemini", flush=True)
+    print("2) when sign-in succeeds I detect it and close the window automatically", flush=True)
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:                       # noqa: BLE001
+        print("error opening browser: %s" % exc, file=sys.stderr)
+        return 1
+
+    ws = None
+    logged_in = False
+    try:
+        try:
+            ws = _cdp_connect(profile, timeout_s=20.0)
+        except Exception as exc:                   # noqa: BLE001
+            ws = None
+            print("warning: live sign-in detection unavailable (%s); "
+                  "close the browser window after signing in." % exc, file=sys.stderr, flush=True)
+        if ws is not None:
+            print("waiting for Google sign-in…", flush=True)
+            msg_id = 0
+            while proc.poll() is None:
+                try:
+                    msg_id += 1
+                    if _cdp_has_google_session(ws, msg_id):
+                        logged_in = True
+                        print("Google account connected — closing the browser window…", flush=True)
+                        try:
+                            _cdp_call(ws, msg_id + 1, "Browser.close")
+                        except Exception:          # noqa: BLE001
+                            pass
+                        break
+                except Exception:                  # noqa: BLE001 — DevTools connection closed/restarted
+                    time.sleep(0.4)
+                time.sleep(0.8)
+        else:
+            proc.wait()
+    except KeyboardInterrupt:
+        print("\ninterrupted; closing the probe browser…", file=sys.stderr)
+        if ws is not None:
+            try:
+                _cdp_call(ws, 99999, "Browser.close")
+            except Exception:                      # noqa: BLE001
+                pass
+        proc.terminate()
+        return 130
+    finally:
+        if ws is not None:
+            ws.close()
+        try:
+            proc.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    if cookies_logged_in(profile):
+        print("signed in: Google session cookies are saved in the probe profile.", flush=True)
+        return 0
+    if logged_in:
+        print("sign-in looked complete but session cookies were not found; try --gemini-login again.",
+              file=sys.stderr)
+    else:
+        print("no Google session cookies found; sign-in did not complete. Try --gemini-login again.",
+              file=sys.stderr)
+    return 1
+
+
+# ---------------------------------------------------------------------------
+# Local test
+# ---------------------------------------------------------------------------
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_for_port(port: int, deadline_s: float, proc=None) -> bool:
+    end = time.monotonic() + deadline_s
+    while time.monotonic() < end:
+        if proc is not None and proc.poll() is not None:
+            return False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                return True
+        except OSError:
+            time.sleep(0.05)
+    return False
+
+def wait_for_ports(ports: list[int], deadline_s: float, proc=None) -> bool:
+    end = time.monotonic() + deadline_s
+    pending = set(ports)
+    while pending and time.monotonic() < end:
+        if proc is not None and proc.poll() is not None:
+            return False
+        for port in list(pending):
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+                    pending.discard(port)
+            except OSError:
+                pass
+        if pending:
+            time.sleep(0.05)
+    return not pending
+
+def _kill_proc(proc) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+
+def _recv_until(sock: socket.socket, marker: bytes, limit: int = 65536) -> bytes:
+    data = b""
+    while marker not in data and len(data) < limit:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+class _MiniWS:
+    """Tiny RFC6455 client, enough for Chrome DevTools protocol over localhost."""
+
+    def __init__(self, host: str, port: int, path: str, timeout_s: float = 10.0):
+        self.sock = socket.create_connection((host, port), timeout=timeout_s)
+        self.sock.settimeout(timeout_s)
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        request = (
+            "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\n"
+            "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n" % (path, host, port, key)
+        )
+        self.sock.sendall(request.encode("ascii"))
+        head = _recv_until(self.sock, b"\r\n\r\n", 16384)
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            raise OSError("websocket upgrade failed: %s" % head.split(b"\r\n", 1)[0][:80])
+        self.buf = b""
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise EOFError("websocket closed")
+            self.buf += chunk
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        mask = os.urandom(4)
+        header = bytearray([0x80 | opcode])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_message(self) -> str:
+        fragments = []
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else None
+            payload = self._read_exact(length)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            if opcode == 0x9:                    # ping -> pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0x8:                    # close
+                raise EOFError("websocket closed by peer")
+            if opcode in (0x0, 0x1, 0x2):
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", "replace")
+
+    def close(self) -> None:
+        try:
+            self._send_frame(0x8, b"")
+        except Exception:                          # noqa: BLE001
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _cdp_connect(profile_dir: str, timeout_s: float = 15.0) -> _MiniWS:
+    port_file = os.path.join(profile_dir, "DevToolsActivePort")
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if os.path.isfile(port_file):
+            try:
+                lines = open(port_file, encoding="utf-8").read().splitlines()
+                if len(lines) >= 2 and lines[0].strip().isdigit():
+                    return _MiniWS("127.0.0.1", int(lines[0].strip()), lines[1].strip())
+            except Exception:                      # noqa: BLE001 — file may be mid-write
+                pass
+        time.sleep(0.15)
+    raise TimeoutError("DevToolsActivePort was not created")
+
+
+def _cdp_call(ws: _MiniWS, msg_id: int, method: str, params: dict | None = None) -> dict:
+    ws.send_text(json.dumps({"id": msg_id, "method": method, "params": params or {}}))
+    while True:
+        text = ws.recv_message()
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        if data.get("id") == msg_id:
+            if "error" in data:
+                raise RuntimeError(str(data["error"]))
+            return data.get("result") or {}
+
+
+def _cdp_has_google_session(ws: _MiniWS, msg_id: int) -> bool:
+    result = _cdp_call(ws, msg_id, "Storage.getCookies")
+    names = set()
+    for cookie in result.get("cookies") or []:
+        domain = str(cookie.get("domain") or "").lower()
+        if "google.com" in domain:
+            names.add(str(cookie.get("name") or "").lower())
+    has_sapisid = bool(names & {"sapisid", "__secure-3papisid", "__secure-1papisid"})
+    has_sid = bool(names & {"sid", "__secure-3psid", "__secure-1psid"})
+    return has_sapisid and has_sid
+
+
+def proxy_fetch(proxy_host: str, proxy_port: int, url: str, timeout_s: float,
+                max_bytes: int = 0, max_time_s: float | None = None) -> dict:
+    """Fetch *url* through an HTTP CONNECT proxy (the local sing-box inbound).
+
+    Returns status/error/body/bytes/elapsed_s/partial/capped. With max_bytes > 0
+    the response body is read up to that many bytes (used for speed and page
+    checks); max_time_s stops the sample early once that time has elapsed
+    (adaptive speed sampling), while socket timeouts after partial data are
+    kept as partial results.
+    """
+    out = {"status": 0, "error": "", "body": b"", "bytes": 0,
+           "elapsed_s": 0.0, "partial": False, "capped": False}
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname
+    if not host:
+        out["error"] = "bad URL"
+        return out
+    scheme = parts.scheme or "https"
+    target_port = parts.port or (443 if scheme == "https" else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    target = "%s:%d" % (host, target_port)
+    sock = None
+    try:
+        sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout_s)
+        sock.settimeout(timeout_s)
+        sock.sendall((
+            "CONNECT %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n\r\n"
+            % (target, target, USER_AGENT)).encode())
+        head = _recv_until(sock, b"\r\n\r\n")
+        if b"\r\n\r\n" not in head:
+            out["error"] = "proxy closed during CONNECT"
+            return out
+        status_line = head.split(b"\r\n", 1)[0].split(b" ")
+        if len(status_line) < 2 or status_line[1] != b"200":
+            out["error"] = "CONNECT refused (%s)" % head.split(b"\r\n", 1)[0].decode("latin1", "replace")[:80]
+            return out
+        if scheme == "https":
+            ctx = _edge_ssl_context()
+            sock = ctx.wrap_socket(sock, server_hostname=host)
+            sock.settimeout(timeout_s)
+        started = time.perf_counter()
+        sock.sendall((
+            "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+            "Accept: */*\r\nConnection: close\r\n\r\n"
+            % (path, parts.netloc or host, USER_AGENT)).encode())
+        raw = _recv_until(sock, b"\r\n\r\n", limit=65536)
+        if not raw:
+            out["error"] = "empty response"
+            return out
+        if b"\r\n\r\n" not in raw:
+            out["error"] = "incomplete response headers"
+            return out
+        header, _, rest = raw.partition(b"\r\n\r\n")
+        status_line = header.split(b"\r\n", 1)[0].split(b" ")
+        code = int(status_line[1]) if len(status_line) > 1 and status_line[1].isdigit() else 0
+        out["status"] = code
+        if max_bytes <= 0:
+            out["elapsed_s"] = time.perf_counter() - started
+            return out
+        chunks = [rest[:max_bytes]]
+        total = len(chunks[0])
+        deadline = started + max(timeout_s, 1.0)
+        cap_deadline = started + float(max_time_s) if max_time_s else None
+        while total < max_bytes:
+            now = time.perf_counter()
+            if cap_deadline is not None and now >= cap_deadline:
+                out["capped"] = True
+                break
+            remaining = deadline - now
+            if remaining <= 0:
+                out["partial"] = True
+                break
+            if cap_deadline is not None:
+                remaining = min(remaining, max(0.05, cap_deadline - now))
+            sock.settimeout(min(timeout_s, max(remaining, 0.05)))
+            try:
+                chunk = sock.recv(min(65536, max_bytes - total))
+            except (socket.timeout, TimeoutError):
+                out["partial"] = True
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        out["body"] = b"".join(chunks)
+        out["bytes"] = total
+        out["elapsed_s"] = time.perf_counter() - started
+        return out
+    except Exception as exc:  # noqa: BLE001 - every network error means failed config
+        out["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
+        return out
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def http_via_proxy_connect(proxy_host: str, proxy_port: int, url: str,
+                           timeout_s: float) -> tuple[bool, str]:
+    """One HTTPS GET through an HTTP CONNECT proxy; True only for 2xx."""
+    res = proxy_fetch(proxy_host, proxy_port, url, timeout_s, max_bytes=0)
+    if res["error"] and not res["status"]:
+        return False, res["error"]
+    code = res["status"]
+    if 200 <= code < 300:
+        return True, ""
+    if 300 <= code < 400:
+        return False, "redirect %d" % code
+    return False, "HTTP %d" % code
+
+
+def _trace_country(body: bytes) -> str:
+    for line in body.decode("utf-8", "ignore").splitlines():
+        if line.startswith("loc="):
+            return line.split("=", 1)[1].strip().upper()[:8]
+    return ""
+
+
+def _edge_ssl_context() -> ssl.SSLContext:
+    global _EDGE_SSL_CTX
+    if _EDGE_SSL_CTX is None:
+        with _EDGE_SSL_LOCK:
+            if _EDGE_SSL_CTX is None:
+                _EDGE_SSL_CTX = ssl.create_default_context()
+    return _EDGE_SSL_CTX
+
+
+def edge_probe(ip: str, port: int, sni: str, host: str, path: str = "/",
+               timeout_s: float = SNI_TIMEOUT_S) -> dict:
+    """Direct TLS + HTTP probe from this machine to a Cloudflare edge IP.
+
+    Used for SNI diagnosis: canary calls use speed.cloudflare.com; target
+    calls use the real worker/Pages SNI and Host from a candidate.
+    """
+    out = {"ok": False, "status": 0, "error": "", "error_type": "",
+           "latency_ms": None}
+    if not sni:
+        out.update(error="empty SNI", error_type="input")
+        return out
+    started = time.perf_counter()
+    conn = None
+    raw = None
+    try:
+        raw = socket.create_connection((ip, int(port)), timeout=timeout_s)
+        conn = _edge_ssl_context().wrap_socket(raw, server_hostname=sni)
+        try:
+            conn.settimeout(timeout_s)
+            conn.sendall((
+                "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+                "Accept: */*\r\nConnection: close\r\n\r\n"
+                % (path or "/", host or sni, USER_AGENT)).encode("ascii", "ignore"))
+            data = b""
+            while b"\r\n" not in data and len(data) < 16384:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    except ssl.SSLCertVerificationError as exc:
+        out.update(error="cert: %s" % str(exc)[:120], error_type="cert")
+    except ssl.SSLError as exc:
+        out.update(error="tls: %s" % str(exc)[:120], error_type="tls")
+    except (socket.timeout, TimeoutError):
+        out.update(error="timeout", error_type="timeout")
+    except ConnectionResetError:
+        out.update(error="connection reset", error_type="reset")
+    except ConnectionRefusedError:
+        out.update(error="connection refused", error_type="refused")
+    except OSError as exc:
+        out.update(error="os: %s" % str(exc)[:120], error_type="os")
+    finally:
+        if conn is None and raw is not None:
+            try:
+                raw.close()
+            except OSError:
+                pass
+        out["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+    if out["error_type"]:
+        return out
+    if not data:
+        out.update(error="no response", error_type="no_response")
+        return out
+    status_line = data.split(b"\r\n", 1)[0].split(b" ")
+    code = int(status_line[1]) if len(status_line) > 1 and status_line[1].isdigit() else 0
+    out["status"] = code
+    if 100 <= code < 600:
+        out["ok"] = True
+    else:
+        out.update(error="bad response", error_type="http")
+    return out
+
+
+def _cached_canary(ip: str, port: int, timeout_s: float) -> bool:
+    key = (ip, int(port))
+    with _CANARY_LOCK:
+        if key in _CANARY_CACHE:
+            return bool(_CANARY_CACHE[key])
+    probe = edge_probe(ip, port, EDGE_TRACE_HOST, EDGE_TRACE_HOST,
+                       EDGE_TRACE_PATH, timeout_s)
+    ok = bool(probe.get("ok") and int(probe.get("status") or 0) == 200)
+    with _CANARY_LOCK:
+        _CANARY_CACHE[key] = ok
+    return ok
+
+
+def classify_local_sni(attempts: list[dict]) -> dict:
+    if not attempts:
+        return {"status": "skipped", "sni_ok": None, "sni_blocked": False,
+                "error": "no clean Cloudflare edge IP", "ip": ""}
+    for attempt in attempts:
+        if attempt.get("sni_ok"):
+            return {"status": "ok", "sni_ok": True, "sni_blocked": False,
+                    "error": "", "ip": attempt.get("ip", "")}
+    if any(a.get("canary_ok") for a in attempts):
+        bad = attempts[0]
+        return {"status": "blocked", "sni_ok": False, "sni_blocked": True,
+                "error": bad.get("sni_error", "") or "SNI failed while canary edge worked",
+                "ip": bad.get("ip", "")}
+    bad = attempts[0]
+    return {"status": "edge_unreachable", "sni_ok": None, "sni_blocked": False,
+            "error": bad.get("sni_error", "") or "no clean Cloudflare edge reachable",
+            "ip": bad.get("ip", "")}
+
+
+def diagnose_sni_from_laptop(sni: str, host: str, port: int,
+                             cf_ips: list | None, *, max_ips: int = 2,
+                             timeout_s: float = SNI_TIMEOUT_S) -> dict:
+    if port not in CF_HTTPS_PORTS:
+        port = 443
+    values: list[str] = []
+    for entry in cf_ips or []:
+        value = str(entry.get("ip") if isinstance(entry, dict) else entry or "").strip()
+        if value and value not in values:
+            values.append(value)
+        if len(values) >= max(1, int(max_ips)):
+            break
+    attempts: list[dict] = []
+    for ip in values:
+        canary_ok = _cached_canary(ip, port, timeout_s)
+        real = edge_probe(ip, port, sni, host or sni, "/", timeout_s)
+        attempts.append({
+            "ip": ip, "canary_ok": canary_ok,
+            "sni_ok": bool(real.get("ok")),
+            "sni_status": int(real.get("status") or 0),
+            "sni_error": real.get("error", ""),
+            "sni_error_type": real.get("error_type", ""),
+            "latency_ms": real.get("latency_ms"),
+        })
+        if real.get("ok"):
+            break
+    return {"attempts": attempts, **classify_local_sni(attempts)}
+
+
+def _apply_sni_diagnosis(result: dict, candidate: dict,
+                         cf_ips: list | None, timeout_s: float) -> dict:
+    if result.get("sni_status"):
+        return result
+    if not result.get("cf_fronted"):
+        result["sni_status"] = "skipped"
+        return result
+    if result.get("ok"):
+        result["sni_ok"] = True
+        result["sni_status"] = "ok"
+        result["sni_blocked"] = False
+        return result
+    sni = str(candidate.get("sni") or candidate.get("host") or "").strip()
+    host = str(candidate.get("host") or sni).strip()
+    if not sni:
+        result["sni_status"] = "error"
+        result["sni_error"] = "candidate has no SNI"
+        return result
+    verdict = diagnose_sni_from_laptop(
+        sni, host, int(candidate.get("port") or 443), cf_ips,
+        timeout_s=timeout_s)
+    result["sni_ok"] = verdict.get("sni_ok")
+    result["sni_blocked"] = bool(verdict.get("sni_blocked"))
+    result["sni_status"] = verdict.get("status", "")
+    result["sni_error"] = verdict.get("error", "")
+    result["sni_ip"] = verdict.get("ip", "")
+    return result
+
+
+def _empty_candidate_result(candidate: dict) -> dict:
+    return {
+        "tag": str(candidate.get("tag") or ""),
+        "ok": False,
+        "latency_ms": None,
+        "error": "",
+        "speed_error": "",
+        "speed_mbps": None,
+        "speed_bytes": 0,
+        "speed_ok": False,
+        "google_ok": None,
+        "gemini_ok": None,
+        "gemini_api_ok": None,
+        "gemini_web_ok": None,
+        "gemini_method": "none",
+        "gemini_error": "",
+        "connected": False,
+        "fast": False,
+        "country": "",
+        "scheme": candidate.get("scheme"),
+        "server": candidate.get("server"),
+        "port": candidate.get("port"),
+        "sni": str(candidate.get("sni") or ""),
+        "host": str(candidate.get("host") or ""),
+        "cf_fronted": bool(candidate.get("cf_fronted")),
+        "cf_variant": bool(candidate.get("cf_variant")),
+        "variant_of": str(candidate.get("variant_of") or ""),
+        "clean_ip": str(candidate.get("clean_ip") or ""),
+        "sni_ok": None,
+        "sni_blocked": False,
+        "sni_status": "",
+        "sni_error": "",
+        "sni_ip": "",
+    }
+
+
+def _group_singbox_config(candidates: list[dict], ports: list[int]) -> dict:
+    inbounds = []
+    outbounds = []
+    rules = []
+    for index, (candidate, port) in enumerate(zip(candidates, ports)):
+        profile = copy.deepcopy(candidate.get("profile") or {})
+        profile["tag"] = "p-%d" % index
+        outbounds.append(profile)
+        inbounds.append({
+            "type": "mixed", "tag": "in-%d" % index,
+            "listen": "127.0.0.1", "listen_port": port,
+        })
+        rules.append({"inbound": ["in-%d" % index], "outbound": "p-%d" % index})
+    return {
+        "log": {"level": "error"},
+        "inbounds": inbounds,
+        "outbounds": outbounds,
+        "route": {"rules": rules, "final": "p-0"},
+    }
+
+
+def _run_checks_on_port(candidate: dict, port: int, *,
+                        test_url: str, timeout_s: float,
+                        speed_url: str = DEFAULT_SPEED_URL,
+                        speed_bytes: int = 1_000_000,
+                        speed_timeout_s: float = 12.0,
+                        speed_sample_s: float = LOCAL_SPEED_SAMPLE_S,
+                        speed_min_bytes: int = 65536,
+                        min_speed_mbps: float = 0.5,
+                        fast_mbps: float = 2.0,
+                        google_url: str = GOOGLE_URL,
+                        gemini_api_url: str = GEMINI_API_URL,
+                        gemini_web_url: str = GEMINI_WEB_URL,
+                        trace_url: str = TRACE_URL,
+                        gemini_check: str = "off",
+                        gemini_browser: str | None = None,
+                        gemini_profile: str | None = None,
+                        gemini_logged_in: bool = False,
+                        gemini_timeout_s: float = 45.0,
+                        gemini_vt_ms: int = 18000,
+                        cf_ips: list | None = None,
+                        sni_timeout_s: float = SNI_TIMEOUT_S) -> dict:
+    result = _empty_candidate_result(candidate)
+    try:
+        # 1) basic reachability / latency
+        started = time.perf_counter()
+        base = proxy_fetch("127.0.0.1", port, test_url, timeout_s, max_bytes=0)
+        elapsed = (time.perf_counter() - started) * 1000.0
+        code = base["status"]
+        if base["error"] and not code:
+            result["error"] = base["error"]
+            return _apply_sni_diagnosis(result, candidate, cf_ips, sni_timeout_s)
+        if not 200 <= code < 300:
+            result["error"] = ("redirect %d" % code) if 300 <= code < 400 else "HTTP %d" % code
+            return _apply_sni_diagnosis(result, candidate, cf_ips, sni_timeout_s)
+        result["ok"] = True
+        result["latency_ms"] = round(elapsed, 1)
+        _apply_sni_diagnosis(result, candidate, cf_ips, sni_timeout_s)
+
+        # 2) real download speed through the same tunnel (adaptive time cap)
+        sample_cap = float(speed_sample_s) if speed_sample_s and speed_sample_s > 0 else None
+        speed = proxy_fetch(
+            "127.0.0.1", port, speed_url, speed_timeout_s,
+            max_bytes=max(1, int(speed_bytes)),
+            max_time_s=min(sample_cap, speed_timeout_s) if sample_cap else None,
+        )
+        s_code = speed["status"]
+        s_bytes = int(speed["bytes"])
+        result["speed_bytes"] = s_bytes
+        s_elapsed = float(speed["elapsed_s"] or 0.0)
+        if s_code in (200, 206) and s_bytes >= min(speed_min_bytes, speed_bytes) and s_elapsed > 0:
+            mbps = s_bytes * 8.0 / s_elapsed / 1_000_000.0
+            result["speed_mbps"] = round(mbps, 3)
+            result["speed_ok"] = True
+            if speed["partial"] and not speed["capped"]:
+                result["speed_error"] = "partial sample"
+        else:
+            result["speed_error"] = speed["error"] or (
+                "HTTP %d (%d bytes)" % (s_code, s_bytes) if s_code else "no speed data")
+        connected = bool(result["speed_ok"] and result["speed_mbps"] is not None
+                         and result["speed_mbps"] >= min_speed_mbps)
+        result["connected"] = connected
+        result["fast"] = bool(connected and result["speed_mbps"] >= fast_mbps)
+        if not connected:
+            return result
+
+        # 3) exit country (best effort)
+        trace = proxy_fetch("127.0.0.1", port, trace_url, min(timeout_s, 6.0),
+                            max_bytes=4096)
+        if trace["status"] == 200:
+            result["country"] = _trace_country(trace["body"])
+
+        # 4) Google
+        google = proxy_fetch("127.0.0.1", port, google_url, timeout_s, max_bytes=0)
+        result["google_ok"] = bool(200 <= google["status"] < 300)
+
+        # 5) Gemini: API endpoint (400 "API key not valid" = reachable, 403 = refused)
+        api = proxy_fetch("127.0.0.1", port, gemini_api_url, timeout_s, max_bytes=0)
+        api_code = api["status"]
+        api_ok = bool(api_code in (400, 429) or 200 <= api_code < 300)
+        result["gemini_api_ok"] = api_ok
+
+        mode = (gemini_check or "auto").lower()
+        if mode == "off":
+            result["gemini_method"] = "none"
+            result["gemini_error"] = "Gemini check disabled"
+        elif mode == "http":
+            web = proxy_fetch("127.0.0.1", port, gemini_web_url, timeout_s,
+                              max_bytes=65536)
+            web_code = web["status"]
+            body_lower = web["body"].lower()
+            region_blocked = any(p in body_lower for p in _REGION_BLOCK_PHRASES)
+            web_ok = bool(200 <= web_code < 400 and not region_blocked)
+            result["gemini_web_ok"] = web_ok
+            result["gemini_ok"] = bool(api_ok and web_ok)
+            result["gemini_method"] = "http"
+            if not result["gemini_ok"]:
+                result["gemini_error"] = "HTTP probe: api_ok=%s web_ok=%s" % (api_ok, web_ok)
+        else:
+            result["gemini_method"] = "browser"
+            browser = gemini_browser or find_browser()
+            profile_dir = gemini_profile or default_gemini_profile()
+            signed_in = bool(gemini_logged_in) if gemini_logged_in else cookies_logged_in(profile_dir)
+            if not browser:
+                result["gemini_ok"] = None
+                result["gemini_error"] = "no Chromium browser found (pass --gemini-browser)"
+            elif not signed_in:
+                result["gemini_ok"] = None
+                result["gemini_error"] = ("Gemini not verified: probe browser profile is not signed in "
+                                          "(run 'python local_probe.py --gemini-login' once)")
+            else:
+                dom, berr = run_gemini_browser(
+                    browser, profile_dir, port,
+                    timeout_s=gemini_timeout_s, virtual_time_ms=gemini_vt_ms)
+                if berr:
+                    result["gemini_ok"] = None
+                    result["gemini_error"] = "Gemini browser: " + berr
+                else:
+                    verdict, reason = classify_gemini_dom(dom, True)
+                    result["gemini_ok"] = verdict
+                    result["gemini_error"] = reason
+                    result["gemini_web_ok"] = verdict
+        return _apply_sni_diagnosis(result, candidate, cf_ips, sni_timeout_s)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+        return result
+
+
+def test_candidate(candidate: dict, *, binary: str, test_url: str,
+                   timeout_s: float, startup_s: float,
+                   speed_url: str = DEFAULT_SPEED_URL,
+                   speed_bytes: int = 1_000_000,
+                   speed_timeout_s: float = 12.0,
+                   speed_sample_s: float = LOCAL_SPEED_SAMPLE_S,
+                   speed_min_bytes: int = 65536,
+                   min_speed_mbps: float = 0.5,
+                   fast_mbps: float = 2.0,
+                   google_url: str = GOOGLE_URL,
+                   gemini_api_url: str = GEMINI_API_URL,
+                   gemini_web_url: str = GEMINI_WEB_URL,
+                   trace_url: str = TRACE_URL,
+                   gemini_check: str = "off",
+                   gemini_browser: str | None = None,
+                   gemini_profile: str | None = None,
+                   gemini_logged_in: bool = False,
+                   gemini_timeout_s: float = 45.0,
+                   gemini_vt_ms: int = 18000,
+                   cf_ips: list | None = None,
+                   sni_timeout_s: float = SNI_TIMEOUT_S) -> dict:
+    """Run one candidate in its own sing-box process (fallback path)."""
+    result = _empty_candidate_result(candidate)
+    profile = candidate.get("profile")
+    if not isinstance(profile, dict):
+        result["error"] = "server sent no profile"
+        return _apply_sni_diagnosis(result, candidate, cf_ips, sni_timeout_s)
+    port = free_port()
+    config = {
+        "log": {"level": "error"},
+        "inbounds": [{
+            "type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": port,
+        }],
+        "outbounds": [profile],
+    }
+    tmpdir = tempfile.mkdtemp(prefix="pg-local-")
+    cfg_path = os.path.join(tmpdir, "config.json")
+    proc = None
+    try:
+        with open(cfg_path, "w", encoding="utf-8") as handle:
+            json.dump(config, handle)
+        proc = subprocess.Popen(
+            [binary, "run", "-c", cfg_path],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+        )
+        if not wait_for_port(port, startup_s, proc):
+            result["error"] = "core did not start"
+            return _apply_sni_diagnosis(result, candidate, cf_ips, sni_timeout_s)
+        return _run_checks_on_port(
+            candidate, port, test_url=test_url, timeout_s=timeout_s,
+            speed_url=speed_url, speed_bytes=speed_bytes,
+            speed_timeout_s=speed_timeout_s, speed_sample_s=speed_sample_s,
+            speed_min_bytes=speed_min_bytes,
+            min_speed_mbps=min_speed_mbps, fast_mbps=fast_mbps,
+            google_url=google_url, gemini_api_url=gemini_api_url,
+            gemini_web_url=gemini_web_url, trace_url=trace_url,
+            gemini_check=gemini_check, gemini_browser=gemini_browser,
+            gemini_profile=gemini_profile, gemini_logged_in=gemini_logged_in,
+            gemini_timeout_s=gemini_timeout_s, gemini_vt_ms=gemini_vt_ms,
+            cf_ips=cf_ips, sni_timeout_s=sni_timeout_s,
+        )
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:120])
+        return _apply_sni_diagnosis(result, candidate, cf_ips, sni_timeout_s)
+    finally:
+        _kill_proc(proc)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def probe_candidates(candidates: list[dict], *, binary: str, test_url: str,
+                     timeout_s: float, startup_s: float,
+                     speed_url: str = DEFAULT_SPEED_URL,
+                     speed_bytes: int = 1_000_000,
+                     speed_timeout_s: float = 12.0,
+                     speed_sample_s: float = LOCAL_SPEED_SAMPLE_S,
+                     min_speed_mbps: float = 0.5,
+                     fast_mbps: float = 2.0,
+                     concurrency: int = 3,
+                     progress_cb=None, stop_event=None,
+                     gemini_check: str = "auto",
+                     gemini_browser: str | None = None,
+                     gemini_profile: str | None = None,
+                     gemini_logged_in: bool | None = None,
+                     gemini_timeout_s: float = 45.0,
+                     gemini_vt_ms: int = 18000,
+                     cf_ips: list | None = None,
+                     sni_timeout_s: float = SNI_TIMEOUT_S,
+                     local_batch_size: int = LOCAL_BATCH_SIZE) -> list[dict]:
+    """Test candidates in batches sharing one sing-box process each.
+
+    Candidates are packed into one core process with a dedicated inbound and
+    route per candidate; checks (base, adaptive speed, traces, Gemini) run
+    concurrently inside the batch, bounded by ``concurrency``. If a batch
+    config fails to start, that batch falls back to one process per candidate.
+    """
+    results: list[dict] = []
+    lock = threading.Lock()
+    total = len(candidates)
+    if gemini_check in ("auto", "browser"):
+        if gemini_browser is None:
+            gemini_browser = find_browser()
+        if gemini_profile is None:
+            gemini_profile = default_gemini_profile()
+        if gemini_logged_in is None:
+            gemini_logged_in = cookies_logged_in(gemini_profile)
+
+    def record(res: dict | None) -> None:
+        if res is None:
+            return
+        with lock:
+            results.append(res)
+            done = len(results)
+        if progress_cb is not None:
+            try:
+                progress_cb(res, done, total)
+            except Exception:                  # noqa: BLE001
+                pass
+
+    check_kwargs = dict(
+        test_url=test_url, timeout_s=timeout_s,
+        speed_url=speed_url, speed_bytes=speed_bytes,
+        speed_timeout_s=speed_timeout_s, speed_sample_s=speed_sample_s,
+        min_speed_mbps=min_speed_mbps, fast_mbps=fast_mbps,
+        gemini_check=gemini_check, gemini_browser=gemini_browser,
+        gemini_profile=gemini_profile, gemini_logged_in=bool(gemini_logged_in),
+        gemini_timeout_s=gemini_timeout_s, gemini_vt_ms=gemini_vt_ms,
+        cf_ips=cf_ips, sni_timeout_s=sni_timeout_s,
+    )
+    single_kwargs = dict(
+        binary=binary, startup_s=startup_s, **check_kwargs,
+    )
+
+    valid: list[dict] = []
+    for candidate in candidates:
+        if isinstance(candidate.get("profile"), dict):
+            valid.append(candidate)
+        else:
+            res = _empty_candidate_result(candidate)
+            res["error"] = "server sent no profile"
+            record(_apply_sni_diagnosis(res, candidate, cf_ips, sni_timeout_s))
+
+    size = max(1, int(local_batch_size))
+    workers = max(1, int(concurrency))
+    for offset in range(0, len(valid), size):
+        if stop_event is not None and stop_event.is_set():
+            break
+        batch = valid[offset:offset + size]
+        ports: list[int] = []
+        while len(ports) < len(batch):
+            port = free_port()
+            if port not in ports:
+                ports.append(port)
+        tmpdir = tempfile.mkdtemp(prefix="pg-local-group-")
+        cfg_path = os.path.join(tmpdir, "config.json")
+        proc = None
+        started_ok = False
+        try:
+            try:
+                config = _group_singbox_config(batch, ports)
+                with open(cfg_path, "w", encoding="utf-8") as handle:
+                    json.dump(config, handle)
+                proc = subprocess.Popen(
+                    [binary, "run", "-c", cfg_path],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                )
+                started_ok = wait_for_ports(ports, startup_s, proc)
+            except Exception:                  # noqa: BLE001 — fallback below
+                started_ok = False
+            if started_ok:
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(workers, len(batch))) as pool:
+                    futures = [
+                        pool.submit(_run_checks_on_port, cand, port, **check_kwargs)
+                        for cand, port in zip(batch, ports)
+                    ]
+                    for future in concurrent.futures.as_completed(futures):
+                        try:
+                            record(future.result())
+                        except Exception as exc:  # noqa: BLE001
+                            record({"tag": "", "ok": False, "error": str(exc)})
+            else:
+                _kill_proc(proc)
+                proc = None
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=min(workers, len(batch))) as pool:
+                    futures = [
+                        pool.submit(test_candidate, cand, **single_kwargs)
+                        for cand in batch
+                    ]
+                    for future in concurrent.futures.as_completed(futures):
+                        try:
+                            record(future.result())
+                        except Exception as exc:  # noqa: BLE001
+                            record({"tag": "", "ok": False, "error": str(exc)})
+        finally:
+            _kill_proc(proc)
+            proc = None
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    results.sort(key=lambda r: (
+        not bool(r.get("connected")),
+        -(float(r["speed_mbps"]) if r.get("speed_mbps") is not None else -1.0),
+        float(r["latency_ms"]) if r.get("latency_ms") is not None else 1e9,
+    ))
+    return results
+
+
+def summarize(results: list[dict]) -> dict:
+    return {
+        "tested": len(results),
+        "ok": sum(1 for r in results if r.get("ok")),
+        "connected": sum(1 for r in results if r.get("connected")),
+        "fast": sum(1 for r in results if r.get("fast")),
+        "google": sum(1 for r in results if r.get("google_ok")),
+        "gemini": sum(1 for r in results if r.get("gemini_ok")),
+        "sni_blocked": sum(1 for r in results if r.get("sni_blocked")),
+        "sni_ok": sum(1 for r in results if r.get("sni_ok") is True),
+        "cf_variant": sum(1 for r in results if r.get("cf_variant")),
+        "cf_variant_ok": sum(1 for r in results if r.get("cf_variant") and r.get("connected")),
+    }
+
+
+def run_probe(args, password: str) -> int:
+    server = args.server
+    token = getattr(args, "token", "")
+    client_name = args.client or "local"
+    network = normalize_network(getattr(args, "network", None))
+    client_q = urllib.parse.quote(client_name)
+    network_q = urllib.parse.quote(network)
+    print("fetching candidates from %s (network=%s) …" % (
+        server, NETWORK_LABELS_FA.get(network, network)), flush=True)
+    if args.tag:
+        wanted = {str(t).strip() for t in args.tag if str(t).strip()}
+        candidates = []
+        cf_ips = []
+        offset = 0
+        while wanted:
+            page = api_request(
+                server,
+                "/api/local/candidates?limit=500&offset=%d&client=%s&network=%s&force=1" % (
+                    offset, client_q, network_q),
+                user=args.user, password=password, timeout=60, token=token)
+            batch = page.get("candidates") or []
+            if page.get("cf_ips") and not cf_ips:
+                cf_ips = page.get("cf_ips") or []
+            candidates.extend(c for c in batch if c.get("tag") in wanted)
+            offset += len(batch)
+            if not batch or offset >= int(page.get("total") or 0):
+                break
+            if len(candidates) >= len(wanted):
+                break
+        test_url = getattr(args, "_test_url", None) or "https://www.gstatic.com/generate_204"
+        total = len(candidates)
+        if candidates:
+            d = api_request(server, "/api/local/candidates?limit=1&offset=0",
+                            user=args.user, password=password, timeout=60, token=token)
+            test_url = d.get("test_url") or test_url
+            cf_ips = d.get("cf_ips") or cf_ips
+    else:
+        query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s%s" % (
+            args.limit, args.offset, client_q, network_q,
+            "&force=1" if getattr(args, "force", False) else "")
+        data = api_request(server, query, user=args.user, password=password, timeout=60, token=token)
+        candidates = data.get("candidates") or []
+        cf_ips = data.get("cf_ips") or []
+        test_url = data.get("test_url") or "https://www.gstatic.com/generate_204"
+        total = data.get("total", len(candidates))
+        if data.get("skipped_client_dead") or data.get("skipped_client_cached"):
+            print("profile memory (%s/%s): %d dead skipped, %d cached-ok skipped, %d due for re-test" % (
+                client_name, network, data.get("skipped_client_dead", 0),
+                data.get("skipped_client_cached", 0), data.get("retest_due", 0)), flush=True)
+    if not candidates:
+        print("no candidates returned (total=%s)" % total)
+        return 0
+    print("got %d candidate(s) from %s available; test_url=%s" % (
+        len(candidates), total, test_url), flush=True)
+
+    cache_dir = args.cache_dir or default_data_dir()
+    binary = download_binary(server, args.user, password, cache_dir, args.binary, token=token)
+    print("sing-box: %s" % binary, flush=True)
+
+    gemini_check = getattr(args, "gemini_check", "auto")
+    gemini_browser = None
+    gemini_profile = getattr(args, "gemini_profile", None) or default_gemini_profile()
+    gemini_logged_in = False
+    if gemini_check in ("auto", "browser"):
+        gemini_browser = find_browser(getattr(args, "gemini_browser", None))
+        gemini_logged_in = cookies_logged_in(gemini_profile) if gemini_browser else False
+        if not gemini_browser:
+            print("Gemini check: no Chrome/Edge/Brave found — Gemini results will be 'unknown'.", flush=True)
+        elif not gemini_logged_in:
+            print("Gemini check: probe browser profile is not signed in — Gemini results will be 'unknown'. "
+                  "Run once: python local_probe.py --gemini-login", flush=True)
+        else:
+            print("Gemini check: signed-in browser profile will render gemini.google.com/app.", flush=True)
+
+    started = time.monotonic()
+    total_candidates = len(candidates)
+
+    def progress(res, done, total):
+        if res.get("connected"):
+            state = "CONN"
+        elif res.get("ok"):
+            state = "SLOW"
+        else:
+            state = "FAIL"
+        ms = (" %6.0fms" % res["latency_ms"]) if res["latency_ms"] is not None else "        "
+        sp = (" %6.2fMbps" % res["speed_mbps"]) if res["speed_mbps"] is not None else "          "
+        tags = []
+        if res.get("fast"):
+            tags.append("FAST")
+        if res.get("google_ok"):
+            tags.append("G")
+        if res.get("gemini_ok") is True:
+            tags.append("GEM")
+        elif res.get("gemini_ok") is False:
+            tags.append("NOGEM")
+        if res.get("cf_variant"):
+            tags.append("CF-ADDR")
+        if res.get("sni_blocked"):
+            tags.append("SNIBLK")
+        elif res.get("sni_ok") is True and not res.get("ok"):
+            tags.append("SNIOK")
+        if res.get("country"):
+            tags.append(str(res["country"]))
+        detail = res["error"] or res.get("speed_error") or ""
+        if res.get("sni_blocked") and res.get("sni_error"):
+            detail = (detail + " | " if detail else "") + "SNI: " + str(res.get("sni_error"))
+        if res.get("connected") and res.get("gemini_ok") is None and res.get("gemini_error"):
+            detail = (detail + " | " if detail else "") + "gemini: needs signed-in probe"
+        print("[%s] %2d/%d %s %s:%s%s%s %s %s" % (
+            state, done, total_candidates, res.get("tag", ""),
+            res.get("server", ""), res.get("port", ""),
+            ms, sp, " ".join(tags), detail), flush=True)
+
+    results = probe_candidates(
+        candidates, binary=binary, test_url=test_url,
+        timeout_s=args.timeout, startup_s=args.startup,
+        speed_url=args.speed_url, speed_bytes=args.speed_bytes,
+        speed_timeout_s=args.speed_timeout,
+        speed_sample_s=getattr(args, "speed_sample_s", LOCAL_SPEED_SAMPLE_S),
+        min_speed_mbps=args.min_speed, fast_mbps=args.fast_mbps,
+        concurrency=args.concurrency, progress_cb=progress,
+        gemini_check=gemini_check, gemini_browser=gemini_browser,
+        gemini_profile=gemini_profile, gemini_logged_in=gemini_logged_in,
+        gemini_timeout_s=getattr(args, "gemini_timeout", 45.0),
+        gemini_vt_ms=getattr(args, "gemini_vt", 18000),
+        cf_ips=cf_ips, sni_timeout_s=min(SNI_TIMEOUT_S, args.timeout),
+    )
+    results.sort(key=lambda r: (
+        not bool(r.get("connected")),
+        -(float(r["speed_mbps"]) if r.get("speed_mbps") is not None else -1.0),
+        float(r["latency_ms"]) if r.get("latency_ms") is not None else 1e9,
+    ))
+    summary = summarize(results)
+    elapsed = time.monotonic() - started
+    print("\nlocal probe done in %.1fs: %s" % (elapsed, json.dumps(summary, ensure_ascii=False)), flush=True)
+    if (gemini_check in ("auto", "browser")
+            and any(r.get("connected") and r.get("gemini_ok") is None for r in results)):
+        print("Gemini was not verified (not reported as OK). Sign in once with: "
+              "python local_probe.py --gemini-login", flush=True)
+
+    payload = {"client": client_name, "network": network, "results": results}
+    reply = api_request(server, "/api/local/results", user=args.user, password=password,
+                        timeout=60, method="POST", body=payload, token=token)
+    print("reported to panel: %s" % json.dumps(reply.get("last_run", {}), ensure_ascii=False), flush=True)
+
+    if not args.no_export:
+        out_dir = args.export_dir or "local-output"
+        os.makedirs(out_dir, exist_ok=True)
+        exported_any = False
+        profile_q = "client=%s&network=%s" % (client_q, network_q)
+        for category in CATEGORIES:
+            counts = {}
+            for fmt, suffix in (("plain", ".txt"), ("base64", "-sub.txt")):
+                try:
+                    res = api_request(
+                        server,
+                        "/api/local/export?format=%s&category=%s&%s" % (fmt, category, profile_q),
+                        user=args.user, password=password, timeout=60, token=token)
+                    content = res.get("content", "") if isinstance(res, dict) else str(res)
+                    count = res.get("count", 0) if isinstance(res, dict) else 0
+                    path = os.path.join(out_dir, category + suffix)
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(content)
+                    counts[fmt] = count
+                    exported_any = exported_any or bool(count)
+                except Exception as exc:  # noqa: BLE001
+                    print("warning: export %s/%s failed: %s" % (category, fmt, exc), file=sys.stderr)
+            print("  %-9s %d link(s) -> %s.txt / %s-sub.txt" % (
+                category, counts.get("plain", 0), category, category), flush=True)
+        # Location-based slices of the connected set (Asia/Europe/America/...)
+        try:
+            info = api_request(
+                server, "/api/local/results?%s" % profile_q,
+                user=args.user, password=password, timeout=60, token=token)
+            regions = ((info.get("summary") or {}).get("regions") or {}) if isinstance(info, dict) else {}
+            for region, count in sorted(regions.items()):
+                if not count:
+                    continue
+                for fmt, suffix in (("plain", ".txt"), ("base64", "-sub.txt")):
+                    res = api_request(
+                        server,
+                        "/api/local/export?format=%s&category=connected&region=%s&%s" % (
+                            fmt, urllib.parse.quote(region), profile_q),
+                        user=args.user, password=password, timeout=60, token=token)
+                    content = res.get("content", "") if isinstance(res, dict) else str(res)
+                    path = os.path.join(out_dir, "connected-%s%s" % (region, suffix))
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(content)
+                print("  region %-12s %d link(s) -> connected-%s.txt / connected-%s-sub.txt" % (
+                    region, count, region, region), flush=True)
+                exported_any = True
+        except Exception as exc:  # noqa: BLE001
+            print("warning: regional exports failed: %s" % exc, file=sys.stderr)
+        if exported_any:
+            print("import the .txt (or the -sub.txt subscription) into v2rayN from %s/" % out_dir, flush=True)
+    return 0
+
+
+def main(argv=None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    parser = argparse.ArgumentParser(
+        prog="local_probe",
+        description="Test proxy-gateway candidates from this network (Iran/laptop) with speed, Google and Gemini checks.",
+    )
+    parser.add_argument("--server", default="http://127.0.0.1:8790",
+                        help="panel URL (or an SSH tunnel: ssh -N -L 8790:127.0.0.1:8790 <your-server>)")
+    parser.add_argument("--user", default=os.environ.get("PROXGATE_PANEL_USER", "admin"))
+    parser.add_argument("--password", default=os.environ.get("PROXGATE_PANEL_PASSWORD", ""))
+    parser.add_argument("--token", default=os.environ.get("PROXGATE_PROBE_TOKEN", ""),
+                        help="probe access token (X-Probe-Token; used instead of admin password)")
+    parser.add_argument("--limit", type=int, default=50, help="how many candidates to test")
+    parser.add_argument("--offset", type=int, default=0, help="skip the first N candidates")
+    parser.add_argument("--force", action="store_true",
+                        help="ignore this client's cached/dead results and retest the selection")
+    parser.add_argument("--concurrency", type=int, default=3,
+                        help="parallel sing-box processes (keep low on a laptop)")
+    parser.add_argument("--timeout", type=float, default=8.0, help="per-request timeout (s)")
+    parser.add_argument("--startup", type=float, default=4.0, help="core startup timeout (s)")
+    parser.add_argument("--binary", default=None, help="use this local sing-box binary instead of downloading")
+    parser.add_argument("--cache-dir", default=None, help="where the downloaded binary is cached")
+    parser.add_argument("--client", default=None,
+                        help="label stored with results (default: local; hostname is not sent automatically)")
+    parser.add_argument("--network", default=os.environ.get("PROXGATE_NETWORK", ""),
+                        help="current operator/network: wifi, irancell, mci, other (or Persian names); "
+                             "asked interactively if omitted")
+
+    parser.add_argument("--speed-url", default=DEFAULT_SPEED_URL, help="download sample URL")
+    parser.add_argument("--speed-bytes", type=int, default=1_000_000,
+                        help="download sample size in bytes (default 1MB)")
+    parser.add_argument("--speed-timeout", type=float, default=12.0,
+                        help="download speed test timeout (s)")
+    parser.add_argument("--speed-sample-s", type=float, default=LOCAL_SPEED_SAMPLE_S,
+                        help="adaptive speed sample window in seconds (default 2.0; 0 disables)")
+    parser.add_argument("--min-speed", type=float, default=0.5,
+                        help="minimum Mbps to count as connected (default 0.5)")
+    parser.add_argument("--fast-mbps", type=float, default=2.0,
+                        help="minimum Mbps to appear in the fast output (default 2.0)")
+    parser.add_argument("--export-dir", default="local-output",
+                        help="directory for the category outputs (default local-output)")
+    parser.add_argument("--no-export", action="store_true")
+    parser.add_argument("--tag", action="append", default=None,
+                        help="only test this tag (repeatable)")
+    parser.add_argument("--gemini-login", action="store_true",
+                        help="open a browser once to sign in a dedicated probe profile for accurate Gemini checks")
+    parser.add_argument("--gemini-check", choices=("auto", "browser", "http", "off"),
+                        default="auto",
+                        help="Gemini check mode: browser (signed-in headless render, default), "
+                             "http (legacy approximate, can false-positive), off")
+    parser.add_argument("--gemini-browser", default=None,
+                        help="path to Chrome/Edge/Brave for the Gemini browser check")
+    parser.add_argument("--gemini-profile", default=None,
+                        help="persistent probe browser profile (default <data-dir>/gemini-profile)")
+    parser.add_argument("--data-dir", default=None,
+                        help="data directory for cached sing-box and Gemini profile (or PROXGATE_DATA_DIR)")
+    parser.add_argument("--gemini-timeout", type=float, default=45.0,
+                        help="headless browser render timeout (s)")
+    parser.add_argument("--gemini-vt", type=int, default=18000,
+                        help="virtual-time budget for Gemini page render (ms)")
+    parser.add_argument("--login-proxy", default=None,
+                        help="optional proxy for the --gemini-login browser window (e.g. http://127.0.0.1:10809)")
+    args = parser.parse_args(argv)
+
+    if args.data_dir:
+        os.environ["PROXGATE_DATA_DIR"] = os.path.abspath(os.path.expanduser(args.data_dir))
+
+    if args.gemini_login:
+        return gemini_login(args)
+
+    network = (args.network or "").strip()
+    if not network and sys.stdin.isatty():
+        print("شبکه/اپراتور فعلی را مشخص کنید: wifi (وای‌فای) / irancell (ایرانسل) / mci (همراه اول) / other")
+        try:
+            network = input("network> ").strip()
+        except EOFError:
+            network = ""
+    if not network:
+        print("error: مشخص کنید الان به چه شبکه/اپراتوری وصل هستید "
+              "(--network wifi|irancell|mci|other یا PROXGATE_NETWORK)", file=sys.stderr)
+        return 2
+    args.network = normalize_network(network)
+
+    password = args.password
+    if not password and not args.token:
+        if sys.stdin.isatty():
+            password = getpass.getpass("panel password: ")
+        else:
+            password = os.environ.get("PROXGATE_PANEL_PASSWORD", "")
+    if not password and not args.token:
+        print("error: provide --token, --password or PROXGATE_PANEL_PASSWORD", file=sys.stderr)
+        return 2
+    try:
+        return run_probe(args, password)
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        print("error: %s" % exc, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

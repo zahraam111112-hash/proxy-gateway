@@ -1,0 +1,579 @@
+# proxy-gateway
+
+A fail-closed egress proxy for containers sharing one docker network, with a
+built-in graphical management panel.
+
+It harvests free V2Ray/Xray configs from subscriptions, tests each one with a
+real HTTP request, keeps the fastest working ones, and runs them behind a
+single SOCKS5/HTTP endpoint. Other containers point at it by name and never
+learn where the traffic actually leaves from.
+
+```
+container A ─┐                      ┌─► sing-box ─► vless/vmess/trojan/ss,
+container B ─┼─► :8080 / :1080 ─► [auto] ─┤              hysteria2, tuic
+container C ─┘                      └─► xray ─────► the rest (xhttp,
+                                                    splithttp, kcp, tcp+http)
+```
+
+Two cores, one endpoint. Xray listens on loopback only; sing-box reaches it as
+one more outbound in the same `urltest` group, so callers still see a single
+proxy and `urltest` still picks whichever path is fastest.
+
+The overlap is real and worth stating rather than implying otherwise. The
+cores are not a 50/50 split: Xray adds `xhttp`/`splithttp`/`kcp`/`tcp+http`
+and VLESS Encryption that sing-box refuses; sing-box adds `hysteria2`/`tuic`
+and plaintext VLESS on public addresses that Xray refuses. Xray carries only
+links it can render — an unsupported transport is filtered out per link
+instead of failing the whole Xray pool.
+
+## Why it is safe to point real traffic at
+
+**Fail-closed.** `route.final` is `block`, and a `direct` outbound is never
+emitted. If every config dies, requests fail — they do not quietly fall back
+to the host's own uplink and expose the server's IP. Same rule in Xray's
+dialect: no `freedom` outbound anywhere, an explicit `blackhole` catch-all rule
+for unmatched traffic, and a `blackhole` when the pool is empty. Both are
+asserted by tests, not by a comment.
+
+**A refresh cannot empty a working pool.** A new config is written to a staged
+path, validated by the core that will run it (`sing-box check` / `xray run
+-test`), and only then moved into place. Before a cycle runs, the previous
+config bytes are snapshotted; if the restarted core fails to stay up, those
+bytes are restored and the core is restarted on them. A dead subscription, a
+bad harvest or a malformed config all leave the previous one running untouched.
+The two cores' swaps are independent: a bad Xray file does not cost the
+sing-box pool.
+
+**Untrusted link hygiene.** Feeds are public and anyone can inject a link.
+The tester refuses private/loopback/link-local/metadata targets (including
+hostnames that resolve to them), so a harvested config cannot be used as an
+internal port scanner or SSRF primitive. A config counts as working only when
+`test_url` answers with a 2xx response without following redirects.
+
+**Cloudflare clean-IP rescue** (inspired by
+[SenPaiScanner](https://github.com/MatinSenPai/SenPaiScanner), MIT). Many feed
+entries are Cloudflare Workers configs whose server address is a dead or
+filtered Cloudflare edge IP, while the SNI/Host still names a working worker.
+When `cf_rescue` is on, a failed TLS worker config (`vless`/`vmess`/`trojan` on
+a Cloudflare IP or a `.workers.dev`/`.pages.dev` name) is retried with its
+server address swapped for a live Cloudflare edge discovered from Cloudflare's
+published IPv4 ranges (TLS + HTTP `/cdn-cgi/trace`, latency-ranked, top
+`cf_keep` cached on the state volume). SNI, Host, path and transport are kept
+untouched; the port is kept when it is a Cloudflare HTTPS port, otherwise 443.
+Rescued configs get a deterministic `<scheme>-cf-<hash>` tag and show a `CF-IP`
+badge in the panel.
+
+## Test memory, per-user results and location
+
+**The server remembers what it tested** (`server_tests` in `status.json`):
+
+- A config that fails its server-side test **once** is marked `dead`, removed
+  from the pool candidate list, and never tested or listed again.
+- A config that passes stays cached as `ok` (with latency/exit country) and is
+  reused for `retest_ok_minutes` (default 180 min) without re-testing. Only
+  unseen links and expired-`ok` links consume the `max_test` budget; dead tags
+  are skipped. Once the harvest is exhausted a cycle mostly tests just the due
+  `ok` configs (or none at all — the running cores are left untouched).
+- Every real test updates the ledger; an expired cached config that fails is
+  marked dead and drops out of the next published config.
+
+**Each local user/device has its own memory per operator/network.**
+`/api/local/candidates` takes `client=<device>&network=<operator>` (the agent
+and the Windows GUI send both; the CLI asks interactively when `--network` is
+omitted). Networks are asked at test time because one laptop switches between
+Wi-Fi, Irancell, MCI and other connections:
+
+- Supported operators: `wifi` (Wi-Fi), `irancell` (ایرانسل), `mci` (همراه اول),
+  `other`/custom ASCII name; Persian aliases are accepted. The server itself
+  is a single profile on its own main IP (`server_tests`).
+- Memory is keyed by `(device, network)` — e.g. `laptop-a::wifi` and
+  `laptop-a::mci` are separate profiles. A config dead on Wi-Fi is skipped
+  for that profile only and is still tested on Irancell/MCI.
+- For that profile, a config that failed once is removed from future candidate
+  lists; a config that passed is cached and not re-tested until
+  `retest_ok_minutes`; expired good configs are retried first.
+- Server-dead configs are **not** removed from local candidate lists: a config
+  dead on the server can still work from an Iranian network/operator.
+- `&force=1` (agent `--force` / `--tag`) bypasses the profile memory for an
+  explicit retest.
+- Results remain separated per profile in the panel (`local_clients`, shown as
+  device • operator) and each profile's exports only include that profile's
+  working configs.
+
+**Location classification (exit IP):** the server's tester makes a best-effort
+Cloudflare `/cdn-cgi/trace` request through each passing config's tunnel and
+records the exit country code (`loc`) and colo. Local probe results already
+record the same country. `proxgate/geo.py` maps ISO country codes to
+continents offline; the panel shows flag + localized country name + region
+(Asia/Europe/North America/South America/Africa/Oceania) on every pool and
+local-result row, plus a region summary. Local exports can be filtered by
+`region=` or `country=` (e.g. `connected-europe.txt`, `connected-asia.txt`)
+and the panel shows a copy/download card per region.
+
+## Deploy
+
+```bash
+./deploy.sh <ssh-alias> [--root-alias <alias>] [--public-url https://<your-domain>/proxgate]
+# or locally: docker compose -p proxy-gateway up -d --build
+docker ps --filter name=proxy-gateway      # expect (healthy)
+```
+
+`deploy.sh` uploads the working tree to `$HOME/proxy-gateway` on the SSH host,
+creates `PROXGATE_PANEL_PASSWORD` / `PROXGATE_PROBE_TOKEN` in the remote `.env`
+on first run (chmod 600), seeds `PROXGATE_PUBLIC_URL` only when `--public-url`
+or the environment supplies it, builds/recreates the container and uploads the
+`dist/` artifacts into the state volume. No host name, domain or credential is
+stored in the script. Without a `.env` password the gateway still runs, but the
+panel is disabled and logs a warning.
+
+The first cycle takes a few minutes: it harvests from three feeds (~1100
+links) and tests 400 of them. The healthcheck does not ask "is a port open?" —
+both listeners stay up even with an empty pool, so that would report healthy
+while nothing can leave. It routes a real request through the gateway and
+requires a 2xx answer, which means the container stays `unhealthy` until the
+pool can actually carry traffic. It is stdlib-only (no heavy imports on a
+throttled host) and reads the live `socks_port`/`test_url` from
+`/var/lib/proxgate/health.json`, so panel settings cannot desync it.
+
+The container runs read-only with `cap_drop: ALL`, `no-new-privileges`, a
+non-root user, a 256 MiB memory cap and a 1.0 CPU cap.
+
+### Resource profile (measured on a 1-vCPU test host)
+
+The refresh cycle is built to be cheap rather than just fast:
+
+- **Batched test cores** — up to 8 candidates share one sing-box/Xray process,
+  each with its own loopback inbound and a route rule mapping it to its
+  outbound. One cycle spawns ~50 core processes instead of ~400, and a batch
+  whose config is rejected falls back to per-config tests only for that batch.
+  400 tested / 407 total took ~110 s in the latest live cycle.
+- **Lean Go processes** — test cores get `GOMAXPROCS=1`, `GOMEMLIMIT=32MiB`,
+  `GOGC=50`; the long-lived serving cores get `GOMAXPROCS=2`.
+- **Stdlib async probe** — no httpx client/SSL context per candidate: one
+  shared SSL context, raw CONNECT + TLS + GET in asyncio. The Go cores' output
+  is sent to `/dev/null` instead of unread pipes, and a timed-out core is
+  killed immediately.
+- **Shared Cloudflare SSL context** — the 48 edge probes reuse one context
+  instead of loading the CA bundle 48 times per cycle.
+- **Idle/panel cost** — the UI polls every 8 s and pauses while the tab is
+  hidden; raw candidates are written as compact JSON; the Python process
+  collects cycles explicitly.
+
+Before → after on the live container: memory peak **370 MiB → 118 MiB**
+(idle container ~147 → ~80 MiB, Python RSS 110 → ~67 MiB), CPU usage per cycle
+**~12–21 s** with 0–5.5 s throttled under the 1.0-core cap (previously 42 s
+throttled under the 1.5-core cap), threads peak 49, cycle time ~105–110 s.
+
+## Management panel
+
+The panel is a single embedded page (no external assets, Persian RTL UI) served
+by `proxgate.panel` on port `8787` inside the container (published as `8790` on
+host loopback by default). Put a TLS-terminating reverse proxy (for example
+Caddy) in front of `https://<your-domain>/proxgate/`: the management UI is
+behind HTTP Basic Auth and the public local-tester download page is
+`https://<your-domain>/proxgate/local-client/`. Set `PROXGATE_PUBLIC_URL` to
+that base URL so the panel, update manifest and public page show the correct
+address; no domain is hard-coded in this repository. The SSH tunnel remains
+available as an alternative:
+
+```bash
+ssh -N -L 8790:127.0.0.1:8790 <your-host>
+# then open http://127.0.0.1:8790/
+# user: PROXGATE_PANEL_USER (default admin)
+# pass: PROXGATE_PANEL_PASSWORD (in the remote project .env)
+```
+
+Environment variables:
+
+| variable | default | meaning |
+|---|---|---|
+| `PROXGATE_PANEL_PASSWORD` | (empty = panel off) | HTTP Basic Auth password |
+| `PROXGATE_PANEL_USER` | `admin` | HTTP Basic Auth username |
+| `PROXGATE_PANEL_PORT` | `8787` | panel port inside container |
+| `PROXGATE_PANEL_HOST` | `0.0.0.0` | panel bind address inside container |
+| `PROXGATE_PANEL_HOST_PORT` | `8790` | host loopback port published by compose |
+| `PROXGATE_PROBE_TOKEN` | (empty = disabled) | token shared with other users for `/api/local/*` only (`X-Probe-Token`) |
+| `PROXGATE_PUBLIC_URL` | (empty = derived from the request) | public base URL shown in the panel and public download page for sharing |
+
+What it does:
+
+- **Overview** — service/core status, pool sizes, listener ports, last cycle
+  (active tests / cached / new dead / sources / publish / swap), next refresh
+  countdown, source health, server test-memory card (ok / dead / total), local
+  summary, cycle errors.
+- **Pool** — every published config in both cores by tag, protocol,
+  `server:port`, **location (flag + localized country + region)**, transport,
+  TLS and latency (rescued configs carry a `CF-IP` badge), region summary
+  chips; discovered clean Cloudflare edge IPs with colo/latency; blacklist /
+  unblacklist a tag. Blacklisted tags are skipped by the next cycle's sampler.
+- **Settings & sources** — edit `max_test`, `max_proxies`, `concurrency`,
+  `timeout_s`, `refresh_minutes`, `retest_ok_minutes`, ports and `test_url`,
+  toggle Cloudflare rescue and its `cf_probe_count`/`cf_keep`/`max_rescue`,
+  and add/remove subscription sources. Values are validated server-side
+  before the config is written atomically; changes apply on the next cycle
+  (or immediately with Refresh).
+- **History** — the last 50 cycles persisted on the state volume.
+- **Logs** — the last 300 lines from an in-memory ring buffer (core stderr is
+  still in `docker logs`).
+- **Actions** — Refresh now, restart cores, test egress (a real request
+  through the live HTTP inbound).
+
+The panel writes `sources.yaml` to the state volume
+(`/var/lib/proxgate/sources.yaml`, seeded from the image default on first
+start) plus `status.json` (history, pool metadata, blacklist, source reports,
+local-probe results), `candidates.json` (raw harvested links for the local
+probe), `health.json` and `bin/` (cached sing-box binary for local agents).
+Credentials are not exposed in the status JSON that the UI polls.
+
+All state-changing POST endpoints require the `X-Requested-With:
+proxgate-panel` header (the UI sends it), and all routes require Basic Auth,
+except `/local-client/*` (public download page/executable) and `/api/local/*`
+which also accept the `X-Probe-Token` header (a probe-only token that cannot
+read or change panel settings). Every GET route also answers `HEAD` with the
+same status and headers (including `Content-Length`, `Content-Type` and
+`Content-Disposition`) but no body, so download managers and link checkers can
+inspect the page and installers cheaply. The public `/local-client/` page uses
+the bundled Vazirmatn font and shield logo (`/local-client/fonts/Vazirmatn-Variable.woff2`,
+`/local-client/logo.png`, `/local-client/favicon.ico`, served from the image's
+`/app/assets` copied by the `Dockerfile`; `deploy.sh` ships `assets/` with the
+build context).
+
+## Local probe (Iran / laptop network)
+
+Configs that work from the gateway server do not always connect from a laptop
+inside Iran, and vice versa. Any Windows user can test from their own network
+without a terminal or SSH tunnel:
+
+1. Open `https://<your-domain>/proxgate/local-client/` (shared public page).
+2. Download one of the Windows builds:
+   - **`ProxGateLocal-Setup.exe`** (recommended): per-user installer, no admin
+     needed; installs to `%LOCALAPPDATA%\Programs\ProxGateLocal`, creates
+     Desktop/Start Menu shortcuts and an uninstall entry in Settings → Apps.
+     The same setup window can also build a portable copy next to the setup
+     file. Silent switches: `/S [/D=<dir>] [--no-shortcuts] [--launch]` and
+     `--portable [--dir=<dir>] [--no-launch]`.
+   - **`ProxGateLocal-Portable.zip`**: portable folder with the exe and
+     `README-PORTABLE.txt`.
+   - **`ProxGateLocal.exe`**: single-file portable app (no install).
+   All are built from `proxgate/local_gui.py` + `proxgate/win_setup.py` with
+   PyInstaller (`python tools/build_windows.py`, outputs in `dist/` plus
+   `dist/SHA256SUMS.txt`); no Python install is needed on the target PC.
+   **Auto-update:** on startup (and periodically every 6 hours) ProxGateLocal
+   checks the public manifest at `<panel>/local-client/update.json` (HTTPS
+   required; plain HTTP is accepted only for loopback development). When a
+   newer version is published, a notification banner appears on the local
+   page with the version and release notes; clicking **به‌روزرسانی** downloads
+   `ProxGateLocal.exe` with a live progress bar, requires a valid 64-hex
+   SHA-256 from the manifest, verifies the PE header and digest, then launches
+   the new exe with `--apply-update`: it waits for
+   the running app to exit, replaces the executable in place (portable or
+   installed, preserving `install.json`, data and shortcuts) and relaunches
+   with the same arguments plus `--no-browser --host <bound-host> --port <bound-port>`,
+   so the existing browser tab reconnects to the same local URL automatically
+   (the page shows the download/restart progress and reconnects by itself).
+   The app is single-instance per data directory: launching it again opens the
+   already-running page instead of starting a second server, and the footer
+   has a **خروج از برنامه** button that shuts the local server down cleanly.
+   `tools/build_windows.py` writes `dist/latest.json` (version, sha256, size,
+   notes, published_at) and `deploy.sh` uploads it next to the exe in
+   `/var/lib/proxgate/bin/`.
+   **Code signing (optional):** builds are unsigned unless a certificate is
+   configured. Set `PROXGATE_SIGN_PFX` (with `PROXGATE_SIGN_PASSWORD`) or
+   `PROXGATE_SIGN_THUMBPRINT` before `python tools/build_windows.py`; the
+   script signs `ProxGateLocal.exe` (before packing the portable ZIP) and
+   `ProxGateLocal-Setup.exe` with Authenticode/SHA-256 (`proxgate/signing.py`,
+   `signtool.exe` located in `PATH`, `PROXGATE_SIGNTOOL`, or the Windows Kits
+   directory; RFC 3161 timestamp defaults to `http://timestamp.digicert.com`,
+   override with `PROXGATE_SIGN_TIMESTAMP`). Checksums and `latest.json` are
+   computed from the signed files.
+   The Vazirmatn Persian font (SIL OFL 1.1, `assets/fonts/OFL.txt`) is bundled:
+   one variable WOFF2 serves the local web UI (preloaded + cached immutable),
+   and only Regular/Bold TTFs are bundled for the Tkinter setup window, loaded
+   per-process without installing the font on the system.
+3. Portable builds keep cache/sing-box/Gemini profile and non-secret UI
+   settings in `ProxGateLocal-data` next to the exe (the web page shows
+   «حالت: پرتابل» and the data path), so the folder can be copied to another
+   PC/USB. Installed builds keep data under the install folder (`data/`).
+   Token/password are never saved.
+4. In the local page opened in the browser, enter the panel URL shown on the
+   public page (it is not baked into the build) and the **probe token** the
+   admin shares from the panel's **تست لوکال (ایران)** tab, then click Start.
+   The local page binds loopback only and rejects non-loopback `Host` headers,
+   cross-site origins and non-JSON POSTs, so other websites or LAN devices
+   cannot drive it or read results from it. The local server also refuses
+   `--host` values outside loopback.
+5. Results are saved per device/client (`laptop-a`, friends' PCs, ...) and
+   the panel has a device selector; each category can be downloaded as `.txt`
+   or `-sub.txt` (base64 subscription) or all at once as a ZIP for v2rayN.
+   The default client label is `local` — the computer hostname is not sent
+   automatically; enter a name in the form if you want one.
+
+The admin panel tab also shows/copies the public link and probe token, offers
+the Setup exe (`GET /api/local/setup`), portable ZIP (`/api/local/portable`)
+and single exe (`/api/local/gui`) cached in the state volume's `bin/`, and
+keeps the stdlib-only `local_probe.py` as an optional CLI alternative
+(`GET /api/local/agent`):
+
+```bash
+python local_probe.py --server https://<your-domain>/proxgate \
+  --token <probe-token> --limit 60 --concurrency 3 --min-speed 0.5 --fast-mbps 2
+```
+
+Without a token, `--user admin --password <panel password>` also works.
+`PROXGATE_PANEL_PASSWORD` (or the interactive password prompt) is used when no
+token is supplied. The agent:
+
+- fetches candidate configs from `GET /api/local/candidates` — server-pool
+  configs first, then the full latest harvest; only configs sing-box can run
+  and only public targets are sent;
+- downloads a matching sing-box binary through `GET /api/local/binary`
+  (the server reaches GitHub even when the laptop network cannot; the release
+  is cached on the server volume);
+- tests each candidate from the laptop's own network with one local sing-box
+  process per candidate:
+  1. reachability (`test_url` must answer 2xx),
+  2. **download speed** by fetching a Cloudflare speed sample
+     (`--speed-url`, `--speed-bytes` default 1 MB, `--speed-timeout` 12 s)
+     through the same tunnel; reports Mbps,
+  3. exit country from Cloudflare `/cdn-cgi/trace`,
+  4. Google reachability (`google.com/generate_204`),
+  5. **Gemini (accurate, signed-in browser)**: renders
+     `gemini.google.com/app` in headless Chrome/Edge using a dedicated
+     persistent probe profile signed in with your Google account, and treats
+     the page text "Gemini isn't currently supported in your country" as
+     blocked. A plain logged-out HTTP request is **not** trusted (it used to
+     report Gemini OK while the signed-in browser showed the region wall).
+     Sign in once on the laptop:
+
+```bash
+python local_probe.py --gemini-login
+# sign in with the Google account you use for Gemini; the probe detects the
+# session over the browser's DevTools protocol and closes the window itself
+```
+
+Like Gemini-Config-Checker, the login window uses an isolated profile on your
+normal network (no project proxy unless you pass `--login-proxy`) and closes
+automatically once the Google session cookies are present. The session is
+remembered for later runs; sign in again only if it expires.
+
+     Until the probe profile is signed in, `gemini_ok` stays unknown (`None`)
+     and the `gemini` output is empty — never a false positive. `--gemini-check
+     auto|browser|http|off` selects the mode (`http` is the old approximate
+     check, kept only for debugging; `off` disables Gemini).
+- computes categories: `connected` = reachability + speed ≥ `--min-speed`
+  (0.5 Mbps); `fast` = connected + speed ≥ `--fast-mbps` (2 Mbps);
+  `google` = connected + Google OK; `gemini` = connected + Gemini OK;
+- posts per-tag results to `POST /api/local/results`; the panel shows a
+  **لوکال (ایران)** badge on every pool row, a results table with latency,
+  speed, Gemini/Google/location, and export cards;
+- the candidates request is per device and current operator
+  (`client=...&network=wifi|irancell|mci|other`): the CLI asks for the network
+  if `--network` / `PROXGATE_NETWORK` is missing and the GUI has a required
+  network selector. Locally failed configs are skipped for that device+network
+  profile forever, passed ones are cached for `retest_ok_minutes`, and other
+  devices/networks keep their own independent lists;
+- writes four v2rayN-ready outputs into `--export-dir` (default
+  `local-output/`): each category as `<category>.txt` (plain share links)
+  and `<category>-sub.txt` (base64 subscription): `connected`, `fast`,
+  `google`, `gemini`, plus regional slices of the connected set
+  (`connected-europe.txt`, `connected-asia.txt`, … from each config's exit
+  country). The panel's export cards do the same via
+  `GET /api/local/export?format=plain|base64&category=connected|fast|google|gemini|all&region=...&country=...&client=...`.
+
+`--offset` lets you test the next batch (`--limit 50 --offset 50`), `--tag
+<tag>` retests one specific config (repeatable), `--force` ignores this
+device's cached/dead list, and `--binary /path/to/sing-box` skips the download.
+The agent tests with stock sing-box (no client-side Anti-DPI fragmentation);
+configs needing that would be tested with a DPI-aware client instead.
+
+## Use it from another container
+
+```yaml
+services:
+  your-app:
+    networks: [egress]
+    environment:
+      HTTP_PROXY: http://proxy-gateway:8080
+      HTTPS_PROXY: http://proxy-gateway:8080
+      ALL_PROXY: socks5h://proxy-gateway:1080
+
+networks:
+  egress:
+    external: true
+    name: proxy-gateway-net
+```
+
+Use `socks5h://` rather than `socks5://` so DNS is resolved at the far end;
+`http://` already does this.
+
+The proxy ports are not published to the host. A proxy bound to `0.0.0.0` on
+the host interface is an open relay — if you need one from your laptop, use an
+SSH tunnel (`ssh -L 8080:proxy-gateway:8080`).
+
+## Configure
+
+Everything lives in `sources.yaml`:
+
+| key | meaning |
+|---|---|
+| `sources` | subscription URLs; a dead source is skipped, never fatal |
+| `test_url` | a config must answer this with 2xx (no redirects) to count as working |
+| `max_proxies` | how many working configs to keep |
+| `max_test` | how many candidates to test per cycle (bounds CPU), shared between sources in proportion to their size |
+| `concurrency` | how many cores run at once |
+| `timeout_s` | per-config test request timeout |
+| `refresh_minutes` | re-harvest and hot-swap interval |
+| `retest_ok_minutes` | how long a passed server/local test is cached before re-testing (default 180; failed is permanent) |
+| `config_path` / `xray_config_path` | where each core's generated config lands |
+| `xray_socks_port` | Xray's loopback-only port; sing-box chains to it |
+| `cf_rescue` | retry failed Worker configs against a discovered clean Cloudflare edge (default `true`) |
+| `cf_probe_count` | Cloudflare edge IPs probed per rescue scan (default 48) |
+| `cf_keep` | fastest working clean edge IPs cached on the volume (default 6) |
+| `max_rescue` | maximum failed Worker configs retried per cycle (default 40) |
+
+Adding a source is a YAML line (or an add button in the panel), not a code
+change. Currently configured feeds: `barry-far/V2ray-config/Sub1.txt`,
+`ermaozi/get_subscribe`, `mahdibland/ShadowsocksAggregator/Eternity.txt`.
+The previous `Delta-Kronecker/V2ray-Config` feed was removed (repo returns 404).
+
+## Verify
+
+```bash
+# exit IP through the gateway is not the host's
+docker run --rm --network proxy-gateway-net curlimages/curl -s \
+  -x http://proxy-gateway:8080 https://api.ipify.org
+
+# and with an empty pool it must fail, not leak
+python -m proxgate once --config <(printf 'sources:\n  - name: dead\n    url: https://example.invalid/x\nconfig_path: /tmp/s.json\n')
+
+# healthcheck directly
+docker exec proxy-gateway python -m proxgate.health
+```
+
+## Tests
+
+```bash
+pip install -e '.[test]'
+python -m pytest tests/ -q
+```
+
+256 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
+subscription decoding, sampling, rollback, SSRF guards, tester status rules,
+TCP precheck and batched test configs, Go-engine integration and fallback,
+Xray transports/ciphers, Cloudflare clean-IP rescue and SNI diagnosis,
+server/local test memory and dead-tag pruning, per-(device, network)
+profiles and operator aliases, country/region mapping and regional exports,
+local-probe agent/batched runner/adaptive speed/Google/Gemini/export,
+probe-token auth, public local-client downloads, per-client local results,
+local GUI/portable runtime and hardening (loopback/Host/Origin/HTTPS checks),
+Windows installer helpers, code-signing helpers, panel auth throttling, SQLite persistent
+state, graceful shutdown, and the panel's auth/API/config/blacklist routes.
+
+## Performance notes (multi-stage image, SQLite, Go engine)
+
+- **No httpx**: subscription fetching, binary downloads and panel egress
+  checks use the Python standard library; the runtime image installs only
+  PyYAML and ships no curl/unzip/tar/gzip tools (multi-stage `Dockerfile`).
+- **SQLite state**: `store.py` keeps history, pool metadata, blacklist,
+  candidates, server test memory and per-profile local results in
+  `state.db` (WAL, diff updates) and migrates the legacy JSON files once;
+  the old JSON files are no longer rewritten every cycle.
+- **Candidate parse cache**: panel local-probe endpoints parse/render each
+  share link once and reuse the result across requests.
+- **Two-stage server testing**: a cheap bounded TCP reachability precheck
+  rejects unreachable TCP endpoints before any core is started; batches pack
+  up to 16 candidates per sing-box/Xray process.
+- **Go test engine (`go/`, `proxgate-go`)**: a static Go binary embeds
+  `xray-core` as a library and tests all Xray-renderable links in one process
+  with one loopback HTTP inbound per candidate; the Python gateway invokes it
+  over JSON stdin/stdout and keeps the batch-core path as an automatic
+  fallback. Only sing-box-only links (hysteria2/tuic/plaintext vless/etc.)
+  spawn sing-box batches. The Go engine is built in its own Docker stage and
+  also exposes `proxgate-go version`.
+
+## Layout
+
+| file | role |
+|---|---|
+| `proxgate/links.py` | share link → core-neutral `Link` → sing-box outbound; target blocklist helper |
+| `proxgate/subscription.py` | base64 / plain / JSON subscription bodies (stdlib HTTP) |
+| `proxgate/tester.py` | TCP precheck + Go engine + batched core testing, bounded and SSRF-guarded |
+| `proxgate/go_tester.py` | JSON client for the in-process Go/xray-core test engine |
+| `go/` (`main.go`) | `proxgate-go`: static Go binary using embedded `xray-core` |
+| `proxgate/cloudflare.py` | clean Cloudflare edge IP discovery, Worker rewriting and SNI diagnosis |
+| `proxgate/geo.py` | offline country-code → continent mapping for exit-IP classification |
+| `proxgate/networks.py` | operator/network aliases (Wi-Fi/Irancell/MCI/other) and per-(device, network) profile keys |
+| `proxgate/binaries.py` | fetch-on-demand sing-box binary cache for local probes |
+| `proxgate/local_probe.py` | standalone stdlib agent run on the laptop (batched sing-box, adaptive speed, Gemini checks) |
+| `proxgate/local_gui.py` | local web-GUI launcher for the Windows `ProxGateLocal.exe` |
+| `proxgate/signing.py` | optional Authenticode signing helpers for the Windows build |
+| `tools/proxgate_local_entry.py` | PyInstaller entry point for `ProxGateLocal.exe` |
+| `proxgate/config.py` | the sing-box config, and the fail-closed rule |
+| `proxgate/xray.py` | the same Link in Xray's dialect, same fail-closed rule |
+| `proxgate/collector.py` | one cycle: fetch → parse → filter → test → stage → validate → swap |
+| `proxgate/__main__.py` | supervisor: config validation, cores, snapshot/rollback, shutdown, panel wiring |
+| `proxgate/store.py` | SQLite state for history/pool/blacklist/candidates/server-tests/local results |
+| `proxgate/panel.py` | authenticated panel HTTP API + controller |
+| `proxgate/panel_ui.py` | embedded single-page Persian UI |
+| `proxgate/health.py` | stdlib healthcheck: a real request through our own inbound |
+
+## Security & privacy
+
+- The local Windows app (`ProxGateLocal.exe`) is loopback-only: the server
+  binds `127.0.0.1`, refuses non-loopback `--host` values, validates the `Host`
+  header (DNS-rebinding protection), rejects cross-site `Origin` /
+  `Sec-Fetch-Site` requests and non-JSON POST bodies, and sends a restrictive
+  CSP plus `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: no-referrer`. Token/password live only in memory, are
+  never written to `settings.json`, and the computer hostname is not sent by
+  default.
+- Auto-update requires HTTPS (plain HTTP is accepted only for loopback),
+  a manifest with a valid 64-hex SHA-256 and a matching PE executable digest.
+- The gateway panel enforces HTTP Basic Auth with constant-time comparisons,
+  throttles repeated failed auth attempts per client IP, sanitizes the
+  `X-Forwarded-Prefix` header, keeps state-changing POSTs behind a custom
+  header, and serves security headers (CSP, `X-Frame-Options`,
+  `Referrer-Policy`, `Permissions-Policy`, `nosniff`; add HSTS at the TLS
+  proxy).
+- The public surface is deliberately small: `/local-client/*` only serves the
+  download page, logo/font assets, `local_probe.py`, the update manifest and
+  the uploaded build artifacts; `/api/local/*` requires the probe token and
+  cannot read or change panel settings; everything else requires admin auth.
+- No secrets, server IPs, hostnames, domains or personal identifiers are
+  committed. Configure them only in the host's private `.env` (chmod 600) or
+  CI secrets; `.gitignore` excludes `.env`, logs, build outputs and
+  `local-output/`.
+- The host's public IP cannot be hidden by application code: a public domain's
+  DNS A record reveals it. If hiding the origin IP matters, front the domain
+  with a CDN/reverse proxy (for example Cloudflare proxy) and restrict the
+  origin firewall to the CDN's ranges. The app itself never prints or returns
+  the server IP.
+- Keep the reverse proxy on TLS, publish the panel port to host loopback only
+  (the default compose binding), and never expose the proxy ports directly.
+
+## Known limits
+
+- The pool is free public configs: expect churn and a low yield. The last live
+  pool was only 4 working `shadowsocks` configs out of 400 tested. Free proxy
+  operators can see traffic metadata; links with `allowInsecure`/`insecure`
+  skip TLS verification to the proxy server. Do not send secrets over
+  plaintext HTTP through this gateway; rely on end-to-end TLS for anything
+  sensitive.
+- `hysteria2` and `tuic` are UDP/QUIC: they work only where the path allows UDP.
+- Xray's balancer ranks members with `leastPing`, which needs its observatory
+  enabled — without one it has no latency data and picks arbitrarily.
+- Xray's plaintext-`vless` rule is stricter than its own error message says. It
+  refuses with "prohibited unless the server address is a private IP or
+  domain", but a domain is refused too; only private/loopback addresses pass.
+  One such link in a pool fails the *entire* Xray config, so those links are
+  routed to sing-box instead — see `_refused_by_xray`.
+- The candidate budget is split between sources, but the *kept* pool is not:
+  the fastest `max_proxies` links win regardless of origin. A large source can
+  still take every slot of the final pool if its links happen to be fastest.
+- A full cold cycle can still take tens of seconds to a couple of minutes on a
+  CPU-throttled host (mostly network waits); tune `max_test`/`concurrency`
+  from the panel if needed. On shutdown an in-flight cycle is cancelled
+  immediately.
+- The Go engine currently covers the Xray-renderable majority of candidates;
+  the Python supervisor/panel and sing-box-only paths remain in place. A full
+  Go orchestrator/panel rewrite is the next possible step.

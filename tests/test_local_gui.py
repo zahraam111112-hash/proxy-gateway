@@ -1,0 +1,317 @@
+"""Local GUI launcher tests (local HTTP server + request validation)."""
+import threading
+
+import httpx
+import pytest
+
+from proxgate import local_gui
+
+
+def test_parse_start_request_defaults_and_token():
+    params, creds = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "abc", "network": "wifi"})
+    assert params["server"] == "https://panel.test/proxgate"
+    assert params["client"] == "local"
+    assert params["limit"] == 50 and params["concurrency"] == 3
+    assert params["min_speed_mbps"] == 0.5 and params["fast_mbps"] == 2.0
+    assert params["network"] == "wifi"
+    assert creds["token"] == "abc"
+    assert local_gui.DEFAULT_SERVER == ""
+
+
+def test_parse_start_request_accepts_admin_password_and_clamps():
+    params, creds = local_gui.parse_start_request({
+        "server": "https://example.test/proxgate/",
+        "user": "admin", "password": "pw", "limit": "12", "offset": "3",
+        "concurrency": "2", "min_speed": "0.2", "fast_mbps": "1.5",
+        "network": "ایرانسل",
+    })
+    assert params["server"] == "https://example.test/proxgate"
+    assert params["limit"] == 12 and params["offset"] == 3
+    assert params["min_speed_mbps"] == 0.2 and params["fast_mbps"] == 1.5
+    assert params["network"] == "irancell"
+    assert creds["password"] == "pw"
+
+
+@pytest.mark.parametrize("body", [
+    {"token": "a", "network": "wifi"},
+    {"server": "ftp://x", "token": "a", "network": "wifi"},
+    {"server": "https://x", "token": "", "password": "", "network": "wifi"},
+    {"server": "https://x", "token": "a", "limit": 0, "network": "wifi"},
+    {"server": "https://x", "token": "a", "concurrency": 99, "network": "wifi"},
+    {"server": "https://x", "token": "a", "min_speed": -1, "network": "wifi"},
+    {"server": "https://x", "token": "a"},
+    {"server": "https://x", "token": "a", "network": "  "},
+])
+def test_parse_start_request_rejects_bad_input(body):
+    with pytest.raises(ValueError):
+        local_gui.parse_start_request(body)
+
+
+def test_build_page_escapes_placeholders():
+    page = local_gui.build_page("https://x.test/a", "<script>")
+    assert "https://x.test/a" in page
+    assert "&lt;script&gt;" in page
+    assert "__DEFAULT_SERVER__" not in page
+    assert 'id="network"' in page
+
+
+def test_local_gui_server_serves_page_state_and_validates_start():
+    state_before = local_gui.STATE.snapshot()
+    assert state_before["phase"] in ("idle", "done", "failed", "stopped")
+    server = local_gui.LocalServer(
+        ("127.0.0.1", 0), local_gui.LocalHandler,
+        default_server="https://example.test/proxgate", default_client="tester")
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % port
+    try:
+        with httpx.Client(base_url=base) as client:
+            page = client.get("/")
+            assert page.status_code == 200
+            assert "ProxGate Local Tester" in page.text
+            assert "https://example.test/proxgate" in page.text
+            assert "Content-Security-Policy" in page.headers
+            assert "default-src 'self'" in page.headers["Content-Security-Policy"]
+            assert page.headers["X-Frame-Options"] == "DENY"
+            assert page.headers["Referrer-Policy"] == "no-referrer"
+            fav = client.get("/favicon.ico")
+            assert fav.status_code == 200
+            assert fav.headers["Content-Type"] == "image/x-icon"
+            assert len(fav.content) > 1000
+            logo = client.get("/logo.png")
+            assert logo.status_code == 200
+            assert logo.headers["Content-Type"] == "image/png"
+            assert logo.content.startswith(b"\x89PNG")
+            assert "Vazirmatn" in page.text and "/fonts/Vazirmatn-Variable.woff2" in page.text
+            font = client.get("/fonts/Vazirmatn-Variable.woff2")
+            assert font.status_code == 200
+            assert font.headers["Content-Type"] == "font/woff2"
+            assert font.content[:4] == b"wOF2" and len(font.content) > 50000
+            assert "immutable" in font.headers.get("Cache-Control", "")
+            assert client.get("/fonts/../../proxgate/__init__.py").status_code == 404
+            # DNS-rebinding / cross-site requests against the loopback API are refused.
+            assert client.get("/api/state", headers={"Host": "evil.example"}).status_code == 403
+            assert client.get("/api/state", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+            assert client.post("/api/stop", content="{}",
+                               headers={"Content-Type": "text/plain"}).status_code == 415
+            st = client.get("/api/state").json()
+            assert "running" in st and "results" in st
+            bad = client.post("/api/start", json={"server": "https://x", "token": ""})
+            assert bad.status_code == 400
+            # export before any run is refused cleanly
+            exp = client.get("/api/export?category=connected&format=plain")
+            assert exp.status_code == 400
+            stop = client.post("/api/stop", json={})
+            assert stop.status_code == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_version_comparison_helpers():
+    assert local_gui.parse_version("v0.3.0") == (0, 3, 0)
+    assert local_gui.is_newer_version("0.3.0", "0.2.9") is True
+    assert local_gui.is_newer_version("0.3.0", "0.3.0") is False
+    assert local_gui.is_newer_version("0.2.9", "0.3.0") is False
+    assert local_gui.is_newer_version("1.0", "0.9.9") is True
+
+
+def test_check_for_update_available_and_uptodate(monkeypatch):
+    local_gui.reset_update_state()
+    try:
+        monkeypatch.setattr(local_gui, "fetch_update_manifest", lambda server: {
+            "version": "0.4.0", "sha256": "a" * 64, "size": 12345, "notes": "جدید"})
+        snap = local_gui.check_for_update("https://panel.test/proxgate", current_version="0.3.0")
+        assert snap["status"] == "available"
+        assert snap["latest_version"] == "0.4.0"
+        assert snap["size"] == 12345
+        assert snap["notes"] == "جدید"
+        assert snap["manifest"]["sha256"] == "a" * 64
+        local_gui.reset_update_state()
+        snap = local_gui.check_for_update("https://panel.test/proxgate", current_version="0.4.0")
+        assert snap["status"] == "up_to_date"
+        assert snap["latest_version"] == "0.4.0"
+    finally:
+        local_gui.reset_update_state()
+
+
+def test_check_for_update_failure_is_non_fatal(monkeypatch):
+    local_gui.reset_update_state()
+    try:
+        def boom(server):
+            raise RuntimeError("offline")
+        monkeypatch.setattr(local_gui, "fetch_update_manifest", boom)
+        snap = local_gui.check_for_update("https://panel.test/proxgate", current_version="0.3.0")
+        assert snap["status"] == "idle"
+        assert "offline" in snap["check_error"]
+    finally:
+        local_gui.reset_update_state()
+
+
+def test_apply_update_replaces_target_and_relaunches(tmp_path, monkeypatch):
+    import base64 as _b64
+    import json as _json
+    import os as _os
+    new_exe = tmp_path / "new.exe"
+    new_exe.write_bytes(b"NEW-BINARY")
+    target = tmp_path / "ProxGateLocal.exe"
+    target.write_bytes(b"OLD-BINARY")
+    calls = []
+    monkeypatch.setattr(local_gui.subprocess, "Popen",
+                        lambda cmd, **kw: calls.append((cmd, kw)))
+    relaunch = _b64.b64encode(_json.dumps(["--no-browser"]).encode()).decode()
+    rc = local_gui.apply_update(str(target), relaunch, new_self=str(new_exe), timeout_s=5)
+    assert rc == 0
+    assert target.read_bytes() == b"NEW-BINARY"
+    assert calls and calls[0][0] == [str(target), "--no-browser"]
+
+
+def test_update_endpoints_visible_in_local_gui_state(tmp_path):
+    server = local_gui.LocalServer(
+        ("127.0.0.1", 0), local_gui.LocalHandler,
+        default_server="https://example.test/proxgate", default_client="tester",
+        runtime_info={"mode": "portable", "data_dir": str(tmp_path), "version": "0.3.0"})
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(base_url="http://127.0.0.1:%d" % port) as client:
+            page = client.get("/")
+            assert "updateBanner" in page.text and "btnUpdateInstall" in page.text
+            st = client.get("/api/state").json()
+            assert "update" in st and st["update"]["current_version"] == local_gui.app_version()
+            upd = client.get("/api/update").json()
+            assert upd["ok"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_relaunch_args_preserves_bound_port_and_no_browser():
+    args = local_gui._relaunch_args(
+        ["--port", "0", "--server", "https://p.test/x", "--no-browser",
+         "--data-dir", "D:/pg", "--host=127.0.0.1"], "127.0.0.1", 51234)
+    assert args == [
+        "--server", "https://p.test/x", "--data-dir", "D:/pg",
+        "--no-browser", "--host", "127.0.0.1", "--port", "51234",
+    ]
+    again = local_gui._relaunch_args(args, "127.0.0.1", 51234)
+    assert again == args
+
+
+def test_single_instance_lock_and_instance_info(tmp_path):
+    data_dir = str(tmp_path)
+    lock1 = local_gui.acquire_instance_lock(data_dir)
+    assert lock1 is not None
+    try:
+        assert local_gui.acquire_instance_lock(data_dir) is None
+    finally:
+        local_gui.release_instance_lock(lock1)
+    lock2 = local_gui.acquire_instance_lock(data_dir)
+    assert lock2 is not None
+    local_gui.release_instance_lock(lock2)
+
+    assert local_gui.existing_instance_url(data_dir, wait_s=0) == ""
+    local_gui.write_instance_info(data_dir, {"pid": 1, "host": "127.0.0.1", "port": 54321})
+    assert local_gui.read_instance_info(data_dir)["port"] == 54321
+    assert local_gui.existing_instance_url(data_dir, wait_s=0) == "http://127.0.0.1:54321/"
+    local_gui.clear_instance_info(data_dir, pid=999)
+    assert local_gui.read_instance_info(data_dir)["pid"] == 1
+    local_gui.clear_instance_info(data_dir, pid=1)
+    assert local_gui.read_instance_info(data_dir) == {}
+
+
+def test_quit_endpoint_and_ui_controls():
+    server = local_gui.LocalServer(
+        ("127.0.0.1", 0), local_gui.LocalHandler,
+        default_server="https://example.test/proxgate", default_client="tester")
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % port
+    try:
+        with httpx.Client(base_url=base) as client:
+            page = client.get("/")
+            assert "btnQuitApp" in page.text and "quitOverlay" in page.text
+            assert 'id="icoQuit"' in page.text
+            assert "همین صفحه به‌صورت خودکار دوباره وصل می‌شود" in page.text
+            blocked = client.post("/api/quit", json={}, headers={"Origin": "https://evil.test"})
+            assert blocked.status_code == 403
+            assert client.get("/api/state").status_code == 200
+            res = client.post("/api/quit", json={}, headers={"Origin": base})
+            assert res.status_code == 200 and res.json()["ok"] is True
+        thread.join(5)
+        assert not thread.is_alive()
+    finally:
+        if thread.is_alive():
+            server.shutdown()
+        server.server_close()
+
+
+def test_runtime_info_hides_internal_fields():
+    server = local_gui.LocalServer(
+        ("127.0.0.1", 0), local_gui.LocalHandler,
+        default_server="https://example.test/proxgate", default_client="local",
+        runtime_info={"mode": "portable", "data_dir": "/tmp/pg", "version": "0.4.1",
+                      "launch_args": ["--secret-internal"], "exe_dir": "/tmp/exe",
+                      "frozen": True})
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(base_url="http://127.0.0.1:%d" % port) as client:
+            rt = client.get("/api/state").json()["runtime"]
+            assert rt == {"mode": "portable", "mode_label": None,
+                          "data_dir": "/tmp/pg", "version": "0.4.1"}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_update_requires_https_and_strict_manifest(monkeypatch):
+    import json as _json
+    assert local_gui._is_secure_update_url("https://panel.test/proxgate") is True
+    assert local_gui._is_secure_update_url("http://panel.test/proxgate") is False
+    assert local_gui._is_secure_update_url("http://127.0.0.1:8790") is True
+    assert local_gui._is_secure_update_url("https://user:pw@panel.test/x") is False
+
+    class _Resp:
+        status = 200
+
+        def __init__(self, payload):
+            self.payload = payload
+
+        def read(self, n=-1):
+            return self.payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(local_gui.urllib.request, "urlopen",
+                        lambda *a, **k: _Resp(_json.dumps({"version": "9.9.9", "sha256": "zz"}).encode()))
+    with pytest.raises(ValueError):
+        local_gui.fetch_update_manifest("https://panel.test/proxgate")
+    monkeypatch.setattr(local_gui.urllib.request, "urlopen",
+                        lambda *a, **k: _Resp(_json.dumps({"version": "9.9.9", "sha256": "a" * 64,
+                                                           "size": 10}).encode()))
+    assert local_gui.fetch_update_manifest("https://panel.test/proxgate")["sha256"] == "a" * 64
+
+    with pytest.raises(ValueError):
+        local_gui.parse_start_request({"server": "http://panel.test/x", "token": "a", "network": "wifi"})
+    params, _ = local_gui.parse_start_request(
+        {"server": "http://127.0.0.1:8790", "token": "a", "network": "wifi"})
+    assert params["server"] == "http://127.0.0.1:8790"
+
+    local_gui.reset_update_state()
+    try:
+        snap = local_gui.check_for_update("http://panel.test/proxgate", current_version="0.4.1")
+        assert snap["status"] == "idle" and snap["check_error"]
+    finally:
+        local_gui.reset_update_state()
+
+    assert local_gui.main(["--host", "0.0.0.0"]) == 2

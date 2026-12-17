@@ -1,0 +1,1366 @@
+"""Embedded management UI (single file, no external assets, RTL Persian)."""
+
+PAGE = r"""<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>پنل مدیریت Proxy Gateway</title>
+<style>
+:root{
+  --bg:#0b1016; --bg2:#111923; --card:#151e2b; --card2:#1a2535; --line:#243246;
+  --text:#e7eef7; --muted:#8ea3ba; --accent:#2dd4bf; --accent2:#38bdf8;
+  --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --violet:#a78bfa;
+  --radius:14px; --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{
+  margin:0; background:radial-gradient(1200px 600px at 15% -10%,#123042 0%,transparent 55%),var(--bg);
+  color:var(--text); font-family:"Segoe UI",Tahoma,Arial,sans-serif; font-size:14px;
+  min-height:100vh;
+}
+a{color:var(--accent2)}
+.wrap{max-width:1280px;margin:0 auto;padding:18px 18px 48px}
+header.top{
+  display:flex;flex-wrap:wrap;gap:14px;align-items:center;justify-content:space-between;
+  background:linear-gradient(135deg,rgba(45,212,191,.10),rgba(56,189,248,.06));
+  border:1px solid var(--line); border-radius:18px; padding:14px 18px; margin-bottom:16px;
+}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{
+  width:42px;height:42px;border-radius:12px;display:grid;place-items:center;
+  background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#04222a;
+  font-weight:800;font-size:19px; box-shadow:0 4px 18px rgba(45,212,191,.35);
+}
+.brand h1{font-size:17px;margin:0;font-weight:700}
+.brand small{color:var(--muted);font-size:12px}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;
+  border:1px solid var(--line);background:var(--bg2);font-size:12px;color:var(--muted);
+}
+.pill .dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.pill.ok .dot{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.pill.bad .dot{background:var(--bad);box-shadow:0 0 8px var(--bad)}
+.pill.warn .dot{background:var(--warn)}
+.actions{display:flex;flex-wrap:wrap;gap:8px}
+button{
+  font-family:inherit;font-size:13px;border-radius:10px;border:1px solid var(--line);
+  background:var(--card2);color:var(--text);padding:8px 13px;cursor:pointer;
+  transition:.15s border-color,.15s transform,.15s background;
+}
+button:hover{border-color:var(--accent);transform:translateY(-1px)}
+button:disabled{opacity:.5;cursor:not-allowed;transform:none}
+button.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#03222b;border:none;font-weight:700}
+button.danger{color:var(--bad);border-color:rgba(248,113,113,.35)}
+button.small{padding:5px 9px;font-size:12px;border-radius:8px}
+nav.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}
+nav.tabs button{border-radius:999px;padding:7px 15px;background:transparent}
+nav.tabs button.active{background:var(--card2);border-color:var(--accent);color:var(--accent)}
+.grid{display:grid;gap:12px}
+.cards{grid-template-columns:repeat(auto-fit,minmax(190px,1fr))}
+.card{
+  background:linear-gradient(180deg,var(--card),var(--bg2));border:1px solid var(--line);
+  border-radius:var(--radius);padding:14px 15px;min-width:0;
+}
+.card h3{margin:0 0 8px;font-size:12px;color:var(--muted);font-weight:600;letter-spacing:.2px}
+.card .big{font-size:24px;font-weight:800;line-height:1.1}
+.card .sub{font-size:12px;color:var(--muted);margin-top:5px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.spacer{flex:1}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px 15px;margin-top:12px;min-width:0}
+.panel h2{margin:0 0 12px;font-size:15px;display:flex;align-items:center;gap:8px}
+.panel h2 .count{font-size:11px;color:var(--muted);font-weight:500}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{text-align:right;padding:8px 9px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{color:var(--muted);font-weight:600;font-size:11.5px;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+tbody tr:hover{background:rgba(45,212,191,.045)}
+.mono{font-family:var(--mono);font-size:11.5px;direction:ltr;display:inline-block;text-align:left}
+.badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:11px;border:1px solid transparent;white-space:nowrap}
+.badge.ok{color:var(--ok);background:rgba(52,211,153,.09);border-color:rgba(52,211,153,.25)}
+.badge.bad{color:var(--bad);background:rgba(248,113,113,.09);border-color:rgba(248,113,113,.25)}
+.badge.warn{color:var(--warn);background:rgba(251,191,36,.09);border-color:rgba(251,191,36,.25)}
+.badge.info{color:var(--accent2);background:rgba(56,189,248,.09);border-color:rgba(56,189,248,.25)}
+.badge.muted{color:var(--muted);background:rgba(142,163,186,.08);border-color:var(--line)}
+.tablewrap{overflow-x:auto}
+.muted{color:var(--muted)}
+.empty{padding:18px;text-align:center;color:var(--muted);font-size:12.5px}
+pre.logs{
+  margin:0;background:#070b10;border:1px solid var(--line);border-radius:10px;
+  padding:12px;max-height:460px;overflow:auto;font-family:var(--mono);font-size:11.5px;
+  line-height:1.55;white-space:pre-wrap;direction:ltr;text-align:left;color:#c9d7e6;
+}
+form.settings{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+label.field{display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--muted)}
+input[type=text],input[type=number]{
+  font-family:inherit;font-size:13px;background:var(--bg2);border:1px solid var(--line);
+  color:var(--text);border-radius:9px;padding:8px 10px;outline:none;width:100%;
+}
+input:focus{border-color:var(--accent)}
+input[dir=ltr]{direction:ltr;text-align:left;font-family:var(--mono);font-size:12px}
+.source-row{display:grid;grid-template-columns:180px 1fr auto;gap:8px;margin-bottom:8px;align-items:center}
+@media(max-width:680px){
+  .source-row{grid-template-columns:1fr;}
+  .wrap{padding:10px}
+  .card .big{font-size:20px}
+}
+#toast{
+  position:fixed;left:18px;bottom:18px;display:flex;flex-direction:column;gap:8px;z-index:50;
+}
+#toast .item{
+  background:var(--card2);border:1px solid var(--line);border-radius:11px;padding:10px 14px;
+  box-shadow:0 8px 24px rgba(0,0,0,.45);font-size:12.5px;max-width:360px;
+}
+#toast .item.ok{border-color:rgba(52,211,153,.45)}
+#toast .item.bad{border-color:rgba(248,113,113,.45)}
+.hidden{display:none!important}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 14px;font-size:12.5px}
+.kv dt{color:var(--muted)}
+.kv dd{margin:0}
+.error-box{background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.3);border-radius:10px;padding:10px 12px;font-size:12.5px;color:#fecaca;margin-top:10px}
+.ok-box{background:rgba(52,211,153,.08);border:1px solid rgba(52,211,153,.3);border-radius:10px;padding:10px 12px;font-size:12.5px;color:#bbf7d0;margin-top:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="brand">
+      <div class="logo">PG</div>
+      <div>
+        <h1>پنل مدیریت Proxy Gateway</h1>
+        <small>استخر کانفیگ‌های تست‌شده • sing-box + Xray • fail-closed</small>
+      </div>
+    </div>
+    <div class="row">
+      <span id="svcPill" class="pill"><span class="dot"></span><span id="svcText">در حال اتصال…</span></span>
+      <span id="verText" class="pill mono"></span>
+    </div>
+    <div class="actions">
+      <button id="btnRefresh" class="primary">⟳ رفرش الآن</button>
+      <button id="btnRestart">↻ ری‌استارت هسته‌ها</button>
+      <button id="btnEgress">⇄ تست خروجی</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="overview" class="active">نمای کلی</button>
+    <button data-tab="pool">استخر کانفیگ‌ها</button>
+    <button data-tab="config">تنظیمات و منابع</button>
+    <button data-tab="history">تاریخچهٔ سیکل‌ها</button>
+    <button data-tab="local">تست لوکال (ایران)</button>
+    <button data-tab="logs">لاگ‌ها</button>
+  </nav>
+
+  <div id="tab-overview">
+    <div class="grid cards" id="cards"></div>
+    <div id="egressResult"></div>
+    <div class="panel">
+      <h2>وضعیت منابع <span class="count" id="sourcesCount"></span></h2>
+      <div class="tablewrap"><table id="sourcesTable"></table></div>
+    </div>
+    <div class="panel">
+      <h2>جزئیات آخرین سیکل</h2>
+      <div id="lastCycle"></div>
+    </div>
+  </div>
+
+  <div id="tab-pool" class="hidden">
+    <div class="panel">
+      <h2>استخر sing-box <span class="count" id="sbPoolCount"></span></h2>
+      <div class="row" id="poolRegions" style="margin-bottom:10px;flex-wrap:wrap"></div>
+      <div class="tablewrap"><table id="sbPoolTable"></table></div>
+    </div>
+    <div class="panel">
+      <h2>استخر Xray <span class="count" id="xrPoolCount"></span></h2>
+      <div class="tablewrap"><table id="xrPoolTable"></table></div>
+    </div>
+    <div class="panel">
+      <h2>IPهای تمیز Cloudflare <span class="count" id="cfIpsCount"></span></h2>
+      <div id="cfIpsBox"></div>
+      <p class="muted" style="font-size:12px;margin:8px 0 0">کانفیگ‌های Workers که مستقیم جواب نمی‌دهند با این IPهای لبهٔ Cloudflare دوباره تست می‌شوند.</p>
+    </div>
+    <div class="panel">
+      <h2>لیست سیاه <span class="count" id="blCount"></span></h2>
+      <div id="blacklistBox"></div>
+      <p class="muted" style="font-size:12px;margin:8px 0 0">کانفیگ‌های لیست‌سیاه در سیکل بعدی تست نمی‌شوند.</p>
+    </div>
+  </div>
+
+  <div id="tab-config" class="hidden">
+    <div class="panel">
+      <h2>تنظیمات پایه</h2>
+      <form class="settings" id="settingsForm" onsubmit="return false">
+        <label class="field">تست هم‌زمان (concurrency)
+          <input type="number" id="cfgConcurrency" min="1" max="64"></label>
+        <label class="field">حداکثر تست در هر سیکل (max_test)
+          <input type="number" id="cfgMaxTest" min="1" max="2000"></label>
+        <label class="field">حداکثر کانفیگ نگه‌داشته‌شده (max_proxies)
+          <input type="number" id="cfgMaxProxies" min="1" max="200"></label>
+        <label class="field">فاصلهٔ رفرش (دقیقه)
+          <input type="number" id="cfgRefresh" min="1" max="1440"></label>
+        <label class="field">اعتبار تست موفق (دقیقه) — retest_ok_minutes
+          <input type="number" id="cfgRetest" min="1" max="10080"></label>
+        <label class="field">تایم‌اوت تست (ثانیه)
+          <input type="number" id="cfgTimeout" min="0.5" max="120" step="0.5"></label>
+        <label class="field">پورت SOCKS
+          <input type="number" id="cfgSocksPort" min="1" max="65535"></label>
+        <label class="field">پورت HTTP
+          <input type="number" id="cfgHttpPort" min="1" max="65535"></label>
+        <label class="field">پورت داخلی Xray
+          <input type="number" id="cfgXrayPort" min="1" max="65535"></label>
+        <label class="field" style="grid-column:1/-1">آدرس تست (test_url)
+          <input type="text" id="cfgTestUrl" dir="ltr"></label>
+        <label class="field" style="flex-direction:row;align-items:center;gap:8px;grid-column:1/-1;color:var(--text)">
+          <input type="checkbox" id="cfgCfRescue" style="width:16px;height:16px;accent-color:var(--accent)">
+          نجات کانفیگ‌های Cloudflare Workers با جایگزینی IP تمیز (cf_rescue)
+        </label>
+        <label class="field">تعداد IP آزمایشی در هر اسکن (cf_probe_count)
+          <input type="number" id="cfgCfProbeCount" min="1" max="200"></label>
+        <label class="field">تعداد IP تمیز نگه‌داشته‌شده (cf_keep)
+          <input type="number" id="cfgCfKeep" min="1" max="20"></label>
+        <label class="field">حداکثر تلاش نجات در سیکل (max_rescue)
+          <input type="number" id="cfgMaxRescue" min="1" max="200"></label>
+      </form>
+    </div>
+    <div class="panel">
+      <h2>منابع سابسکریپشن <span class="count" id="cfgSourcesCount"></span></h2>
+      <div id="sourcesEditor"></div>
+      <div class="row" style="margin-top:10px">
+        <button id="btnAddSource">+ افزودن منبع</button>
+        <span class="spacer"></span>
+        <button id="btnSaveConfig" class="primary">ذخیرهٔ تنظیمات</button>
+      </div>
+      <p class="muted" style="font-size:12px;margin:10px 0 0">
+        تغیرات پس از ذخیره در سیکل بعدی اعمال می‌شود. برای اعمال فوری، «رفرش الآن» را بزنید.
+      </p>
+    </div>
+  </div>
+
+  <div id="tab-history" class="hidden">
+    <div class="panel">
+      <h2>تاریخچهٔ سیکل‌ها <span class="count" id="historyCount"></span></h2>
+      <div class="tablewrap"><table id="historyTable"></table></div>
+    </div>
+  </div>
+
+  <div id="tab-local" class="hidden">
+    <div class="panel">
+      <h2>پیدا کردن کانفیگ‌های سالم از شبکهٔ لوکال / اینترنت ایران</h2>
+      <p class="muted" style="font-size:12.5px;line-height:1.9;margin-top:0">
+        سرور کانفیگ‌های گردآوری‌شده را آماده می‌کند؛ برنامهٔ <b>ProxGateLocal.exe</b> را روی هر سیستم ویندوزی
+        (لپ‌تاپ خودتان یا دوستان‌تان) اجرا کنید. پنجرهٔ گرافیکی در مرورگر باز می‌شود، تست اتصال + دانلود اسپید + گوگل + جمینای
+        را از اینترنت واقعی همان سیستم انجام می‌دهد و خروجی‌های دسته‌بندی‌شده برای v2rayN را می‌سازد.
+      </p>
+      <div class="row">
+        <button id="btnDownloadSetup" class="primary">⬇ دانلود نصب‌کننده ProxGateLocal-Setup.exe (ویندوز)</button>
+        <button id="btnDownloadPortable">⬇ نسخهٔ پرتابل (ZIP)</button>
+        <button id="btnDownloadGui">⬇ تک‌فایل ProxGateLocal.exe</button>
+        <button id="btnDownloadAgent">⬇ اسکریپت پایتون (اختیاری)</button>
+        <button id="btnLocalRefresh">↻ بارگذاری مجدد نتایج</button>
+      </div>
+      <div class="ok-box" style="margin-top:12px">
+        <div class="row" style="gap:10px;flex-wrap:wrap">
+          <span>لینک عمومی برنامه برای دیگران:</span>
+          <span class="mono" id="sharePublicUrl">—</span>
+          <button class="small" id="btnCopyPublicUrl">کپی لینک</button>
+          <span>کد دسترسی تست (توکن):</span>
+          <span class="mono" id="shareToken">—</span>
+          <button class="small" id="btnCopyToken">کپی توکن</button>
+        </div>
+        <div style="font-size:12px;margin-top:6px">لینک عمومی و این توکن را به هر کسی بدهید؛ فقط به تست‌های لوکال دسترسی دارد، نه به کل پنل.</div>
+      </div>
+      <pre class="logs" style="margin-top:12px;direction:rtl;text-align:right" id="localHelp"></pre>
+    </div>
+    <div class="panel">
+      <h2>خروجی‌های آماده برای v2rayN <span class="count" id="localClientInfo"></span></h2>
+      <div class="row" style="margin-bottom:10px">
+        <label class="muted" for="localClientSelect">دستگاه / کاربر:</label>
+        <select id="localClientSelect" style="background:var(--bg2);color:var(--text);border:1px solid var(--line);border-radius:9px;padding:7px 10px"></select>
+      </div>
+      <div class="grid cards" id="localExports"></div>
+      <h3 style="font-size:13px;color:var(--muted);margin:16px 0 8px">خروجی بر اساس محدودهٔ جغرافیایی (متصل‌ها)</h3>
+      <div class="grid cards" id="localRegionExports"></div>
+      <p class="muted" style="font-size:12px;margin:10px 0 0">
+        فایل <span class="mono">.txt</span> را مستقیم (Import from clipboard / file) و فایل
+        <span class="mono">-sub.txt</span> را به‌عنوان سابسکریپشن base64 در v2rayN وارد کنید.
+      </p>
+    </div>
+    <div class="panel">
+      <h2>نتایج تست لوکال <span class="count" id="localCount"></span></h2>
+      <div id="localLast"></div>
+      <div class="tablewrap"><table id="localTable"></table></div>
+    </div>
+  </div>
+
+  <div id="tab-logs" class="hidden">
+    <div class="panel">
+      <div class="row" style="margin-bottom:10px">
+        <h2 style="margin:0">لاگ‌های برنامه</h2>
+        <span class="spacer"></span>
+        <button id="btnReloadLogs" class="small">بارگذاری مجدد</button>
+      </div>
+      <pre class="logs" id="logBox">—</pre>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+(function(){
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const BASE = location.pathname.replace(/\/+$/, '');
+  const state = {status:null, config:null, tab:'overview', fetchedAt:0, nextIn:null, loadingConfig:false, localResults:{}, localData:null, localClient:''};
+  const esc = (v) => String(v === null || v === undefined ? '' : v);
+
+  function el(tag, attrs, children){
+    const node = document.createElement(tag);
+    if (attrs) for (const [k,v] of Object.entries(attrs)) {
+      if (k === 'text') node.textContent = v;
+      else if (k === 'cls') node.className = v;
+      else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
+      else node.setAttribute(k, v);
+    }
+    if (children) for (const c of children) {
+      if (c === null || c === undefined) continue;
+      node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+    }
+    return node;
+  }
+
+  function toast(msg, kind){
+    const box = $('toast');
+    const item = el('div', {cls:'item ' + (kind || ''), text: msg});
+    box.appendChild(item);
+    setTimeout(() => item.remove(), 4200);
+  }
+
+  async function api(path, opts){
+    const options = Object.assign({headers:{}}, opts || {});
+    if (options.method === 'POST') {
+      options.headers['X-Requested-With'] = 'proxgate-panel';
+      options.headers['Content-Type'] = 'application/json';
+      if (options.body && typeof options.body !== 'string') options.body = JSON.stringify(options.body);
+    }
+    const res = await fetch(BASE + path, options);
+    if (res.status === 401) throw new Error('احراز هویت ناموفق');
+    let data = null;
+    try { data = await res.json(); } catch(e) {}
+    if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function fmtUptime(s){
+    s = Math.max(0, Number(s) || 0);
+    const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60);
+    if (d) return d + ' روز و ' + h + ' ساعت';
+    if (h) return h + ' ساعت و ' + m + ' دقیقه';
+    if (m) return m + ' دقیقه';
+    return s + ' ثانیه';
+  }
+  function fmtTime(iso){
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (isNaN(d)) return esc(iso);
+    return d.toLocaleString('fa-IR', {hour12:false, year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'});
+  }
+  function fmtMs(ms){
+    if (ms === null || ms === undefined) return '—';
+    return Math.round(ms) + ' ms';
+  }
+  function badge(text, kind){
+    return el('span', {cls:'badge ' + (kind || 'muted'), text:text});
+  }
+
+  const REGION_FA = {
+    asia: 'آسیا', europe: 'اروپا', 'north-america': 'آمریکای شمالی',
+    'south-america': 'آمریکای جنوبی', africa: 'آفریقا', oceania: 'اقیانوسیه',
+    antarctica: 'جنوبگان', unknown: 'نامشخص'
+  };
+  function regionLabel(region){ return REGION_FA[region] || REGION_FA.unknown; }
+  const NETWORK_FA = {wifi:'وای‌فای', irancell:'ایرانسل', mci:'همراه اول', other:'سایر', unknown:'نامشخص'};
+  function networkLabel(network){ return NETWORK_FA[network] || (network || NETWORK_FA.unknown); }
+  function flagEmoji(code){
+    code = String(code || '').toUpperCase();
+    if (!/^[A-Z]{2}$/.test(code)) return '';
+    return String.fromCodePoint(...code.split('').map(ch => 0x1F1E6 + ch.charCodeAt(0) - 65));
+  }
+  let COUNTRY_DISPLAY = null;
+  function countryName(code){
+    code = String(code || '').toUpperCase();
+    if (!code) return '';
+    try {
+      if (!COUNTRY_DISPLAY && window.Intl && Intl.DisplayNames) {
+        COUNTRY_DISPLAY = new Intl.DisplayNames(['fa'], {type:'region'});
+      }
+      if (COUNTRY_DISPLAY) return COUNTRY_DISPLAY.of(code) || code;
+    } catch (e) {}
+    return code;
+  }
+  function locationBadge(entry){
+    const country = String((entry && entry.country) || '').toUpperCase();
+    const region = (entry && entry.region) || (country ? 'unknown' : 'unknown');
+    if (!country) return badge('نامشخص', 'muted');
+    const name = countryName(country);
+    const label = [flagEmoji(country), name, '(' + country + ')', '•', regionLabel(region)].filter(Boolean).join(' ');
+    return badge(label, 'info');
+  }
+  function renderRegionChips(container, counts){
+    container.innerHTML = '';
+    const entries = Object.entries(counts || {});
+    if (!entries.length) {
+      container.appendChild(el('span', {cls:'muted', text:'موقعیتی ثبت نشده'}));
+      return;
+    }
+    for (const [region, count] of entries) {
+      container.appendChild(el('span', {cls:'badge info', style:'padding:4px 9px', text: regionLabel(region) + ': ' + count}));
+    }
+  }
+
+  function renderCards(st){
+    const cards = $('cards');
+    cards.innerHTML = '';
+    const cores = st.cores || {};
+    const sb = cores.singbox || {}, xr = cores.xray || {};
+    const sOk = sb.running, xOk = !!xr.configured && xr.running;
+    const sbCount = ((st.pool || {}).singbox || []).length;
+    const xrCount = ((st.pool || {}).xray || []).length;
+    const last = st.last_cycle;
+    const sourceReports = (st.sources || []).filter(s => s.configured !== false);
+    const srcOk = sourceReports.filter(s => s.ok === true).length;
+
+    const coreCard = el('div', {cls:'card'}, [
+      el('h3', {text:'وضعیت هسته‌ها'}),
+      el('div', {cls:'row'}, [
+        badge('sing-box ' + (sOk ? 'فعال' : (sb.configured ? 'خاموش' : 'ندارد')), sOk ? 'ok' : 'bad'),
+        badge('Xray ' + (xOk ? 'فعال' : (xr.configured ? 'خاموش' : 'ندارد')), xOk ? 'ok' : 'bad')
+      ]),
+      el('div', {cls:'sub', text:'uptime سرویس: ' + fmtUptime((st.service || {}).uptime_s)})
+    ]);
+
+    const poolCard = el('div', {cls:'card'}, [
+      el('h3', {text:'استخر فعلی'}),
+      el('div', {cls:'big', text: sbCount + ' / ' + xrCount}),
+      el('div', {cls:'sub', text:'sing-box / Xray کانفیگ'})
+    ]);
+
+    const list = (((st.listeners || {}).socks_port) || '—') + ' : ' + (((st.listeners || {}).http_port) || '—');
+    const listenCard = el('div', {cls:'card'}, [
+      el('h3', {text:'شنوندگان داخلی'}),
+      el('div', {cls:'big mono', text:list}),
+      el('div', {cls:'sub', text:'SOCKS / HTTP روی شبکهٔ proxy-gateway-net'})
+    ]);
+
+    const lastCard = el('div', {cls:'card'}, [
+      el('h3', {text:'آخرین سیکل'}),
+      el('div', {cls:'big', text: last ? (last.working + ' کانفیگ در استخر') : '—'}),
+      el('div', {cls:'sub', text: last ? ('تست فعال: ' + last.tested + ' • کش‌شده: ' + (last.cached_ok || 0) + ' • مردهٔ جدید: ' + (last.new_dead || 0)) : ''}),
+      el('div', {cls:'sub', text: last ? ('مدت: ' + last.duration_s + ' ثانیه • ' + fmtTime(last.at)) : 'هنوز سیکلی ثبت نشده'})
+    ]);
+
+    const nextText = state.nextIn === null ? '—' : (state.nextIn > 0 ? Math.floor(state.nextIn/60) + ' دقیقه و ' + (state.nextIn%60) + ' ثانیه' : 'به‌زودی');
+    const nextCard = el('div', {cls:'card'}, [
+      el('h3', {text:'رفرش بعدی'}),
+      el('div', {cls:'big', text: nextText}),
+      el('div', {cls:'sub', text:'فاصلهٔ تنظیم‌شده: ' + esc(st.refresh_minutes) + ' دقیقه'})
+    ]);
+
+    const srcCard = el('div', {cls:'card'}, [
+      el('h3', {text:'منابع'}),
+      el('div', {cls:'big', text: srcOk + ' / ' + sourceReports.length}),
+      el('div', {cls:'sub', text:'منابع سالم در آخرین سیکل'})
+    ]);
+
+    const blCard = el('div', {cls:'card'}, [
+      el('h3', {text:'لیست سیاه'}),
+      el('div', {cls:'big', text: (st.blacklist || []).length}),
+      el('div', {cls:'sub', text:'کانفیگ‌های کنارگذاشته‌شده'})
+    ]);
+
+    const sm = st.server_memory || {total:0, ok:0, dead:0};
+    const memCard = el('div', {cls:'card'}, [
+      el('h3', {text:'حافظهٔ تست سرور'}),
+      el('div', {cls:'big', text: (sm.ok || 0) + ' / ' + (sm.dead || 0)}),
+      el('div', {cls:'sub', text: 'سالم / مرده • کل تست‌شده: ' + (sm.total || 0)}),
+      el('div', {cls:'sub', text: 'شبکه: IP اصلی سرور • مرده‌ها دیگر تست یا منتشر نمی‌شوند'})
+    ]);
+
+    const ls = st.local_summary || {ok:0, total:0, connected:0, fast:0, google:0, gemini:0};
+    const localCard = el('div', {cls:'card'}, [
+      el('h3', {text:'متصل در لوکال (ایران)'}),
+      el('div', {cls:'big', text: (ls.connected || 0) + ' / ' + (ls.total || 0)}),
+      el('div', {cls:'sub', text: 'سریع: ' + (ls.fast || 0) + ' • گوگل: ' + (ls.google || 0) + ' • جمینای: ' + (ls.gemini || 0)}),
+      el('div', {cls:'sub', text: (st.local_last_run && st.local_last_run.at) ? ('آخرین تست: ' + fmtTime(st.local_last_run.at) + ' • ' + esc(st.local_last_run.client || '')) : 'هنوز تست لوکالی ثبت نشده'})
+    ]);
+
+    [coreCard, poolCard, listenCard, lastCard, nextCard, srcCard, blCard, memCard, localCard].forEach(c => cards.appendChild(c));
+
+    const pill = $('svcPill'), txt = $('svcText');
+    if (sOk) { pill.className = 'pill ok'; txt.textContent = 'سرویس فعال'; }
+    else { pill.className = 'pill bad'; txt.textContent = 'هسته‌ها خاموش'; }
+    $('verText').textContent = 'v' + ((st.service || {}).version || '?') + ' • ' + ((st.service || {}).build || 'dev');
+
+    // sources table on overview
+    const stbl = $('sourcesTable');
+    stbl.innerHTML = '';
+    stbl.appendChild(el('thead', {}, [el('tr', {}, [
+      el('th', {text:'نام'}), el('th', {text:'آدرس'}), el('th', {text:'وضعیت'}),
+      el('th', {text:'لینک‌ها'}), el('th', {text:'خطا'})
+    ])]));
+    const tbody = el('tbody');
+    if (!(st.sources || []).length) tbody.appendChild(el('tr', {}, [el('td', {colspan:'5', cls:'empty', text:'منبعی ثبت نشده'})]));
+    for (const s of (st.sources || [])) {
+      const stBadge = s.ok === true ? badge('سالم', 'ok') : (s.ok === false ? badge('خطا', 'bad') : badge('تست‌نشده', 'muted'));
+      tbody.appendChild(el('tr', {}, [
+        el('td', {}, [el('strong', {text:esc(s.name)}), s.configured === false ? el('div', {cls:'muted', text:'(حذف‌شده از تنظیمات)'}) : null]),
+        el('td', {}, [el('span', {cls:'mono', text:esc(s.url)})]),
+        el('td', {}, [stBadge]),
+        el('td', {text: s.links === null || s.links === undefined ? '—' : esc(s.links)}),
+        el('td', {}, [el('span', {cls:'muted', text:esc((s.error || '').slice(0,120))})])
+      ]));
+    }
+    stbl.appendChild(tbody);
+    $('sourcesCount').textContent = (st.sources || []).length + ' منبع';
+
+    // last cycle details
+    const lc = $('lastCycle');
+    lc.innerHTML = '';
+    if (!last) {
+      lc.appendChild(el('div', {cls:'empty', text:'هنوز هیچ سیکلی اجرا نشده است.'}));
+    } else {
+      const dl = el('dl', {cls:'kv'});
+      const rows = [
+        ['زمان شروع', fmtTime(last.started_at)],
+        ['مدت', last.duration_s + ' ثانیه'],
+        ['منابع', last.sources_ok + ' سالم / ' + (last.sources_ok + last.sources_failed) + ' کل'],
+        ['لینک‌های یکتا', last.links],
+        ['لیست‌سیاه‌شده', last.blacklisted],
+        ['نادیده‌گرفته‌شده (مرده/کش‌شده)', (last.skipped_dead || 0) + ' / ' + (last.cached_ok || 0)],
+        ['تست‌شده این سیکل', last.tested],
+        ['مرده‌شده جدید', last.new_dead || 0],
+        ['سالم (استخر)', last.working],
+        ['نجات CF (موفق/تلاش)', (last.rescued || 0) + ' / ' + (last.rescue_tested || 0)],
+        ['sing-box منتشر شد', last.written ? 'بله' : 'خیر'],
+        ['Xray منتشر شد', last.xray_written ? 'بله' : 'خیر'],
+        ['swap sing-box', last.swap_ok === null || last.swap_ok === undefined ? '—' : (last.swap_ok ? 'موفق' : 'ناموفق')],
+        ['swap Xray', last.xray_swap_ok === null || last.xray_swap_ok === undefined ? '—' : (last.xray_swap_ok ? 'موفق' : 'ناموفق')]
+      ];
+      for (const [k,v] of rows) {
+        dl.appendChild(el('dt', {text:k}));
+        dl.appendChild(el('dd', {text:String(v)}));
+      }
+      lc.appendChild(dl);
+      if ((last.problems || []).length) {
+        lc.appendChild(el('div', {cls:'error-box'}, [
+          el('div', {text:'مشکلات پارس/سیکل:'}),
+          el('div', {cls:'mono', style:'white-space:pre-wrap;margin-top:4px', text: last.problems.join('\n')})
+        ]));
+      }
+    }
+    if (st.last_error) {
+      lc.appendChild(el('div', {cls:'error-box', text:'آخرین خطای سیکل (' + fmtTime(st.last_error.at) + '): ' + st.last_error.message}));
+    }
+  }
+
+  function poolTable(table, entries, coreName, st){
+    table.innerHTML = '';
+    table.appendChild(el('thead', {}, [el('tr', {}, [
+      el('th', {text:'تگ'}), el('th', {text:'پروتکل'}), el('th', {text:'سرور'}),
+      el('th', {text:'موقعیت (کشور / محدوده)'}), el('th', {text:'ترنسپورت'}),
+      el('th', {text:'TLS'}), el('th', {text:'تاخیر'}),
+      el('th', {text:'لوکال (ایران)'}), el('th', {text:'عملیات'})
+    ])]));
+    const tbody = el('tbody');
+    const blTags = new Set(st.blacklist_tags || []);
+    if (!entries.length) {
+      tbody.appendChild(el('tr', {}, [el('td', {colspan:'9', cls:'empty', text:'استخر خالی است'})]));
+    }
+    for (const e of entries) {
+      const tag = e.tag || '';
+      const isBl = blTags.has(tag);
+      const rescuedFlag = e.rescued || /-cf-/.test(tag);
+      const local = state.localResults[tag];
+      const localBadge = local
+        ? (local.ok ? badge('سالم', 'ok') : badge('ناموفق', 'bad'))
+        : badge('—', 'muted');
+      const label = (e.scheme || '?') + ' ' + (e.server || '') + ':' + (e.port || '');
+      const btn = isBl
+        ? el('button', {cls:'small', text:'حذف از لیست سیاه', onclick: () => unblacklist(tag)})
+        : el('button', {cls:'small danger', text:'لیست سیاه', onclick: () => blacklist(tag, label)});
+      tbody.appendChild(el('tr', {}, [
+        el('td', {}, [el('span', {cls:'mono', text:esc(tag)}), rescuedFlag ? el('span', {cls:'badge warn', style:'margin-inline-start:6px', text:'CF-IP'}) : null]),
+        el('td', {}, [badge(esc(e.scheme || '?'), 'info')]),
+        el('td', {}, [el('span', {cls:'mono', text:esc((e.server || '') + ':' + (e.port || ''))})]),
+        el('td', {}, [locationBadge(e)]),
+        el('td', {text: esc(e.transport || 'tcp')}),
+        el('td', {}, [e.tls ? badge('TLS', 'ok') : badge('plain', 'muted')]),
+        el('td', {text: fmtMs(e.latency_ms)}),
+        el('td', {}, [localBadge, local && local.latency_ms !== null && local.latency_ms !== undefined ? el('span', {cls:'sub', style:'margin-inline-start:5px', text: Math.round(local.latency_ms) + 'ms'}) : null]),
+        el('td', {}, [btn])
+      ]));
+    }
+    table.appendChild(tbody);
+  }
+
+  function renderPool(st){
+    const sb = ((st.pool || {}).singbox || []);
+    const xr = ((st.pool || {}).xray || []);
+    poolTable($('sbPoolTable'), sb, 'sing-box', st);
+    poolTable($('xrPoolTable'), xr, 'xray', st);
+    renderRegionChips($('poolRegions'), st.region_summary || {});
+    $('sbPoolCount').textContent = sb.length + ' کانفیگ';
+    $('xrPoolCount').textContent = xr.length + ' کانفیگ';
+
+    const cfBox = $('cfIpsBox');
+    cfBox.innerHTML = '';
+    const cfIps = st.cf_ips || [];
+    $('cfIpsCount').textContent = cfIps.length ? (cfIps.length + ' IP • ' + fmtTime(st.cf_scanned_at)) : 'هنوز اسکن نشده';
+    if (!cfIps.length) {
+      cfBox.appendChild(el('div', {cls:'empty', text:'هنوز IP تمیز Cloudflare کشف نشده است.'}));
+    } else {
+      const cfWrap = el('div', {cls:'row'});
+      for (const entry of cfIps) {
+        cfWrap.appendChild(el('span', {cls:'badge ok', style:'gap:6px;padding:5px 9px'}, [
+          el('span', {cls:'mono', text:esc(entry.ip)}),
+          el('span', {text:(entry.colo ? ' ' + esc(entry.colo) : '') + (entry.latency_ms !== undefined && entry.latency_ms !== null ? ' • ' + Math.round(entry.latency_ms) + 'ms' : '')})
+        ]));
+      }
+      cfBox.appendChild(cfWrap);
+    }
+
+    const box = $('blacklistBox');
+    box.innerHTML = '';
+    const bl = st.blacklist || [];
+    $('blCount').textContent = bl.length + ' مورد';
+    if (!bl.length) {
+      box.appendChild(el('div', {cls:'empty', text:'لیست سیاه خالی است.'}));
+      return;
+    }
+    const wrap = el('div', {cls:'row'});
+    for (const item of bl) {
+      wrap.appendChild(el('span', {cls:'badge warn', style:'gap:6px;padding:5px 9px'}, [
+        el('span', {cls:'mono', text:esc(item.tag)}),
+        el('span', {text:esc(item.label || '')}),
+        el('button', {cls:'small', text:'✕', onclick: () => unblacklist(item.tag)})
+      ]));
+    }
+    box.appendChild(wrap);
+  }
+
+  function renderHistory(st){
+    const table = $('historyTable');
+    table.innerHTML = '';
+    const hist = st.history || [];
+    $('historyCount').textContent = hist.length + ' رکورد';
+    table.appendChild(el('thead', {}, [el('tr', {}, [
+      el('th', {text:'زمان'}), el('th', {text:'مدت'}), el('th', {text:'منابع'}),
+      el('th', {text:'لینک'}), el('th', {text:'تست'}), el('th', {text:'سالم'}),
+      el('th', {text:'sing-box'}), el('th', {text:'Xray'}), el('th', {text:'swap'})
+    ])]));
+    const tbody = el('tbody');
+    if (!hist.length) tbody.appendChild(el('tr', {}, [el('td', {colspan:'9', cls:'empty', text:'تاریخچه‌ای وجود ندارد'})]));
+    for (const h of hist) {
+      tbody.appendChild(el('tr', {}, [
+        el('td', {text: fmtTime(h.at)}),
+        el('td', {text: h.duration_s + 's'}),
+        el('td', {text: h.sources_ok + '/' + (h.sources_ok + h.sources_failed)}),
+        el('td', {text: h.links}),
+        el('td', {text: h.tested}),
+        el('td', {text: h.working}),
+        el('td', {}, [h.written ? badge('منتشر شد', 'ok') : badge('بدون تغییر', 'muted')]),
+        el('td', {}, [h.xray_written ? badge('منتشر شد', 'ok') : badge('بدون تغییر', 'muted')]),
+        el('td', {}, [h.swap_ok === null || h.swap_ok === undefined ? badge('—', 'muted') : badge(h.swap_ok ? 'موفق' : 'ناموفق', h.swap_ok ? 'ok' : 'bad')])
+      ]));
+    }
+    table.appendChild(tbody);
+  }
+
+  function renderConfigForm(st){
+    const conf = state.config || st.settings || {};
+    if (!state.config) state.config = JSON.parse(JSON.stringify(conf));
+    const c = state.config;
+    $('cfgConcurrency').value = c.concurrency ?? 24;
+    $('cfgMaxTest').value = c.max_test ?? 400;
+    $('cfgMaxProxies').value = c.max_proxies ?? 20;
+    $('cfgRefresh').value = c.refresh_minutes ?? 30;
+    $('cfgRetest').value = c.retest_ok_minutes ?? 180;
+    $('cfgTimeout').value = c.timeout_s ?? 8;
+    $('cfgSocksPort').value = c.socks_port ?? 1080;
+    $('cfgHttpPort').value = c.http_port ?? 8080;
+    $('cfgXrayPort').value = c.xray_socks_port ?? 1081;
+    $('cfgTestUrl').value = c.test_url || '';
+    $('cfgCfRescue').checked = c.cf_rescue !== false;
+    $('cfgCfProbeCount').value = c.cf_probe_count ?? 48;
+    $('cfgCfKeep').value = c.cf_keep ?? 6;
+    $('cfgMaxRescue').value = c.max_rescue ?? 40;
+    renderSourcesEditor();
+  }
+
+  function renderSourcesEditor(){
+    const box = $('sourcesEditor');
+    box.innerHTML = '';
+    const c = state.config || {};
+    if (!Array.isArray(c.sources)) c.sources = [];
+    $('cfgSourcesCount').textContent = c.sources.length + ' منبع';
+    c.sources.forEach((src, idx) => {
+      const nameInput = el('input', {type:'text', placeholder:'نام منبع', value: esc(src.name || '')});
+      nameInput.addEventListener('input', () => { c.sources[idx].name = nameInput.value; });
+      const urlInput = el('input', {type:'text', dir:'ltr', placeholder:'https://...', value: esc(src.url || '')});
+      urlInput.addEventListener('input', () => { c.sources[idx].url = urlInput.value; });
+      const remove = el('button', {cls:'small danger', text:'حذف', onclick: () => {
+        c.sources.splice(idx, 1); renderSourcesEditor();
+      }});
+      box.appendChild(el('div', {cls:'source-row'}, [nameInput, urlInput, remove]));
+    });
+  }
+
+  function readConfigForm(){
+    if (!state.config) state.config = {};
+    const c = state.config;
+    c.concurrency = Number($('cfgConcurrency').value);
+    c.max_test = Number($('cfgMaxTest').value);
+    c.max_proxies = Number($('cfgMaxProxies').value);
+    c.refresh_minutes = Number($('cfgRefresh').value);
+    c.retest_ok_minutes = Number($('cfgRetest').value);
+    c.timeout_s = Number($('cfgTimeout').value);
+    c.socks_port = Number($('cfgSocksPort').value);
+    c.http_port = Number($('cfgHttpPort').value);
+    c.xray_socks_port = Number($('cfgXrayPort').value);
+    c.test_url = $('cfgTestUrl').value.trim();
+    c.cf_rescue = !!$('cfgCfRescue').checked;
+    c.cf_probe_count = Number($('cfgCfProbeCount').value);
+    c.cf_keep = Number($('cfgCfKeep').value);
+    c.max_rescue = Number($('cfgMaxRescue').value);
+    c.sources = (c.sources || []).map(s => ({name: String(s.name || '').trim(), url: String(s.url || '').trim()}));
+    return c;
+  }
+
+  function renderLocalExports(summary, regionCounts){
+    const box = $('localExports');
+    box.innerHTML = '';
+    const defs = [
+      {key:'connected', title:'کانفیگ‌های متصل (با اسپید)', desc:'اتصال 2xx + دانلود موفق با سرعت بالای حد مجاز'},
+      {key:'fast', title:'کانفیگ‌های سریع', desc:'متصل با سرعت بالای آستانهٔ fast'},
+      {key:'google', title:'کانفیگ‌های گوگل', desc:'متصل + دسترسی google.com'},
+      {key:'gemini', title:'کانفیگ‌های جمینای', desc:'متصل + Gemini API و وب'},
+      {key:'clean_ip', title:'نسخه‌های IP تمیز', desc:'کانفیگ‌های متصل با IP جایگزین Cloudflare (همان SNI/Host)'}
+    ];
+    for (const d of defs) {
+      const count = (summary && summary[d.key]) || 0;
+      const card = el('div', {cls:'card'}, [
+        el('h3', {text:d.title}),
+        el('div', {cls:'big', text:String(count)}),
+        el('div', {cls:'sub', text:d.desc}),
+        el('div', {cls:'row', style:'margin-top:10px'}, [
+          el('button', {cls:'small', text:'کپی لینک‌ها', onclick: () => exportCategory(d.key, 'plain', 'copy')}),
+          el('button', {cls:'small primary', text:'⬇ سابسکریپشن', onclick: () => exportCategory(d.key, 'base64', 'download')})
+        ])
+      ]);
+      box.appendChild(card);
+    }
+    const regionBox = $('localRegionExports');
+    if (regionBox) {
+      regionBox.innerHTML = '';
+      const entries = Object.entries(regionCounts || {});
+      if (!entries.length) {
+        regionBox.appendChild(el('div', {cls:'empty', text:'هنوز کانفیگ متصلی با موقعیت مشخص ثبت نشده است.'}));
+        return;
+      }
+      for (const [region, count] of entries) {
+        regionBox.appendChild(el('div', {cls:'card'}, [
+          el('h3', {text: 'کانفیگ‌های متصل • ' + regionLabel(region)}),
+          el('div', {cls:'big', text:String(count || 0)}),
+          el('div', {cls:'sub', text:'خروجی منطقه‌ای برای v2rayN'}),
+          el('div', {cls:'row', style:'margin-top:10px'}, [
+            el('button', {cls:'small', text:'کپی لینک‌ها', onclick: () => exportCategory('connected', 'plain', 'copy', region)}),
+            el('button', {cls:'small primary', text:'⬇ سابسکریپشن', onclick: () => exportCategory('connected', 'base64', 'download', region)})
+          ])
+        ]));
+      }
+    }
+  }
+
+  function localClientQuery(){
+    return state.localClient ? ('&profile=' + encodeURIComponent(state.localClient)) : '';
+  }
+
+  async function exportCategory(category, fmt, action, region){
+    try {
+      const regionQuery = region ? ('&region=' + encodeURIComponent(region)) : '';
+      const res = await api('/api/local/export?format=' + fmt + '&category=' + encodeURIComponent(category) + regionQuery + localClientQuery());
+      if (!res.count) { toast('در این دسته هنوز کانفیگ سالمی ثبت نشده است', 'bad'); return; }
+      if (action === 'copy') {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(res.content);
+        } else {
+          const ta = document.createElement('textarea');
+          ta.value = res.content; document.body.appendChild(ta); ta.select();
+          document.execCommand('copy'); ta.remove();
+        }
+        toast(res.count + ' لینک کپی شد', 'ok');
+      } else {
+        const blob = new Blob([res.content], {type:'text/plain;charset=utf-8'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'proxgate-' + category + (region ? '-' + region : '') + (fmt === 'base64' ? '-sub' : '') + '.txt';
+        document.body.appendChild(a); a.click(); a.remove();
+        URL.revokeObjectURL(url);
+        toast(res.count + ' کانفیگ دانلود شد', 'ok');
+      }
+    } catch (e) { toast('خطا: ' + e.message, 'bad'); }
+  }
+
+  function renderLocalResults(data){
+    state.localData = data;
+    if (data && data.client && !state.localClient) state.localClient = data.client;
+    if (data && data.client) state.localClient = data.client;
+    const clients = (data && data.clients) || [];
+    const sel = $('localClientSelect');
+    if (sel) {
+      sel.innerHTML = '';
+      if (!clients.length) {
+        sel.appendChild(el('option', {value:'', text:'—'}));
+      }
+      for (const c of clients) {
+        const counts = c.counts || {};
+        const prof = c.key || c.client || '';
+        const label = c.client + ' • ' + (c.network_label || networkLabel(c.network)) + ' • ' + (counts.connected || 0) + ' متصل / ' + (counts.tested || 0);
+        sel.appendChild(el('option', {value:prof, text:label}));
+      }
+      sel.value = (data && (data.profile || data.client)) || '';
+      sel.onchange = () => {
+        state.localClient = sel.value;
+        loadLocalResults(false, state.localClient);
+      };
+    }
+    $('localClientInfo').textContent = (data && data.client)
+      ? ('دستگاه: ' + data.client + ' • شبکه: ' + (data.network_label || networkLabel(data.network)))
+      : '';
+    const results = (data && data.results) || [];
+    const summary = (data && data.summary) || {tested:0, ok:0, connected:0, fast:0, google:0, gemini:0};
+    $('localCount').textContent = (summary.connected || 0) + ' متصل از ' + (summary.tested || 0);
+    renderLocalExports(summary, summary.regions || {});
+    const last = data && data.last_run;
+    const lastBox = $('localLast');
+    lastBox.innerHTML = '';
+    if (last) {
+      lastBox.appendChild(el('div', {cls:'sub', style:'margin-bottom:8px;font-size:12px', text:
+        'آخرین اجرا: ' + fmtTime(last.at) + ' از دستگاه ' + (last.client || '?') + ' • تست‌شده ' + last.tested + ' • سالم ' + last.ok}));
+    }
+    if ((summary.sni_blocked || 0) > 0) {
+      lastBox.appendChild(el('div', {cls:'error-box', text:
+        (summary.sni_blocked || 0) + ' کانفیگ دارای SNI مسدود/نامعتبر روی Cloudflare تشخیص داده شد؛ برای این‌ها معمولاً باید دامنهٔ اختصاصی (Custom Domain) روی Worker/Pages استفاده شود.'}));
+    }
+    const yesNo = (v) => v === true ? badge('سالم', 'ok') : (v === false ? badge('ناموفق', 'bad') : badge('—', 'muted'));
+    const sniBadge = (r) => {
+      if (r.sni_blocked) return badge('SNI مسدود', 'bad');
+      if (r.sni_ok === true) return badge('SNI سالم', 'ok');
+      if (r.sni_status === 'edge_unreachable') return badge('لبهٔ CF در دسترس نیست', 'warn');
+      if (r.cf_fronted) return badge('—', 'muted');
+      return el('span', {cls:'muted', text:'—'});
+    };
+    const table = $('localTable');
+    table.innerHTML = '';
+    table.appendChild(el('thead', {}, [el('tr', {}, [
+      el('th', {text:'وضعیت'}), el('th', {text:'تگ'}), el('th', {text:'پروتکل'}),
+      el('th', {text:'سرور'}), el('th', {text:'موقعیت (کشور / محدوده)'}),
+      el('th', {text:'تاخیر'}), el('th', {text:'دانلود اسپید'}),
+      el('th', {text:'SNI / Cloudflare'}), el('th', {text:'جمینای'}), el('th', {text:'گوگل'}),
+      el('th', {text:'دستگاه / زمان'}), el('th', {text:'خطا'})
+    ])]));
+    const tbody = el('tbody');
+    if (!results.length) tbody.appendChild(el('tr', {}, [el('td', {colspan:'12', cls:'empty', text:'هنوز نتیجه‌ای از تست لوکال ثبت نشده است.'})]));
+    for (const r of results) {
+      let stBadge;
+      if (r.connected || (r.connected === undefined && r.ok)) stBadge = badge('متصل با اسپید', 'ok');
+      else if (r.ok) stBadge = badge('اتصال کند/ناموفق در اسپید', 'warn');
+      else stBadge = badge('ناموفق', 'bad');
+      const speed = (r.speed_mbps !== null && r.speed_mbps !== undefined)
+        ? (Number(r.speed_mbps).toFixed(2) + ' Mbps') : '—';
+      const err = r.error || r.speed_error || (r.gemini_ok === null || r.gemini_ok === undefined ? (r.gemini_error || '') : '');
+      const isVariant = r.cf_variant || /-cf-/.test(r.tag || '');
+      tbody.appendChild(el('tr', {}, [
+        el('td', {}, [stBadge, r.fast ? el('span', {cls:'badge warn', style:'margin-inline-start:5px', text:'FAST'}) : null,
+          isVariant ? el('span', {cls:'badge info', style:'margin-inline-start:5px', text:'IP تمیز'}) : null]),
+        el('td', {}, [el('span', {cls:'mono', text:esc(r.tag || '')})]),
+        el('td', {}, [badge(esc(r.scheme || '?'), 'info')]),
+        el('td', {}, [el('span', {cls:'mono', text:esc((r.server || '') + (r.port ? ':' + r.port : ''))})]),
+        el('td', {}, [locationBadge(r)]),
+        el('td', {text: fmtMs(r.latency_ms)}),
+        el('td', {text: speed}),
+        el('td', {}, [sniBadge(r)]),
+        el('td', {}, [yesNo(r.gemini_ok)]),
+        el('td', {}, [yesNo(r.google_ok)]),
+        el('td', {text: (r.client || '') + ' • ' + networkLabel(r.network) + ' • ' + fmtTime(r.at)}),
+        el('td', {}, [el('span', {cls:'muted', text:esc((r.sni_blocked ? (r.sni_error || err) : err).slice(0,90))})])
+      ]));
+    }
+    table.appendChild(tbody);
+  }
+
+  async function loadLocalResults(showToast, client){
+    try {
+      const q = client ? ('?profile=' + encodeURIComponent(client)) : '';
+      const data = await api('/api/local/results' + q);
+      state.localResults = {};
+      for (const r of (data.results || [])) state.localResults[r.tag] = r;
+      renderLocalResults(data);
+      if (showToast) toast('نتایج لوکال بارگذاری شد', 'ok');
+      if (state.status) renderPool(state.status);
+    } catch (e) {
+      if (showToast) toast('خطا در بارگذاری نتایج لوکال: ' + e.message, 'bad');
+    }
+  }
+
+  async function refreshStatus(){
+    if (document.hidden) return;
+    try {
+      const st = await api('/api/status');
+      state.status = st;
+      state.fetchedAt = Date.now();
+      state.nextIn = st.next_refresh_in_s;
+      updateShareBox(st);
+      if (state.tab === 'pool' || state.tab === 'local') {
+        try {
+          const q = state.localClient ? ('?profile=' + encodeURIComponent(state.localClient)) : '';
+          const lr = await api('/api/local/results' + q);
+          state.localData = lr;
+          state.localResults = {};
+          for (const r of (lr.results || [])) state.localResults[r.tag] = r;
+          if (state.tab === 'local') renderLocalResults(lr);
+        } catch (e) { /* local results are optional */ }
+      }
+      renderCards(st);
+      renderPool(st);
+      renderHistory(st);
+    } catch (e) {
+      $('svcPill').className = 'pill bad';
+      $('svcText').textContent = 'قطع ارتباط با پنل';
+    }
+  }
+
+  async function loadConfig(){
+    try {
+      state.loadingConfig = true;
+      const res = await api('/api/config');
+      state.config = res.config || {};
+      renderConfigForm(state.status || {});
+    } catch (e) { toast('خطا در خواندن تنظیمات: ' + e.message, 'bad'); }
+    finally { state.loadingConfig = false; }
+  }
+
+  async function loadLogs(){
+    try {
+      const res = await api('/api/logs?lines=300');
+      const box = $('logBox');
+      box.textContent = (res.lines && res.lines.length) ? res.lines.join('\n') : '— لاگی موجود نیست —';
+      box.scrollTop = box.scrollHeight;
+    } catch (e) { /* silent on background refresh */ }
+  }
+
+  async function blacklist(tag, label){
+    try {
+      await api('/api/blacklist', {method:'POST', body:{tag, label}});
+      toast('به لیست سیاه اضافه شد؛ در رفرش بعدی اعمال می‌شود', 'ok');
+      refreshStatus();
+    } catch (e) { toast('خطا: ' + e.message, 'bad'); }
+  }
+  async function unblacklist(tag){
+    try {
+      await api('/api/unblacklist', {method:'POST', body:{tag}});
+      toast('از لیست سیاه حذف شد', 'ok');
+      refreshStatus();
+    } catch (e) { toast('خطا: ' + e.message, 'bad'); }
+  }
+
+  function showTab(name){
+    state.tab = name;
+    document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+    for (const t of ['overview','pool','config','history','local','logs']) {
+      document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
+    }
+    if (name === 'config' && !state.loadingConfig) loadConfig();
+    if (name === 'logs') loadLogs();
+    if (name === 'pool') refreshStatus();
+    if (name === 'local') loadLocalResults(false);
+  }
+
+  $('tabs').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-tab]');
+    if (btn) showTab(btn.dataset.tab);
+  });
+
+  $('btnRefresh').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/refresh', {method:'POST'});
+      toast(res.message || 'درخواست رفرش ثبت شد', 'ok');
+    } catch (e) { toast('خطا: ' + e.message, 'bad'); }
+  });
+
+  $('btnRestart').addEventListener('click', async () => {
+    const btn = $('btnRestart'); btn.disabled = true; btn.textContent = 'در حال ری‌استارت…';
+    try {
+      const res = await api('/api/restart', {method:'POST'});
+      if (res.ok) toast('هسته‌ها ری‌استارت شدند: ' + JSON.stringify(res.cores), 'ok');
+      else toast('ری‌استارت ناموفق: ' + (res.error || ''), 'bad');
+      refreshStatus();
+    } catch (e) { toast('خطا: ' + e.message, 'bad'); }
+    finally { btn.disabled = false; btn.textContent = '↻ ری‌استارت هسته‌ها'; }
+  });
+
+  $('btnEgress').addEventListener('click', async () => {
+    const btn = $('btnEgress'); btn.disabled = true; btn.textContent = 'در حال تست…';
+    const box = $('egressResult');
+    try {
+      const res = await api('/api/test-egress', {method:'POST'});
+      box.innerHTML = '';
+      const cls = res.ok ? 'ok-box' : 'error-box';
+      box.appendChild(el('div', {cls, text: res.ok
+        ? ('خروجی سالم است • کد ' + res.status_code + ' • تاخیر ' + res.latency_ms + ' میلی‌ثانیه • از ' + res.proxy)
+        : ('تست خروجی ناموفق بود: ' + (res.error || ('HTTP ' + res.status_code)) + ' • تاخیر ' + res.latency_ms + ' میلی‌ثانیه')}));
+    } catch (e) {
+      box.innerHTML = '';
+      box.appendChild(el('div', {cls:'error-box', text:'خطا در تست خروجی: ' + e.message}));
+    } finally { btn.disabled = false; btn.textContent = '⇄ تست خروجی'; }
+  });
+
+  $('btnReloadLogs').addEventListener('click', loadLogs);
+
+  function updateShareBox(st){
+    const prefix = BASE || '';
+    let pub = (st && st.public_url) ? st.public_url.replace(/\/+$/, '') : (location.origin + prefix);
+    const publicClient = pub + '/local-client/';
+    if ($('sharePublicUrl')) $('sharePublicUrl').textContent = publicClient;
+    if ($('shareToken')) $('shareToken').textContent = (st && st.probe_token) ? st.probe_token : '—';
+  }
+
+  $('localHelp').textContent =
+    'روش ساده (بدون ترمینال و بدون تونل SSH):\n' +
+    '۱) نصب‌کننده ProxGateLocal-Setup.exe را دانلود و اجرا کنید (یا نسخهٔ پرتابل ZIP / تک‌فایل exe را بردارید).\n' +
+    '۲) در حالت نصب، میان‌بر دسکتاپ/منوی استارت ساخته می‌شود؛ در حالت پرتابل داده‌ها کنار exe ذخیره می‌شود.\n' +
+    '۳) در پنجرهٔ بازشده، آدرس پنل عمومی، کد دسترسی تست و شبکه/اپراتور فعلی (وای‌فای / ایرانسل / همراه اول / سایر) را مشخص کنید و «شروع تست» را بزنید.\n' +
+    '۴) خروجی‌های connected / fast / google / gemini و خروجی‌های منطقه‌ای را دانلود یا ZIP بگیرید.\n\n' +
+    'روش خط فرمان (اختیاری):\n' +
+    'python local_probe.py --server ' + (location.origin + (BASE || '')) + ' --token <probe token> --network wifi --limit 60';
+
+  $('btnDownloadAgent').addEventListener('click', () => {
+    window.location.href = BASE + '/api/local/agent';
+  });
+
+  $('btnDownloadGui').addEventListener('click', () => {
+    window.location.href = BASE + '/api/local/gui';
+  });
+
+  $('btnDownloadSetup').addEventListener('click', () => {
+    window.location.href = BASE + '/api/local/setup';
+  });
+
+  $('btnDownloadPortable').addEventListener('click', () => {
+    window.location.href = BASE + '/api/local/portable';
+  });
+
+  function copyText(text, okMsg){
+    if (!text || text === '—') { toast('مقداری برای کپی نیست', 'bad'); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(() => toast(okMsg, 'ok')).catch(() => toast('کپی ناموفق', 'bad'));
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove(); toast(okMsg, 'ok');
+    }
+  }
+  $('btnCopyPublicUrl').addEventListener('click', () => copyText($('sharePublicUrl').textContent, 'لینک عمومی کپی شد'));
+  $('btnCopyToken').addEventListener('click', () => copyText($('shareToken').textContent, 'توکن تست کپی شد'));
+
+  $('btnLocalRefresh').addEventListener('click', () => loadLocalResults(true, state.localClient));
+
+  $('btnAddSource').addEventListener('click', () => {
+    const c = readConfigForm();
+    c.sources.push({name:'', url:''});
+    state.config = c;
+    renderSourcesEditor();
+  });
+
+  $('btnSaveConfig').addEventListener('click', async () => {
+    const btn = $('btnSaveConfig'); btn.disabled = true;
+    try {
+      const payload = readConfigForm();
+      const res = await api('/api/config', {method:'POST', body: payload});
+      state.config = res.config;
+      renderConfigForm(state.status || {});
+      toast(res.message || 'ذخیره شد', 'ok');
+      refreshStatus();
+    } catch (e) {
+      toast('خطای اعتبارسنجی/ذخیره: ' + e.message, 'bad');
+    } finally { btn.disabled = false; }
+  });
+
+  let statusTimer = null;
+  let logTimer = null;
+  function startPolling(){
+    if (statusTimer) clearInterval(statusTimer);
+    if (logTimer) clearInterval(logTimer);
+    statusTimer = null;
+    logTimer = null;
+    if (document.hidden) return;
+    refreshStatus();
+    statusTimer = setInterval(() => { if (!document.hidden) refreshStatus(); }, 8000);
+    logTimer = setInterval(() => {
+      if (!document.hidden && state.tab === 'logs') loadLogs();
+    }, 8000);
+  }
+  document.addEventListener('visibilitychange', startPolling);
+  startPolling();
+})();
+</script>
+</body>
+</html>
+"""
+
+LOCAL_CLIENT_PAGE = r"""<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProxGate Local Tester — تست از سیستم شما</title>
+<link rel="icon" href="__PREFIX__/local-client/favicon.ico">
+<link rel="preload" href="__PREFIX__/local-client/fonts/Vazirmatn-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"Vazirmatn";src:url("__PREFIX__/local-client/fonts/Vazirmatn-Variable.woff2") format("woff2");font-weight:100 900;font-style:normal;font-display:swap}
+:root{
+  --bg:#070c12;--panel:#101a26;--panel2:#0b141f;--line:rgba(125,168,200,.16);--line2:rgba(125,168,200,.28);
+  --text:#e9f1fa;--muted:#8ba0b8;--dim:#63788f;--accent:#2dd4bf;--accent2:#38bdf8;--violet:#a78bfa;
+  --ok:#34d399;--warn:#fbbf24;--bad:#f87171;--mono:ui-monospace,"Cascadia Code",Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  margin:0;min-height:100vh;overflow-x:hidden;color:var(--text);font-size:14px;line-height:1.7;
+  font-family:"Vazirmatn","Segoe UI",Tahoma,Arial,sans-serif;
+  background:
+    radial-gradient(1100px 560px at 88% -12%,rgba(45,212,191,.16) 0%,transparent 55%),
+    radial-gradient(900px 520px at 8% 0%,rgba(56,189,248,.13) 0%,transparent 52%),
+    radial-gradient(700px 400px at 50% 110%,rgba(167,139,250,.08) 0%,transparent 60%),var(--bg);
+  background-attachment:fixed;
+}
+.wrap{position:relative;max-width:1120px;margin:0 auto;padding:24px 20px 56px}
+.hero{
+  position:relative;display:flex;gap:18px;align-items:center;flex-wrap:wrap;padding:22px 24px;margin-bottom:16px;
+  border-radius:22px;border:1px solid var(--line);
+  background:linear-gradient(135deg,rgba(22,37,55,.94),rgba(10,18,28,.94));box-shadow:0 20px 50px rgba(0,0,0,.35);
+  overflow:hidden;
+}
+.hero::before{content:"";position:absolute;inset:0 0 auto 0;height:1px;background:linear-gradient(90deg,transparent,rgba(45,212,191,.7),rgba(56,189,248,.7),transparent)}
+.hero-logo{width:74px;height:74px;border-radius:20px;flex:none;box-shadow:0 12px 32px rgba(45,212,191,.28),inset 0 0 0 1px rgba(255,255,255,.06);background:var(--panel2)}
+.hero-body{flex:1;min-width:250px}
+.hero h1{margin:0;font-size:21px;letter-spacing:-.2px;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.ver{font-size:11px;color:var(--accent);background:rgba(45,212,191,.11);border:1px solid rgba(45,212,191,.28);padding:2px 9px;border-radius:999px;font-weight:700;direction:ltr}
+.hero p{margin:6px 0 0;color:var(--muted);font-size:13px;line-height:1.9}
+.badges{display:flex;gap:7px;flex-wrap:wrap;margin-top:10px}
+.badge{display:inline-flex;align-items:center;gap:5px;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--line);background:rgba(8,14,22,.5);color:var(--muted)}
+.badge .dot{width:6px;height:6px;border-radius:50%;background:var(--accent)}
+.badge.ok{color:#a7f3d0;border-color:rgba(52,211,153,.28);background:rgba(52,211,153,.08)}
+.badge.ok .dot{background:var(--ok)}
+.badge.info{color:#bae6fd;border-color:rgba(56,189,248,.28);background:rgba(56,189,248,.08)}
+.badge.info .dot{background:var(--accent2)}
+.badge.violet{color:#ddd6fe;border-color:rgba(167,139,250,.28);background:rgba(167,139,250,.08)}
+.badge.violet .dot{background:var(--violet)}
+section.card{
+  position:relative;border-radius:20px;border:1px solid var(--line);
+  background:linear-gradient(180deg,rgba(18,30,44,.94),rgba(11,20,30,.94));box-shadow:0 14px 36px rgba(0,0,0,.24);
+  padding:20px 22px;margin-bottom:16px;overflow:hidden;
+}
+section.card::before{content:"";position:absolute;inset:0 0 auto 0;height:1px;background:linear-gradient(90deg,transparent,rgba(45,212,191,.5),rgba(56,189,248,.5),transparent)}
+.head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:13px}
+.head .ico{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;flex:none;background:rgba(45,212,191,.1);color:var(--accent);border:1px solid rgba(45,212,191,.2)}
+.head h2{margin:0;font-size:15px}
+.head .hint{margin-inline-start:auto;color:var(--dim);font-size:11.5px}
+.downloads{display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:12px}
+@media(max-width:900px){.downloads{grid-template-columns:1fr}}
+.dl{
+  display:flex;flex-direction:column;gap:8px;border-radius:16px;border:1px solid var(--line);
+  padding:15px;background:rgba(8,14,22,.5);transition:.15s;min-width:0;
+}
+.dl:hover{border-color:var(--line2);transform:translateY(-1px);background:rgba(12,22,34,.7)}
+.dl.recommended{border-color:rgba(45,212,191,.45);background:linear-gradient(180deg,rgba(45,212,191,.10),rgba(8,14,22,.5));box-shadow:0 12px 32px rgba(45,212,191,.10)}
+.dl-top{display:flex;align-items:center;gap:9px}
+.dl-ico{width:38px;height:38px;border-radius:11px;display:grid;place-items:center;flex:none;background:rgba(45,212,191,.12);color:var(--accent);border:1px solid rgba(45,212,191,.22)}
+.dl.recommended .dl-ico{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#03222b;border:none}
+.dl.sql .dl-ico{background:rgba(56,189,248,.12);color:var(--accent2);border-color:rgba(56,189,248,.22)}
+.dl.portable .dl-ico{background:rgba(167,139,250,.12);color:#c4b5fd;border-color:rgba(167,139,250,.22)}
+.dl-title{font-size:13.5px;font-weight:800}
+.dl-file{font-family:var(--mono);font-size:10.5px;color:var(--dim);direction:ltr;text-align:left;word-break:break-all}
+.dl p{margin:0;font-size:11.5px;color:var(--muted);line-height:1.8;flex:1}
+.dl-meta{display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--dim)}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;text-decoration:none;
+  border-radius:11px;padding:10px 15px;font-weight:700;font-size:13px;font-family:inherit;
+  border:1px solid var(--line);color:var(--text);background:rgba(20,33,49,.85);cursor:pointer;
+  transition:transform .12s,border-color .15s,background .15s,box-shadow .15s;min-height:40px;
+}
+.btn:hover{transform:translateY(-1px);border-color:var(--line2);background:rgba(26,43,64,.95)}
+.btn.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#03222b;border:none;box-shadow:0 8px 22px rgba(45,212,191,.22)}
+.btn.small{padding:7px 11px;font-size:12px;min-height:34px;border-radius:9px}
+.btn svg{flex:none}
+.dl .btn{width:100%}
+.hidden{display:none!important}
+.secondary{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);align-items:center}
+.secondary .lbl{font-size:11.5px;color:var(--dim)}
+.panel-addr{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px;padding:10px 12px;border-radius:12px;border:1px dashed rgba(45,212,191,.32);background:rgba(45,212,191,.05);font-size:12px;color:var(--muted)}
+.panel-addr code{font-size:11.5px;user-select:all}
+.upd-box{display:flex;gap:12px;align-items:flex-start;border-radius:14px;border:1px solid rgba(56,189,248,.26);background:linear-gradient(135deg,rgba(56,189,248,.08),rgba(45,212,191,.04));padding:13px 14px}
+.upd-box .u-ico{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;flex:none;background:rgba(56,189,248,.14);color:var(--accent2);border:1px solid rgba(56,189,248,.25)}
+.upd-box b{display:block;font-size:13px;margin-bottom:2px}
+.upd-box span{display:block;font-size:12px;color:var(--muted);line-height:1.9}
+.steps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:0;padding:0;list-style:none;counter-reset:step}
+.steps li{
+  display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:13px;
+  padding:11px 12px;background:rgba(8,14,22,.38);font-size:12.5px;color:var(--muted);line-height:1.85;
+}
+.steps li::before{
+  counter-increment:step;content:counter(step);flex:none;width:24px;height:24px;border-radius:8px;
+  display:grid;place-items:center;font-weight:800;font-size:11px;color:var(--accent);
+  background:rgba(45,212,191,.10);border:1px solid rgba(45,212,191,.24);direction:ltr;
+}
+.steps b{color:var(--text)}
+@media(max-width:720px){.steps{grid-template-columns:1fr}}
+code{
+  font-family:var(--mono);font-size:11.5px;direction:ltr;display:inline-block;unicode-bidi:embed;
+  background:#070b10;border:1px solid var(--line);border-radius:6px;padding:1px 6px;color:#bae6fd;
+}
+.note{font-size:12px;color:var(--dim);line-height:1.9;margin:11px 0 0}
+.error-box{background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.3);border-radius:11px;padding:10px 12px;color:#fecaca;margin-top:12px;font-size:12px}
+.footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;color:var(--dim);font-size:11.5px;padding:0 4px;margin-top:18px}
+.footer .mono{font-family:var(--mono);direction:ltr;font-size:10.5px}
+@media(max-width:640px){
+  .wrap{padding:14px 10px 40px}
+  .hero{padding:16px;border-radius:18px}
+  .hero-logo{width:58px;height:58px;border-radius:16px}
+  .hero h1{font-size:17px}
+  section.card{padding:15px;border-radius:16px}
+  .head .hint{width:100%;margin-inline-start:0}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <img class="hero-logo" src="__PREFIX__/local-client/logo.png" alt="ProxGate Local" width="74" height="74">
+    <div class="hero-body">
+      <h1>تست کانفیگ از اینترنت خودتان <span class="ver">v__VERSION__</span></h1>
+      <p>
+        برنامهٔ <b>ProxGate Local</b> کانفیگ‌های جمع‌آوری‌شدهٔ سرور را روی <b>همین سیستم</b> و از <b>شبکهٔ واقعی شما</b>
+        تست می‌کند: اتصال، سرعت دانلود، گوگل و جمینای. خروجی‌های آمادهٔ v2rayN را در چند دسته تحویل می‌گیرید.
+      </p>
+      <div class="badges">
+        <span class="badge ok"><span class="dot"></span>بدون نیاز به ترمینال یا پایتون</span>
+        <span class="badge info"><span class="dot"></span>نصب‌شدنی و پرتابل</span>
+        <span class="badge violet"><span class="dot"></span>به‌روزرسانی خودکار</span>
+        <span class="badge"><span class="dot"></span>فونت وزیرمتن</span>
+      </div>
+    </div>
+  </header>
+
+  <section class="card">
+    <div class="head">
+      <div class="ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M4 19h16"/></svg></div>
+      <h2>دانلود برنامه برای ویندوز</h2>
+      <span class="hint">هر سه بسته هم‌ارز هستند؛ یکی را انتخاب کنید</span>
+    </div>
+    <div class="downloads">
+      <div class="dl recommended __SETUP_CLASS__">
+        <div class="dl-top">
+          <div class="dl-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v6c0 4.6 3.2 7.6 7.5 9 4.3-1.4 7.5-4.4 7.5-9V6L12 3Z"/><path d="m9 12 2 2 4-4"/></svg></div>
+          <div style="min-width:0">
+            <div class="dl-title">نصب‌کنندهٔ ویندوزی <span class="badge ok" style="font-size:10px;padding:1px 7px"><span class="dot"></span>توصیه‌شده</span></div>
+            <div class="dl-file">ProxGateLocal-Setup.exe</div>
+          </div>
+        </div>
+        <p>نصب برای کاربر فعلی بدون نیاز به دسترسی ادمین؛ ساخت میان‌بر دسکتاپ و منوی استارت و قابلیت حذف از بخش برنامه‌های تنظیمات ویندوز.</p>
+        <div class="dl-meta"><span>__SETUP_SIZE__</span><span>•</span><span>ویندوز ۱۰ و ۱۱</span></div>
+        <a class="btn primary" href="__PREFIX__/local-client/ProxGateLocal-Setup.exe">دانلود نصب‌کننده</a>
+      </div>
+
+      <div class="dl portable __PORTABLE_CLASS__">
+        <div class="dl-top">
+          <div class="dl-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16v13H4z"/><path d="M9 7V4h6v3"/><path d="M4 12h16"/></svg></div>
+          <div style="min-width:0">
+            <div class="dl-title">نسخهٔ پرتابل</div>
+            <div class="dl-file">ProxGateLocal-Portable.zip</div>
+          </div>
+        </div>
+        <p>پوشهٔ آماده برای فلش یا انتقال به سیستم دیگر؛ همهٔ داده‌ها و کش در پوشه‌ای کنار برنامه ذخیره می‌شود.</p>
+        <div class="dl-meta"><span>__PORTABLE_SIZE__</span><span>•</span><span>بدون نصب</span></div>
+        <a class="btn" href="__PREFIX__/local-client/ProxGateLocal-Portable.zip">دانلود فایل ZIP</a>
+      </div>
+
+      <div class="dl sql __EXE_CLASS__">
+        <div class="dl-top">
+          <div class="dl-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6v18h12V7z"/><path d="M14 3v4h4"/><path d="M9 13h6M9 17h4"/></svg></div>
+          <div style="min-width:0">
+            <div class="dl-title">تک‌فایل پرتابل</div>
+            <div class="dl-file">ProxGateLocal.exe</div>
+          </div>
+        </div>
+        <p>یک فایل اجرایی مستقل بدون نصب؛ با دابل‌کلیک اجرا می‌شود و داده‌ها را کنار خودش نگه می‌دارد.</p>
+        <div class="dl-meta"><span>__EXE_SIZE__</span><span>•</span><span>تک‌فایل</span></div>
+        <a class="btn" href="__PREFIX__/local-client/ProxGateLocal.exe">دانلود فایل اجرایی</a>
+      </div>
+    </div>
+    <div class="secondary">
+      <span class="lbl">گزینه‌های دیگر:</span>
+      <a class="btn small" href="__PREFIX__/local-client/local_probe.py">اسکریپت پایتون برای خط فرمان</a>
+      <a class="btn small" href="__PREFIX__/local-client/update.json">اطلاعات آخرین نسخه</a>
+      <a class="btn small" href="__PREFIX__/">ورود مدیر به پنل</a>
+    </div>
+    <div class="panel-addr">
+      <span>آدرس پنل برای وارد کردن در برنامه:</span>
+      <code dir="ltr">__PANEL_URL__</code>
+    </div>
+    __ASSET_NOTE__
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <div class="ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg></div>
+      <h2>به‌روزرسانی خودکار</h2>
+      <span class="hint">فقط یک‌بار نصب کنید</span>
+    </div>
+    <div class="upd-box">
+      <div class="u-ico"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 4v5h-5"/></svg></div>
+      <span>
+        <b>اعلان نسخهٔ جدید روی صفحهٔ برنامه</b>
+        پس از نصب، برنامه در هر اجرا و به‌صورت دوره‌ای نسخهٔ جدید را از همین سرور بررسی می‌کند. اگر نسخه‌ای منتشر شده باشد،
+        نوتیفیکیشن آن روی صفحه نمایش داده می‌شود؛ با کلیک روی «به‌روزرسانی»، فایل جدید با نوار پیشرفت دانلود و از نظر سلامت
+        بررسی می‌شود، سپس برنامه خودش جایگزین و دوباره راه‌اندازی می‌شود.
+      </span>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <div class="ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13"/><path d="M3 6h.01M3 12h.01M3 18h.01"/></svg></div>
+      <h2>راهنمای استفاده</h2>
+    </div>
+    <ol class="steps">
+      <li><span><b>نصب:</b> فایل نصب‌کننده را اجرا کنید و «نصب روی این سیستم» را بزنید؛ میان‌بر دسکتاپ و منوی استارت ساخته می‌شود و برای حذف از بخش برنامه‌های تنظیمات ویندوز استفاده می‌کنید.</span></li>
+      <li><span><b>پرتابل:</b> فایل ZIP را در یک پوشه باز کنید و فایل اجرایی را دابل‌کلیک کنید؛ داده‌ها در پوشهٔ <code>ProxGateLocal-data</code> کنار فایل اجرایی ذخیره می‌شود.</span></li>
+      <li><span><b>اجرای تست:</b> در صفحهٔ برنامه، آدرس پنلی که در بخش دانلود همین صفحه نمایش داده شده و کد دسترسی را وارد کنید، شبکه یا اپراتور فعلی را انتخاب کنید و روی «شروع تست» بزنید.</span></li>
+      <li><span><b>خروجی v2rayN:</b> خروجی‌های دسته‌بندی‌شده را دانلود کنید؛ فایل <code>.txt</code> را در v2rayN با گزینهٔ ورود از کلیپ‌بورد بارگذاری کنید و فایل <code>-sub.txt</code> را به‌عنوان سابسکریپشن base64 اضافه کنید.</span></li>
+    </ol>
+    <p class="note">
+      برای تست دقیق جمینای، یک‌بار در برنامه روی «ورود به گوگل» بزنید تا پروفایل تست به حساب گوگل شما متصل شود.
+      این برنامه به SSH، نصب پایتون یا کتابخانه‌های اضافه نیاز ندارد و هستهٔ موردنیاز را خودش به‌صورت امن از همین سرور می‌گیرد.
+    </p>
+  </section>
+
+  <footer class="footer">
+    <span>ProxGate Local — تست کانفیگ از شبکهٔ واقعی ایران</span>
+    <span>نسخهٔ <span class="mono">v__VERSION__</span> • مسیر پنل: <span class="mono">__PREFIX__/</span></span>
+  </footer>
+</div>
+</body>
+</html>
+"""
