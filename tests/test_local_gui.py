@@ -16,8 +16,41 @@ def test_parse_start_request_defaults_and_token():
     assert params["min_speed_mbps"] == 0.5 and params["fast_mbps"] == 2.0
     assert params["network"] == "wifi"
     assert creds["token"] == "abc"
+    assert params["goal"] == "connected"
+    assert params["goal_count"] == 10
+    assert params["max_total"] == 500
     assert local_gui.DEFAULT_SERVER == local_gui.PUBLIC_PANEL_URL
     assert local_gui.DEFAULT_SERVER.startswith("https://")
+
+
+def test_parse_start_request_goal_controls_and_validation():
+    params, _ = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "a", "network": "wifi",
+        "goal": "fast_gemini", "goal_count": "5", "max_total": "80"})
+    assert params["goal"] == "fast_gemini"
+    assert params["goal_count"] == 5 and params["max_total"] == 80
+    with pytest.raises(ValueError):
+        local_gui.parse_start_request({
+            "server": "https://panel.test/proxgate", "token": "a",
+            "network": "wifi", "goal": "nonsense"})
+    with pytest.raises(ValueError):
+        local_gui.parse_start_request({
+            "server": "https://panel.test/proxgate", "token": "a",
+            "network": "wifi", "goal_count": 20, "max_total": 10})
+
+
+def test_result_matches_goal_categories():
+    ok_gem_fast = {"ok": True, "connected": True, "fast": True,
+                   "google_ok": True, "gemini_ok": True, "cf_variant": False}
+    plain = {"ok": True, "connected": True, "fast": False,
+             "google_ok": True, "gemini_ok": False}
+    assert local_gui.result_matches_goal(ok_gem_fast, "connected") is True
+    assert local_gui.result_matches_goal(ok_gem_fast, "fast") is True
+    assert local_gui.result_matches_goal(ok_gem_fast, "google") is True
+    assert local_gui.result_matches_goal(ok_gem_fast, "gemini") is True
+    assert local_gui.result_matches_goal(ok_gem_fast, "fast_gemini") is True
+    assert local_gui.result_matches_goal(plain, "fast_gemini") is False
+    assert local_gui.result_matches_goal({"ok": True, "connected": True, "clean_ip": "1.2.3.4"}, "clean_ip") is True
 
 
 def test_parse_start_request_accepts_admin_password_and_clamps():
@@ -37,6 +70,8 @@ def test_parse_start_request_accepts_admin_password_and_clamps():
 @pytest.mark.parametrize("body", [
     {"server": "ftp://x", "token": "a", "network": "wifi"},
     {"server": "https://x", "token": "", "password": "", "network": "wifi"},
+    {"server": "https://x", "token": "a", "network": "wifi", "goal": "unknown"},
+    {"server": "https://x", "token": "a", "network": "wifi", "goal_count": 20, "max_total": 5},
     {"server": "https://x", "token": "a", "limit": 0, "network": "wifi"},
     {"server": "https://x", "token": "a", "concurrency": 99, "network": "wifi"},
     {"server": "https://x", "token": "a", "min_speed": -1, "network": "wifi"},
@@ -430,3 +465,97 @@ def test_update_requires_https_and_strict_manifest(monkeypatch):
         local_gui.reset_update_state()
 
     assert local_gui.main(["--host", "0.0.0.0"]) == 2
+
+
+def test_run_job_continues_across_rounds_until_goal_reached(monkeypatch):
+    from proxgate import local_probe
+    local_gui.STOP_EVENT.clear()
+    batches = [
+        [{"tag": "a1", "profile": {}}, {"tag": "a2", "profile": {}}],
+        [{"tag": "b1", "profile": {}}],
+    ]
+    round_results = [
+        [{"tag": "a1", "ok": True, "connected": True, "fast": False,
+          "google_ok": True, "gemini_ok": False},
+         {"tag": "a2", "ok": False, "connected": False}],
+        [{"tag": "b1", "ok": True, "connected": True, "fast": True,
+          "google_ok": True, "gemini_ok": True}],
+    ]
+    candidate_calls = []
+    reports = []
+    probe_calls = []
+
+    def fake_api(server, path, **kwargs):
+        if path.startswith("/api/local/candidates"):
+            candidate_calls.append(path)
+            idx = min(len(candidate_calls) - 1, len(batches) - 1)
+            return {"candidates": batches[idx], "test_url": "https://x/204",
+                    "cf_ips": [], "total": len(batches[idx])}
+        if path == "/api/local/results":
+            reports.append(kwargs.get("body"))
+            return {"last_run": {"tested": len(kwargs["body"]["results"]), "ok": 1}}
+        raise AssertionError(path)
+
+    def fake_probe(candidates, **kwargs):
+        idx = len(probe_calls)
+        probe_calls.append([c["tag"] for c in candidates])
+        res = round_results[idx]
+        cb = kwargs["progress_cb"]
+        for i, item in enumerate(res):
+            cb(item, i + 1, len(res))
+        return res
+
+    monkeypatch.setattr(local_probe, "api_request", fake_api)
+    monkeypatch.setattr(local_probe, "download_binary",
+                        lambda *a, **k: "fake-sing-box")
+    monkeypatch.setattr(local_probe, "probe_candidates", fake_probe)
+    params, creds = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "tok", "network": "wifi",
+        "goal": "gemini", "goal_count": 1, "max_total": 10, "limit": 2})
+    try:
+        local_gui.run_job(params, creds)
+        snap = local_gui.STATE.snapshot()
+    finally:
+        local_gui.STATE.update(running=False)
+    assert snap["phase"] == "done"
+    assert snap["goal"] == "gemini" and snap["goal_label"] == local_gui.GOAL_LABELS["gemini"]
+    assert snap["goal_reached"] is True
+    assert snap["goal_hit"] == 1 and snap["goal_count"] == 1
+    assert snap["rounds"] == 2 and snap["tested_total"] == 3
+    assert probe_calls == [["a1", "a2"], ["b1"]]
+    assert len(reports) == 2 and len(reports[0]["results"]) == 2
+    assert "هدف محقق شد" in snap["message"]
+
+
+def test_run_job_stops_when_candidates_exhausted_without_goal(monkeypatch):
+    from proxgate import local_probe
+    local_gui.STOP_EVENT.clear()
+    candidates_seq = [[{"tag": "x1", "profile": {}}], []]
+
+    def fake_api(server, path, **kwargs):
+        if path.startswith("/api/local/candidates"):
+            return {"candidates": candidates_seq.pop(0), "test_url": "https://x/204",
+                    "cf_ips": [], "total": 0}
+        if path == "/api/local/results":
+            return {"last_run": {"tested": 1, "ok": 0}}
+        raise AssertionError(path)
+
+    def fake_probe(candidates, **kwargs):
+        res = [{"tag": "x1", "ok": False, "connected": False}]
+        kwargs["progress_cb"](res[0], 1, 1)
+        return res
+
+    monkeypatch.setattr(local_probe, "api_request", fake_api)
+    monkeypatch.setattr(local_probe, "download_binary", lambda *a, **k: "fake")
+    monkeypatch.setattr(local_probe, "probe_candidates", fake_probe)
+    params, creds = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "tok", "network": "wifi",
+        "goal": "fast_gemini", "goal_count": 3, "max_total": 50, "limit": 2})
+    try:
+        local_gui.run_job(params, creds)
+        snap = local_gui.STATE.snapshot()
+    finally:
+        local_gui.STATE.update(running=False)
+    assert snap["phase"] == "done" and snap["goal_reached"] is False
+    assert snap["goal_hit"] == 0 and snap["tested_total"] == 1
+    assert "همهٔ کاندیداهای موجود" in snap["message"]

@@ -89,6 +89,30 @@ def normalize_network(value) -> str:
 CATEGORIES = ("connected", "fast", "google", "gemini", "clean_ip")
 LOCAL_BATCH_SIZE = 8
 LOCAL_SPEED_SAMPLE_S = 2.0
+
+
+def _hidden_process_kwargs() -> dict:
+    """Prevent console windows from flashing when spawning helper processes.
+
+    The Windows GUI is a windowed PyInstaller app; launching console-subsystem
+    binaries such as sing-box without CREATE_NO_WINDOW makes Windows open a
+    new black CMD window for every batch/process. This keeps everything in the
+    background.
+    """
+    if os.name != "nt":
+        return {}
+    kwargs: dict = {}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if flags:
+        kwargs["creationflags"] = flags
+    try:
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        kwargs["startupinfo"] = si
+    except Exception:                          # noqa: BLE001
+        pass
+    return kwargs
 SNI_TIMEOUT_S = 2.0
 EDGE_TRACE_HOST = "speed.cloudflare.com"
 EDGE_TRACE_PATH = "/cdn-cgi/trace"
@@ -429,6 +453,7 @@ def run_gemini_browser(browser: str, profile_dir: str | None, proxy_port: int,
                 proc = subprocess.run(
                     args, capture_output=True, text=True, encoding="utf-8",
                     errors="replace", timeout=max(5.0, float(timeout_s)),
+                    **_hidden_process_kwargs(),
                 )
             except subprocess.TimeoutExpired:
                 return "", "browser timed out after %.0fs" % timeout_s
@@ -1243,6 +1268,7 @@ def test_candidate(candidate: dict, *, binary: str, test_url: str,
             [binary, "run", "-c", cfg_path],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
+            **_hidden_process_kwargs(),
         )
         if not wait_for_port(port, startup_s, proc):
             result["error"] = "core did not start"
@@ -1364,6 +1390,7 @@ def probe_candidates(candidates: list[dict], *, binary: str, test_url: str,
                     [binary, "run", "-c", cfg_path],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     stdin=subprocess.DEVNULL,
+                    **_hidden_process_kwargs(),
                 )
                 started_ok = wait_for_ports(ports, startup_s, proc)
             except Exception:                  # noqa: BLE001 — fallback below

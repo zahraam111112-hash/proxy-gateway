@@ -267,6 +267,17 @@ without a terminal or SSH tunnel:
    URL or X-Probe-Token. Both values are still shown on the public download
    page for manual/CLI use, and the CLI equivalent works as
    `python local_probe.py --server <panel> --token <token> --network wifi`.
+   **Goal-based auto-continue:** the app takes a goal (connected / fast /
+   google / gemini / fast-gemini / clean-IP) and a target count (default 10,
+   e.g. «۱۰ کانفیگ جمینای سریع») plus a safety cap (`max_total`, default
+   500). Each round pulls the next untested candidates from the server,
+   posts results (so the per-device/network profile memory skips them next
+   round), and automatically continues until the target is reached, the
+   candidate pool is exhausted, the cap is hit, or the user presses stop.
+   Progress shows goal hits/target, tested count, rounds, and batch progress.
+   All helper processes (sing-box batches, headless Gemini browser) are
+   spawned with `CREATE_NO_WINDOW`/hidden startup-info on Windows, so no CMD
+   or console windows flash while the app runs in the background.
    **Auto-update:** on startup (and periodically every 6 hours) ProxGateLocal
    checks the public manifest at `<panel>/local-client/update.json` (HTTPS
    required; plain HTTP is accepted only for loopback development). When a
@@ -456,7 +467,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-262 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
+269 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,
 Xray transports/ciphers, Cloudflare clean-IP rescue and SNI diagnosis,

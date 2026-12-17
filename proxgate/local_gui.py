@@ -49,6 +49,7 @@ SETTINGS_FILENAME = "settings.json"
 SAVED_SETTING_KEYS = (
     "server", "client", "network", "limit", "offset", "concurrency",
     "min_speed", "fast_mbps", "timeout", "speed_bytes", "speed_timeout",
+    "goal", "goal_count", "max_total",
 )
 MODE_LABELS = {
     "portable": "پرتابل",
@@ -57,6 +58,39 @@ MODE_LABELS = {
     "appdata": "AppData",
     "dev": "توسعه",
 }
+GOAL_LABELS = {
+    "connected": "کانفیگ متصل (با اسپید)",
+    "fast": "کانفیگ سریع",
+    "google": "کانفیگ متصل با گوگل",
+    "gemini": "کانفیگ متصل با جمینای",
+    "fast_gemini": "کانفیگ جمینای سریع (سرعت بالا)",
+    "clean_ip": "کانفیگ متصل با IP تمیز Cloudflare",
+}
+DEFAULT_GOAL = "connected"
+DEFAULT_GOAL_COUNT = 10
+DEFAULT_MAX_TOTAL = 500
+
+
+def result_matches_goal(result: dict, goal: str) -> bool:
+    """Whether one tested config satisfies the run's goal."""
+    if not isinstance(result, dict):
+        return False
+    connected = (bool(result.get("connected")) if "connected" in result
+                 else bool(result.get("ok")))
+    goal = (goal or DEFAULT_GOAL).lower()
+    if goal == "connected":
+        return connected
+    if goal == "fast":
+        return bool(connected and result.get("fast"))
+    if goal == "google":
+        return bool(connected and result.get("google_ok"))
+    if goal == "gemini":
+        return bool(connected and result.get("gemini_ok"))
+    if goal == "fast_gemini":
+        return bool(connected and result.get("fast") and result.get("gemini_ok"))
+    if goal == "clean_ip":
+        return bool(connected and (result.get("cf_variant") or result.get("clean_ip")))
+    return connected
 
 
 def app_version() -> str:
@@ -605,6 +639,14 @@ class State:
         self.test_url = ""
         self.params: dict = {}
         self.creds: dict = {}
+        self.goal = DEFAULT_GOAL
+        self.goal_label = GOAL_LABELS[DEFAULT_GOAL]
+        self.goal_count = DEFAULT_GOAL_COUNT
+        self.goal_hit = 0
+        self.goal_reached = False
+        self.max_total = DEFAULT_MAX_TOTAL
+        self.tested_total = 0
+        self.rounds = 0
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -624,6 +666,14 @@ class State:
                 "summary": dict(self.summary),
                 "last_run": self.last_run,
                 "test_url": self.test_url,
+                "goal": self.goal,
+                "goal_label": self.goal_label,
+                "goal_count": self.goal_count,
+                "goal_hit": self.goal_hit,
+                "goal_reached": self.goal_reached,
+                "max_total": self.max_total,
+                "tested_total": self.tested_total,
+                "rounds": self.rounds,
                 "client": self.params.get("client", ""),
                 "network": self.params.get("network", ""),
                 "network_label": local_probe.NETWORK_LABELS_FA.get(self.params.get("network", ""), ""),
@@ -715,10 +765,22 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
     if not network_raw:
         raise ValueError("شبکه/اپراتور فعلی را مشخص کنید (وای‌فای / ایرانسل / همراه اول / سایر)")
     network = local_probe.normalize_network(network_raw)
+    goal = str(body.get("goal") or DEFAULT_GOAL).strip().lower()
+    if goal not in GOAL_LABELS:
+        raise ValueError("هدف تست معتبر نیست")
+    goal_count = _clamp_int(body.get("goal_count", DEFAULT_GOAL_COUNT),
+                            "goal_count", 1, 100, DEFAULT_GOAL_COUNT)
+    max_total = _clamp_int(body.get("max_total", DEFAULT_MAX_TOTAL),
+                           "max_total", 1, 5000, DEFAULT_MAX_TOTAL)
+    if max_total < goal_count:
+        raise ValueError("سقف کل تست باید حداقل به اندازهٔ تعداد هدف باشد")
     params = {
         "server": server,
         "client": client,
         "network": network,
+        "goal": goal,
+        "goal_count": goal_count,
+        "max_total": max_total,
         "limit": _clamp_int(body.get("limit", 50), "limit", 1, 500, 50),
         "offset": _clamp_int(body.get("offset", 0), "offset", 0, 100000, 0),
         "concurrency": _clamp_int(body.get("concurrency", 3), "concurrency", 1, 8, 3),
@@ -740,65 +802,149 @@ def run_job(params: dict, creds: dict) -> None:
     user = creds["user"]
     password = creds["password"]
     client = params["client"]
+    network = params.get("network") or "unknown"
+    goal = params.get("goal") or DEFAULT_GOAL
+    goal_label = GOAL_LABELS.get(goal, goal)
+    goal_count = int(params.get("goal_count") or DEFAULT_GOAL_COUNT)
+    max_total = int(params.get("max_total") or DEFAULT_MAX_TOTAL)
+    batch_limit = int(params.get("limit") or 50)
     try:
-        STATE.update(running=True, phase="fetching", message="در حال دریافت کاندیداها از سرور…",
-                     error="", results=[], done=0, total=0, summary={}, last_run=None,
-                     params=dict(params), creds=dict(creds))
-        query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s" % (
-            params["limit"], params["offset"], urllib.parse.quote(client),
-            urllib.parse.quote(params.get("network") or "unknown"))
-        data = local_probe.api_request(server, query, user=user, password=password,
-                                       token=token, timeout=60)
-        candidates = data.get("candidates") or []
-        cf_ips = data.get("cf_ips") or []
-        test_url = data.get("test_url") or "https://www.gstatic.com/generate_204"
-        total_available = data.get("total", len(candidates))
-        STATE.update(test_url=test_url)
-        if not candidates:
-            STATE.update(running=False, phase="done", message="کاندیدایی برای تست پیدا نشد (موجودی: %s)" % total_available)
-            return
-        STATE.update(phase="binary", message="دریافت sing-box (%d کاندیدا)…" % len(candidates))
+        STATE.update(
+            running=True, phase="fetching", message="در حال دریافت کاندیداها از سرور…",
+            error="", results=[], done=0, total=0, summary={}, last_run=None,
+            params=dict(params), creds=dict(creds),
+            goal=goal, goal_label=goal_label, goal_count=goal_count, goal_hit=0,
+            goal_reached=False, max_total=max_total, tested_total=0, rounds=0,
+        )
         cache_dir = local_probe.default_data_dir()
-        binary = local_probe.download_binary(server, user, password, cache_dir, None, token=token)
-        if STOP_EVENT.is_set():
-            STATE.update(running=False, phase="stopped", message="متوقف شد")
-            return
-        STATE.update(phase="testing", message="در حال تست از اینترنت شما…", total=len(candidates))
+        binary = None
+        seen_tags: set[str] = set()
+        test_url = "https://www.gstatic.com/generate_204"
+        cf_ips: list = []
+        total_tested = 0
+        rounds = 0
+        offset = int(params.get("offset") or 0)
 
-        def progress(res, done, total):
+        while True:
+            if STOP_EVENT.is_set():
+                STATE.update(running=False, phase="stopped", message="تست متوقف شد")
+                return
+            rounds += 1
+            STATE.update(phase="fetching", rounds=rounds,
+                         message="دور %d — دریافت کاندیداهای جدید از سرور…" % rounds)
+            query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s" % (
+                batch_limit, offset if rounds == 1 else 0, urllib.parse.quote(client),
+                urllib.parse.quote(network))
+            data = local_probe.api_request(server, query, user=user, password=password,
+                                           token=token, timeout=60)
+            raw_candidates = data.get("candidates") or []
+            if data.get("cf_ips"):
+                cf_ips = data.get("cf_ips") or cf_ips
+            if data.get("test_url"):
+                test_url = data.get("test_url")
+            total_available = data.get("total", len(raw_candidates))
+            candidates = [c for c in raw_candidates
+                          if c.get("tag") and c.get("tag") not in seen_tags]
+            remaining_budget = max_total - total_tested
+            if remaining_budget <= 0:
+                STATE.update(
+                    running=False, phase="done", goal_reached=False,
+                    tested_total=total_tested, done=total_tested, total=total_tested,
+                    message="سقف کل تست (%d) پر شد — هدف «%s» %d از %d محقق شد" % (
+                        max_total, goal_label, STATE.goal_hit, goal_count))
+                return
+            candidates = candidates[:remaining_budget]
+            if not candidates:
+                STATE.update(
+                    running=False, phase="done", goal_reached=False,
+                    tested_total=total_tested, done=total_tested, total=total_tested,
+                    message=("همهٔ کاندیداهای موجود بررسی شدند — هدف «%s» %d از %d محقق شد (تست‌شده: %d)" % (
+                        goal_label, STATE.goal_hit, goal_count, total_tested))
+                    if total_tested else
+                    "کاندیدایی برای تست پیدا نشد (موجودی: %s)" % total_available)
+                return
+            if binary is None:
+                STATE.update(phase="binary",
+                             message="دریافت sing-box (%d کاندیدا)…" % len(candidates))
+                binary = local_probe.download_binary(
+                    server, user, password, cache_dir, None, token=token)
+                if STOP_EVENT.is_set():
+                    STATE.update(running=False, phase="stopped", message="تست متوقف شد")
+                    return
+            seen_tags.update(c.get("tag") for c in candidates if c.get("tag"))
+            total_for_round = total_tested + len(candidates)
+            STATE.update(
+                phase="testing", total=total_for_round,
+                message="دور %d — تست %d کاندیدا (هدف: %s %d/%d)" % (
+                    rounds, len(candidates), goal_label, STATE.goal_hit, goal_count))
+            batch_results: list[dict] = []
+
+            def progress(res, done, total, _batch=batch_results):
+                if not isinstance(res, dict):
+                    return
+                _batch.append(res)
+                with STATE.lock:
+                    STATE.results.append(res)
+                    STATE.done = total_tested + len(_batch)
+                    STATE.tested_total = STATE.done
+                    STATE.summary = local_probe.summarize(STATE.results)
+                    STATE.goal_hit = sum(
+                        1 for r in STATE.results if result_matches_goal(r, goal))
+
+            batch_results = local_probe.probe_candidates(
+                candidates, binary=binary, test_url=test_url,
+                timeout_s=params["timeout_s"], startup_s=params["startup_s"],
+                speed_url=params["speed_url"], speed_bytes=params["speed_bytes"],
+                speed_timeout_s=params["speed_timeout_s"],
+                min_speed_mbps=params["min_speed_mbps"], fast_mbps=params["fast_mbps"],
+                concurrency=params["concurrency"], progress_cb=progress,
+                stop_event=STOP_EVENT, gemini_check="auto",
+                cf_ips=cf_ips,
+            )
+            # Some probe implementations may not invoke progress_cb for every
+            # result; reconcile from the returned batch without duplicates.
             with STATE.lock:
-                STATE.results.append(res)
-                STATE.done = done
+                known = {id(r) for r in STATE.results}
+                for res in batch_results:
+                    if id(res) not in known:
+                        STATE.results.append(res)
                 STATE.summary = local_probe.summarize(STATE.results)
-
-        results = local_probe.probe_candidates(
-            candidates, binary=binary, test_url=test_url,
-            timeout_s=params["timeout_s"], startup_s=params["startup_s"],
-            speed_url=params["speed_url"], speed_bytes=params["speed_bytes"],
-            speed_timeout_s=params["speed_timeout_s"],
-            min_speed_mbps=params["min_speed_mbps"], fast_mbps=params["fast_mbps"],
-            concurrency=params["concurrency"], progress_cb=progress,
-            stop_event=STOP_EVENT, gemini_check="auto",
-            cf_ips=cf_ips,
-        )
-        with STATE.lock:
-            STATE.results = results
-            STATE.done = len(results)
-            STATE.summary = local_probe.summarize(results)
-        if STOP_EVENT.is_set():
-            STATE.update(running=False, phase="stopped", message="تست متوقف شد")
-            return
-        STATE.update(phase="reporting", message="ثبت نتایج در پنل…")
-        reply = local_probe.api_request(
-            server, "/api/local/results", user=user, password=password, token=token,
-            timeout=60, method="POST",
-            body={"client": client, "network": params.get("network") or "unknown",
-                  "results": results},
-        )
-        STATE.update(running=False, phase="done",
-                     message="تست تمام شد — %d کانفیگ متصل از %d" % (
-                         (STATE.summary or {}).get("connected", 0), len(results)),
-                     last_run=reply.get("last_run"))
+                STATE.goal_hit = sum(
+                    1 for r in STATE.results if result_matches_goal(r, goal))
+                goal_hit = STATE.goal_hit
+            total_tested += len(batch_results)
+            STATE.update(tested_total=total_tested, done=total_tested,
+                         total=max(total_for_round, total_tested), rounds=rounds)
+            if batch_results:
+                STATE.update(phase="reporting",
+                             message="ثبت نتایج دور %d در پنل…" % rounds)
+                reply = local_probe.api_request(
+                    server, "/api/local/results", user=user, password=password, token=token,
+                    timeout=60, method="POST",
+                    body={"client": client, "network": network, "results": batch_results},
+                )
+                STATE.update(last_run=reply.get("last_run"))
+            if goal_hit >= goal_count:
+                with STATE.lock:
+                    final_total = len(STATE.results)
+                STATE.update(
+                    running=False, phase="done", goal_reached=True,
+                    done=final_total, total=max(final_total, 1),
+                    message="✅ هدف محقق شد: %d کانفیگ «%s» در %d تست و %d دور پیدا شد" % (
+                        goal_hit, goal_label, total_tested, rounds))
+                return
+            if STOP_EVENT.is_set():
+                STATE.update(running=False, phase="stopped", message="تست متوقف شد")
+                return
+            # Next loop iteration requests the next untested candidates.
+            if not batch_results:
+                # Defensive: avoid a tight loop if the tester returned nothing.
+                STATE.update(
+                    running=False, phase="done", goal_reached=False,
+                    tested_total=total_tested, done=total_tested, total=max(total_tested, 1),
+                    message="تست متوقف شد — نتیجه‌ای برگشت داده نشد (هدف: %s %d/%d)" % (
+                        goal_label, goal_hit, goal_count))
+                return
     except Exception as exc:  # noqa: BLE001
         STATE.update(running=False, phase="failed", message="خطا", error=str(exc))
 
@@ -1263,7 +1409,33 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
           </label>
         </div>
 
-        <div class="section-label" style="margin-top:16px">پارامترهای تست</div>
+        <div class="section-label" style="margin-top:16px">هدف تست — ادامهٔ خودکار تا رسیدن به هدف</div>
+        <div class="form-grid">
+          <label class="field">
+            <span>دنبال چه کانفیگی هستید؟ <small class="opt">goal</small></span>
+            <select id="goal">
+              <option value="connected">کانفیگ متصل (با اسپید کافی)</option>
+              <option value="fast">کانفیگ سریع</option>
+              <option value="google">کانفیگ متصل با گوگل</option>
+              <option value="gemini">کانفیگ متصل با جمینای</option>
+              <option value="fast_gemini">کانفیگ جمینای سریع (سرعت بالا)</option>
+              <option value="clean_ip">کانفیگ متصل با IP تمیز Cloudflare</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>تعداد هدف <small class="opt">تا رسیدن به این تعداد ادامه می‌دهد</small></span>
+            <input type="number" id="goal_count" min="1" max="100" value="10" inputmode="numeric">
+          </label>
+          <label class="field">
+            <span>سقف کل تست <small class="opt">ایمنی</small></span>
+            <input type="number" id="max_total" min="1" max="5000" value="500" inputmode="numeric">
+          </label>
+          <div class="field" style="font-size:11.5px;color:var(--dim);line-height:1.85;justify-content:flex-end">
+            برنامه خودکار دورهای بعدی را از سرور می‌گیرد و تست می‌کند تا هدف کامل شود، کاندیداها تمام شوند یا دکمهٔ توقف را بزنید.
+          </div>
+        </div>
+
+        <div class="section-label" style="margin-top:12px">پارامترهای تست</div>
         <div class="presets" id="presets">
           <span class="lbl">پیش‌تنظیم سریع:</span>
           <button type="button" class="preset" data-preset="quick" data-limit="20" data-concurrency="4" data-timeout="5">سریع</button>
@@ -1272,7 +1444,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         </div>
         <div class="form-grid">
           <label class="field">
-            <span>تعداد کانفیگ برای تست <small class="opt">limit</small></span>
+            <span>تعداد کانفیگ در هر دور <small class="opt">limit</small></span>
             <input type="number" id="limit" min="1" max="500" value="50" inputmode="numeric">
           </label>
           <label class="field">
@@ -1337,6 +1509,14 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         <div class="phase-msg" id="statusText">پس از تنظیمات، «شروع تست» را بزنید.</div>
         <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
         <div class="progress-meta"><span id="progressCount">۰ از ۰</span><span id="progressPct">۰٪</span></div>
+        <div id="goalPanel" style="margin:12px 0 6px;padding:11px 12px;border:1px solid rgba(45,212,191,.25);border-radius:12px;background:rgba(45,212,191,.06)">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:12px">
+            <span>هدف تست: <b id="goalLabelText">—</b></span>
+            <span id="goalCounterText">۰ از ۰</span>
+          </div>
+          <div class="progress-track" style="margin-top:8px"><div class="progress-bar" id="goalBar"></div></div>
+          <div class="progress-meta"><span id="goalMetaText">—</span><span id="goalPctText">۰٪</span></div>
+        </div>
 
         <div class="steps" id="steps">
           <div class="step" data-step="fetching"><span class="sdot">۱</span><span>دریافت کاندیداها</span></div>
@@ -1569,7 +1749,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     const pillLabels = {idle:'آماده', starting:'در حال شروع', running:'در حال اجرا', fetching:'دریافت کاندیداها', binary:'دریافت هسته', testing:'در حال تست', reporting:'ثبت نتایج', done:'پایان یافته', stopped:'متوقف شده', failed:'خطا'};
     pillText.textContent = pillLabels[phase] || st.message || phase;
     const titleLabels = {idle:'آماده برای شروع', starting:'آماده‌سازی…', fetching:'دریافت کاندیداها از سرور', binary:'دریافت sing-box', testing:'تست کانفیگ‌ها از اینترنت شما', reporting:'ثبت نتایج در پنل', done:'تست با موفقیت تمام شد', stopped:'تست متوقف شد', failed:'اجرا با خطا مواجه شد'};
-    $('phaseTitle').textContent = titleLabels[phase] || (running ? 'در حال اجرا…' : 'آماده برای شروع');
+    $('phaseTitle').textContent = (phase === 'done' && st.goal_reached) ? 'هدف تست محقق شد ✅' : (titleLabels[phase] || (running ? 'در حال اجرا…' : 'آماده برای شروع'));
     $('statusText').textContent = st.error ? '' : (st.message || (phase === 'idle' ? 'پس از تنظیمات، «شروع تست» را بزنید.' : ''));
     const errBox = $('errorBox');
     if (st.error) { errBox.classList.remove('hidden'); errBox.textContent = 'خطا: ' + st.error; }
@@ -1582,6 +1762,18 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     bar.classList.toggle('active', running);
     $('progressCount').textContent = faNum(done) + ' از ' + faNum(total);
     $('progressPct').textContent = faNum(pct) + '٪';
+
+    const goalCount = Number(st.goal_count || 0);
+    const goalHit = Number(st.goal_hit || 0);
+    const goalPct = goalCount ? Math.min(100, Math.round(goalHit * 100 / goalCount)) : 0;
+    $('goalLabelText').textContent = st.goal_label || '—';
+    $('goalCounterText').textContent = faNum(goalHit) + ' از ' + faNum(goalCount);
+    $('goalBar').style.width = goalPct + '%';
+    $('goalBar').classList.toggle('active', running);
+    $('goalPctText').textContent = faNum(goalPct) + '٪';
+    $('goalMetaText').textContent = 'تست‌شده در این اجرا: ' + faNum(st.tested_total || st.done || 0)
+      + ' • دور: ' + faNum(st.rounds || 0)
+      + (st.max_total ? (' • سقف: ' + faNum(st.max_total)) : '');
 
     const order = {fetching:0, binary:1, testing:2, reporting:3};
     const idx = order[phase];
@@ -1916,6 +2108,8 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     const password = $('password').value;
     const network = $('network').value;
     const serverOk = /^https?:\/\//i.test(server);
+    const goalCount = Number($('goal_count').value);
+    const maxTotal = Number($('max_total').value);
     markInvalid($('server'), !serverOk);
     markInvalid($('network'), !network);
     if (!serverOk || !network) {
@@ -1923,6 +2117,12 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       bad.focus();
       bad.scrollIntoView({behavior:'smooth', block:'center'});
       toast(!network ? 'لطفاً شبکه / اپراتور فعلی را انتخاب کنید.' : 'آدرس پنل باید با http:// یا https:// شروع شود.', 'bad');
+      return;
+    }
+    if (!Number.isFinite(goalCount) || goalCount < 1 || !Number.isFinite(maxTotal) || maxTotal < goalCount) {
+      $('goal_count').focus();
+      $('goal_count').scrollIntoView({behavior:'smooth', block:'center'});
+      toast('تعداد هدف و سقف کل تست را درست وارد کنید (سقف باید حداقل به اندازهٔ تعداد هدف باشد).', 'bad');
       return;
     }
     if (!token && !password) {
@@ -1940,6 +2140,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       server: server, token: token, user: $('user').value.trim(), password: password,
       auto_token: true,
       client: $('client').value.trim(), network: network,
+      goal: $('goal').value, goal_count: $('goal_count').value, max_total: $('max_total').value,
       limit: $('limit').value, offset: $('offset').value, concurrency: $('concurrency').value,
       min_speed: $('min_speed').value, fast_mbps: $('fast_mbps').value, timeout: $('timeout').value,
       speed_bytes: $('speed_bytes').value, speed_timeout: $('speed_timeout').value
@@ -2066,7 +2267,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       if (!res.ok) return;
       const data = await res.json();
       const s = data.settings || {};
-      for (const k of ['server','client','network','limit','offset','concurrency','min_speed','fast_mbps','timeout','speed_bytes','speed_timeout']) {
+      for (const k of ['server','client','network','limit','offset','concurrency','min_speed','fast_mbps','timeout','speed_bytes','speed_timeout','goal','goal_count','max_total']) {
         if (k === 'server' && !String(s[k] || '').trim()) continue;
         if ($(k) && s[k] !== undefined && s[k] !== null) $(k).value = s[k];
       }

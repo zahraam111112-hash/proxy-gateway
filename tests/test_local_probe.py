@@ -379,3 +379,14 @@ def test_cdp_session_detection_parses_cookie_names():
     assert local_probe._cdp_has_google_session(ws, 1) is True
     ws2 = FakeWS([{"domain": ".google.com", "name": "SID"}])
     assert local_probe._cdp_has_google_session(ws2, 1) is False
+
+
+def test_hidden_process_kwargs_prevents_console_window():
+    import os as _os
+    import subprocess as _sp
+    kw = local_probe._hidden_process_kwargs()
+    if _os.name == "nt":
+        assert kw.get("creationflags", 0) & getattr(_sp, "CREATE_NO_WINDOW", 0)
+        assert kw.get("startupinfo") is not None
+    else:
+        assert kw == {}

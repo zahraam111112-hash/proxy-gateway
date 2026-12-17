@@ -98,7 +98,7 @@ def test_probe_candidates_batches_multiple_candidates_into_one_process(monkeypat
             pass
 
     def fake_popen(cmd, **kwargs):
-        launches.append(cmd)
+        launches.append((cmd, kwargs))
         return FakeProc()
 
     monkeypatch.setattr(local_probe.subprocess, "Popen", fake_popen)
@@ -123,6 +123,11 @@ def test_probe_candidates_batches_multiple_candidates_into_one_process(monkeypat
         progress_cb=lambda res, done, total: progress.append((res["tag"], done, total)),
     )
     assert len(launches) == 1                  # all five packed into one core process
+    import os as _os
+    import subprocess as _sp
+    if _os.name == "nt":
+        assert launches[0][1].get("creationflags", 0) & getattr(_sp, "CREATE_NO_WINDOW", 0)
+        assert launches[0][1].get("startupinfo") is not None
     assert sorted(r["tag"] for r in results) == ["t0", "t1", "t2", "t3", "t4"]
     assert len(progress) == 5 and progress[-1][1:] == (5, 5)
 
