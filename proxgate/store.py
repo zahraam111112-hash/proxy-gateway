@@ -639,6 +639,21 @@ class Store:
                     return copy.deepcopy(latest.get("results") or {})
             return copy.deepcopy(self._state.get("local_results") or {})
 
+    def local_result_raw(self, tag: str) -> str:
+        """Raw share link stored with a previously successful local result."""
+        tag = str(tag or "").strip()
+        if not tag:
+            return ""
+        with self._lock:
+            clients = self._state.get("local_clients") or {}
+            for client in clients.values():
+                if not isinstance(client, dict):
+                    continue
+                entry = (client.get("results") or {}).get(tag)
+                if isinstance(entry, dict) and entry.get("raw"):
+                    return str(entry.get("raw"))
+        return ""
+
     def local_clients(self) -> list[dict]:
         with self._lock:
             clients = self._state.get("local_clients") or {}
@@ -731,6 +746,12 @@ class Store:
                 for key in ("scheme", "server", "port"):
                     if item.get(key) is not None:
                         entry[key] = item[key]
+                # Keep the raw share link for successful local configs so a
+                # previously-working config stays copyable/retestable even
+                # after its source subscription stops listing it.
+                raw_link = str(item.get("raw") or "").strip()
+                if entry["ok"] and raw_link:
+                    entry["raw"] = raw_link[:8192]
                 for key in ("sni", "host", "variant_of", "clean_ip", "sni_error",
                             "sni_ip", "sni_status"):
                     value = item.get(key)

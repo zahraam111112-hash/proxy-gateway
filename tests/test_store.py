@@ -222,3 +222,22 @@ def test_local_profiles_are_separate_per_device_and_network(tmp_path):
     assert store.local_results("laptop-a", "wifi", strict=True)["t1"]["ok"] is True
     assert store.local_results("laptop-a", "irancell", strict=True)["t1"]["ok"] is False
     assert store.local_results("laptop-a", "unknown", strict=True) == {}
+
+
+def test_record_cycle_candidates_diff_picks_up_new_subscription_links(tmp_path):
+    path = tmp_path / "status.json"
+    store = Store(str(path))
+    old_raw = "ss://old@1.1.1.1:8388#old"
+    store.record_cycle(_result(harvest=[{"tag": "old-a", "raw": old_raw}],
+                               pool_raw={}), started_at="t0", duration_s=1.0,
+                       swap_ok=True, xray_swap_ok=True)
+    assert [c["tag"] for c in store.candidates()] == ["old-a"]
+
+    new_raw = "vless://new@2.2.2.2:443?security=tls#new"
+    store.record_cycle(_result(harvest=[{"tag": "new-b", "raw": new_raw}],
+                               pool_raw={}), started_at="t1", duration_s=1.0,
+                       swap_ok=True, xray_swap_ok=True)
+    assert store.candidates() == [{"tag": "new-b", "raw": new_raw}]
+    # Diff persisted to SQLite: reopening the store sees the subscription update.
+    reopened = Store(str(path))
+    assert reopened.candidates() == [{"tag": "new-b", "raw": new_raw}]

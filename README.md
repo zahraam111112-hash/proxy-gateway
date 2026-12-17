@@ -278,6 +278,21 @@ without a terminal or SSH tunnel:
    All helper processes (sing-box batches, headless Gemini browser) are
    spawned with `CREATE_NO_WINDOW`/hidden startup-info on Windows, so no CMD
    or console windows flash while the app runs in the background.
+   **Previous successes & re-test:** successful local results are persisted
+   per profile (with their raw share link, even after the source subscription
+   stops listing them). After a page/app reload the app auto-loads the
+   previously successful configs from `/api/local/results?only=success` via a
+   new local `/api/previous` endpoint and shows them in a dedicated card (copy
+   and QR work there too). «تست مجدد موفق‌های قبلی» starts a retest run: the
+   server exposes `/api/local/retest_candidates?before=<epoch>` (oldest
+   `tested_epoch` first, stored/current raw fallback), the app tests them in
+   batches with the internet safeguards, and posts results; healthy configs
+   stay in the success list/export and disconnected ones are removed.
+   **Subscription refresh:** the collector already re-fetches all subscription
+   sources every `refresh_minutes` (30 by default) and diff-persists the new
+   harvest into `store.candidates`; new links get fresh tags so per-profile
+   dead-tag memory never skips them, and the local goal-loop picks them up
+   automatically on its next requests (diff-persistence is covered by tests).
    **Copy, QR and internet preflight:** in the results table every row has
    «کپی» (copies the raw share link via the authenticated server-side
    `/api/local/link?tag=...` lookup) and «QR» (opens a scannable SVG QR code
@@ -478,7 +493,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-277 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
+284 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,
 Xray transports/ciphers, Cloudflare clean-IP rescue and SNI diagnosis,

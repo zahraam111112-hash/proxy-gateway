@@ -156,8 +156,8 @@ def main() -> int:
         "version": app_ver,
         "sha256": sha256(exe),
         "size": exe.stat().st_size,
-        "notes": ("کپی همهٔ کانفیگ‌های متصل با یک کلیک، کپی تکی هر کانفیگ و QR کد برای اتصال موبایل/v2rayN + "
-                  "تست هدف‌محور با ادامهٔ خودکار + اجرای پس‌زمینه بدون پنجرهٔ CMD"),
+        "notes": ("بازیابی لیست کانفیگ‌های موفق قبلی پس از ریلود و تست مجدد آن‌ها برای حذف موارد قطع‌شده + "
+                  "ثبت لینک خام موفق‌ها برای بازیابی پس از حذف از سابسکریپشن + کپی/QR و تست هدف‌محور"),
         "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     (DIST / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

@@ -652,6 +652,10 @@ class State:
         self.max_total = DEFAULT_MAX_TOTAL
         self.tested_total = 0
         self.rounds = 0
+        self.mode = "goal"
+        self.retest_total = 0
+        self.retest_done = 0
+        self.retest_ok = 0
         self.internet: dict = {"checked": False, "checking": False, "reachable": None}
 
     def snapshot(self) -> dict:
@@ -680,6 +684,10 @@ class State:
                 "max_total": self.max_total,
                 "tested_total": self.tested_total,
                 "rounds": self.rounds,
+                "mode": self.mode,
+                "retest_total": self.retest_total,
+                "retest_done": self.retest_done,
+                "retest_ok": self.retest_ok,
                 "internet": dict(self.internet),
                 "client": self.params.get("client", ""),
                 "network": self.params.get("network", ""),
@@ -772,6 +780,7 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
     if not network_raw:
         raise ValueError("شبکه/اپراتور فعلی را مشخص کنید (وای‌فای / ایرانسل / همراه اول / سایر)")
     network = local_probe.normalize_network(network_raw)
+    retest_previous = bool(body.get("retest_previous"))
     goal = str(body.get("goal") or DEFAULT_GOAL).strip().lower()
     if goal not in GOAL_LABELS:
         raise ValueError("هدف تست معتبر نیست")
@@ -779,7 +788,7 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
                             "goal_count", 1, 100, DEFAULT_GOAL_COUNT)
     max_total = _clamp_int(body.get("max_total", DEFAULT_MAX_TOTAL),
                            "max_total", 1, 5000, DEFAULT_MAX_TOTAL)
-    if max_total < goal_count:
+    if max_total < goal_count and not retest_previous:
         raise ValueError("سقف کل تست باید حداقل به اندازهٔ تعداد هدف باشد")
     params = {
         "server": server,
@@ -788,6 +797,7 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
         "goal": goal,
         "goal_count": goal_count,
         "max_total": max_total,
+        "retest_previous": retest_previous,
         "limit": _clamp_int(body.get("limit", 50), "limit", 1, 500, 50),
         "offset": _clamp_int(body.get("offset", 0), "offset", 0, 100000, 0),
         "concurrency": _clamp_int(body.get("concurrency", 3), "concurrency", 1, 8, 3),
@@ -815,6 +825,10 @@ def run_job(params: dict, creds: dict) -> None:
     goal_count = int(params.get("goal_count") or DEFAULT_GOAL_COUNT)
     max_total = int(params.get("max_total") or DEFAULT_MAX_TOTAL)
     batch_limit = int(params.get("limit") or 50)
+    retest = bool(params.get("retest_previous"))
+    prev_total = 0
+    retest_ok = 0
+    before_val = 0.0
     try:
         STATE.update(
             running=True, phase="netcheck", message="بررسی اتصال و سرعت اینترنت سیستم…",
@@ -822,6 +836,8 @@ def run_job(params: dict, creds: dict) -> None:
             params=dict(params), creds=dict(creds),
             goal=goal, goal_label=goal_label, goal_count=goal_count, goal_hit=0,
             goal_reached=False, max_total=max_total, tested_total=0, rounds=0,
+            mode=("retest" if retest else "goal"), retest_total=0,
+            retest_done=0, retest_ok=0,
             internet={"checked": False, "checking": True, "reachable": None,
                       "speed_mbps": None, "required_mbps": None},
         )
@@ -855,7 +871,43 @@ def run_job(params: dict, creds: dict) -> None:
                 error=internet.get("error") or "اتصال اینترنت سیستم برقرار نیست",
             )
             return
-        STATE.update(phase="fetching", message="اینترنت سیستم سالم است؛ در حال دریافت کاندیداها از سرور…")
+        if retest:
+            STATE.update(phase="fetching", message="دریافت لیست کانفیگ‌های موفق قبلی از سرور…")
+            try:
+                prev = local_probe.api_request(
+                    server,
+                    "/api/local/results?only=success&client=%s&network=%s" % (
+                        urllib.parse.quote(client), urllib.parse.quote(network)),
+                    user=user, password=password, token=token, timeout=60)
+            except Exception as exc:               # noqa: BLE001
+                STATE.update(running=False, phase="failed",
+                             message="دریافت لیست موفق‌های قبلی ناموفق بود",
+                             error=str(exc)[:240])
+                return
+            prev_items = prev.get("results") or []
+            if not prev_items:
+                STATE.update(
+                    running=False, phase="done", goal_reached=False,
+                    message="کانفیگ موفق قبلی در این پروفایل برای تست مجدد پیدا نشد")
+                return
+            epochs: list[float] = []
+            for item in prev_items:
+                if isinstance(item, dict):
+                    try:
+                        epochs.append(float(item.get("tested_epoch") or 0))
+                    except (TypeError, ValueError):
+                        pass
+            before_val = (max(epochs) if epochs else 0.0) + 0.001
+            prev_total = len(prev_items)
+            goal_label = "کانفیگ‌های موفق قبلی"
+            goal_count = prev_total
+            STATE.update(goal_label=goal_label, goal_count=goal_count,
+                         retest_total=prev_total, retest_done=0, retest_ok=0,
+                         message="%d کانفیگ موفق قبلی پیدا شد؛ شروع تست مجدد…" % prev_total)
+            STATE.update(phase="fetching",
+                         message="اینترنت سیستم سالم است؛ در حال دریافت موفق‌های قبلی…")
+        else:
+            STATE.update(phase="fetching", message="اینترنت سیستم سالم است؛ در حال دریافت کاندیداها از سرور…")
         cache_dir = local_probe.default_data_dir()
         binary = None
         seen_tags: set[str] = set()
@@ -887,11 +939,18 @@ def run_job(params: dict, creds: dict) -> None:
                 })
                 internet = merged
                 STATE.update(internet=internet)
-            STATE.update(phase="fetching", rounds=rounds,
-                         message="دور %d — دریافت کاندیداهای جدید از سرور…" % rounds)
-            query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s" % (
-                batch_limit, offset if rounds == 1 else 0, urllib.parse.quote(client),
-                urllib.parse.quote(network))
+            if retest:
+                STATE.update(phase="fetching", rounds=rounds,
+                             message="دور %d — دریافت موفق‌های قبلی برای تست مجدد…" % rounds)
+                query = "/api/local/retest_candidates?client=%s&network=%s&before=%.3f&limit=%d&offset=0" % (
+                    urllib.parse.quote(client), urllib.parse.quote(network),
+                    before_val, batch_limit)
+            else:
+                STATE.update(phase="fetching", rounds=rounds,
+                             message="دور %d — دریافت کاندیداهای جدید از سرور…" % rounds)
+                query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s" % (
+                    batch_limit, offset if rounds == 1 else 0, urllib.parse.quote(client),
+                    urllib.parse.quote(network))
             data = local_probe.api_request(server, query, user=user, password=password,
                                            token=token, timeout=60)
             raw_candidates = data.get("candidates") or []
@@ -907,11 +966,32 @@ def run_job(params: dict, creds: dict) -> None:
                 STATE.update(
                     running=False, phase="done", goal_reached=False,
                     tested_total=total_tested, done=total_tested, total=total_tested,
-                    message="سقف کل تست (%d) پر شد — هدف «%s» %d از %d محقق شد" % (
+                    retest_total=prev_total or total_tested,
+                    retest_done=total_tested, retest_ok=retest_ok,
+                    goal_hit=(retest_ok if retest else STATE.goal_hit),
+                    message=("سقف کل تست (%d) پر شد — تست مجدد %d از %d موفق قبلی انجام شد" % (
+                        max_total, total_tested, prev_total))
+                    if retest else
+                    "سقف کل تست (%d) پر شد — هدف «%s» %d از %d محقق شد" % (
                         max_total, goal_label, STATE.goal_hit, goal_count))
                 return
             candidates = candidates[:remaining_budget]
             if not candidates:
+                if retest:
+                    not_testable = max(0, prev_total - total_tested)
+                    extra = (" • %d مورد قابل تست نبود" % not_testable) if not_testable else ""
+                    STATE.update(
+                        running=False, phase="done", goal_reached=False,
+                        tested_total=total_tested, done=total_tested,
+                        total=max(total_tested, 1),
+                        retest_total=prev_total or total_tested,
+                        retest_done=total_tested, retest_ok=retest_ok,
+                        goal_hit=retest_ok,
+                        message=("✅ تست مجدد موفق‌های قبلی تمام شد — %d کانفیگ تست شد، %d سالم ماند و %d ناموفق از لیست حذف شد%s" % (
+                            total_tested, retest_ok, max(0, total_tested - retest_ok), extra))
+                        if total_tested else
+                        "کانفیگ قابل تست مجددی از موفق‌های قبلی پیدا نشد")
+                    return
                 STATE.update(
                     running=False, phase="done", goal_reached=False,
                     tested_total=total_tested, done=total_tested, total=total_tested,
@@ -930,10 +1010,16 @@ def run_job(params: dict, creds: dict) -> None:
                     return
             seen_tags.update(c.get("tag") for c in candidates if c.get("tag"))
             total_for_round = total_tested + len(candidates)
-            STATE.update(
-                phase="testing", total=total_for_round,
-                message="دور %d — تست %d کاندیدا (هدف: %s %d/%d)" % (
-                    rounds, len(candidates), goal_label, STATE.goal_hit, goal_count))
+            if retest:
+                STATE.update(
+                    phase="testing", total=total_for_round,
+                    message="دور %d — تست مجدد %d کانفیگ از موفق‌های قبلی" % (
+                        rounds, len(candidates)))
+            else:
+                STATE.update(
+                    phase="testing", total=total_for_round,
+                    message="دور %d — تست %d کاندیدا (هدف: %s %d/%d)" % (
+                        rounds, len(candidates), goal_label, STATE.goal_hit, goal_count))
             batch_results: list[dict] = []
             round_start_len = len(STATE.results)
             round_start_tested = total_tested
@@ -947,8 +1033,11 @@ def run_job(params: dict, creds: dict) -> None:
                     STATE.done = total_tested + len(_batch)
                     STATE.tested_total = STATE.done
                     STATE.summary = local_probe.summarize(STATE.results)
-                    STATE.goal_hit = sum(
-                        1 for r in STATE.results if result_matches_goal(r, goal))
+                    if retest:
+                        STATE.retest_done = total_tested + len(_batch)
+                    else:
+                        STATE.goal_hit = sum(
+                            1 for r in STATE.results if result_matches_goal(r, goal))
 
             batch_results = local_probe.probe_candidates(
                 candidates, binary=binary, test_url=test_url,
@@ -968,9 +1057,10 @@ def run_job(params: dict, creds: dict) -> None:
                     if id(res) not in known:
                         STATE.results.append(res)
                 STATE.summary = local_probe.summarize(STATE.results)
-                STATE.goal_hit = sum(
-                    1 for r in STATE.results if result_matches_goal(r, goal))
-                goal_hit = STATE.goal_hit
+                if not retest:
+                    STATE.goal_hit = sum(
+                        1 for r in STATE.results if result_matches_goal(r, goal))
+                goal_hit = STATE.goal_hit if not retest else retest_ok
             if batch_results:
                 any_connected = any(bool(r.get("connected")) for r in batch_results)
                 # If the whole batch failed, re-check the local internet; a
@@ -986,16 +1076,21 @@ def run_job(params: dict, creds: dict) -> None:
                     with STATE.lock:
                         del STATE.results[round_start_len:]
                         STATE.summary = local_probe.summarize(STATE.results)
-                        STATE.goal_hit = sum(
-                            1 for r in STATE.results if result_matches_goal(r, goal))
+                        if not retest:
+                            STATE.goal_hit = sum(
+                                1 for r in STATE.results if result_matches_goal(r, goal))
                         STATE.done = round_start_tested
                         STATE.tested_total = round_start_tested
+                        if retest:
+                            STATE.retest_done = round_start_tested
                     STATE.update(
                         internet=post, running=False, phase="failed",
                         message="تست به دلیل مشکل اینترنت سیستم متوقف شد؛ نتایج این دور ثبت نشد",
                         error=post.get("error") or "اتصال اینترنت سیستم برقرار نیست",
                         total=max(round_start_tested, 1), done=round_start_tested,
-                        tested_total=round_start_tested, goal_hit=STATE.goal_hit,
+                        tested_total=round_start_tested,
+                        goal_hit=(retest_ok if retest else STATE.goal_hit),
+                        retest_done=round_start_tested,
                     )
                     return
                 if any_connected:
@@ -1021,7 +1116,11 @@ def run_job(params: dict, creds: dict) -> None:
                     body={"client": client, "network": network, "results": batch_results},
                 )
                 STATE.update(last_run=reply.get("last_run"))
-            if goal_hit >= goal_count:
+            if retest:
+                retest_ok += sum(1 for r in batch_results if r.get("ok"))
+                STATE.update(retest_done=total_tested, retest_ok=retest_ok,
+                             goal_hit=retest_ok)
+            if not retest and goal_hit >= goal_count:
                 with STATE.lock:
                     final_total = len(STATE.results)
                 STATE.update(
@@ -1039,8 +1138,9 @@ def run_job(params: dict, creds: dict) -> None:
                 STATE.update(
                     running=False, phase="done", goal_reached=False,
                     tested_total=total_tested, done=total_tested, total=max(total_tested, 1),
-                    message="تست متوقف شد — نتیجه‌ای برگشت داده نشد (هدف: %s %d/%d)" % (
-                        goal_label, goal_hit, goal_count))
+                    message=("تست مجدد متوقف شد — نتیجه‌ای برگشت داده نشد" if retest else
+                             "تست متوقف شد — نتیجه‌ای برگشت داده نشد (هدف: %s %d/%d)" % (
+                                 goal_label, goal_hit, goal_count)))
                 return
     except Exception as exc:  # noqa: BLE001
         STATE.update(running=False, phase="failed", message="خطا", error=str(exc))
@@ -1730,6 +1830,22 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     <div class="summary-grid" id="summaryCards"></div>
   </section>
 
+  <section class="card" id="previousCard" style="margin-top:16px">
+    <div class="card-head">
+      <div class="ico" id="icoPrev"></div>
+      <h2>کانفیگ‌های موفق قبلی <span class="badge muted" id="prevCount" style="margin-inline-start:4px">۰</span></h2>
+      <span class="hint" id="prevHint">در حال بارگذاری از سرور…</span>
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <button type="button" class="small" id="btnLoadPrev"></button>
+      <button type="button" class="danger" id="btnRetestPrev" disabled></button>
+      <span class="dim" style="font-size:11.5px;line-height:1.8">با «تست مجدد»، کانفیگ‌هایی که دیگر وصل نمی‌شوند از لیست حذف و سالم‌ها باقی می‌مانند.</span>
+    </div>
+    <div class="tablewrap" id="prevTableWrap" style="max-height:360px">
+      <table id="prevTable"></table>
+    </div>
+  </section>
+
   <section class="card" style="margin-top:16px">
     <div class="card-head">
       <div class="ico" id="icoExport"></div>
@@ -1814,7 +1930,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 (function(){
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const state = {data:{running:false, phase:'idle', results:[], summary:{}}, filter:'all', search:'', sort:'default', startedAt:0, updateDismissedVersion:'', pendingCheck:false};
+  const state = {data:{running:false, phase:'idle', results:[], summary:{}}, filter:'all', search:'', sort:'default', startedAt:0, updateDismissedVersion:'', pendingCheck:false, previous:[], previousSummary:{}, previousLoaded:false, previousLoading:false, previousError:'', _prevSig:''};
   const esc = (v) => String(v === null || v === undefined ? '' : v);
   const faNum = (n) => { try { return Number(n || 0).toLocaleString('fa-IR'); } catch(e) { return String(n || 0); } };
 
@@ -1854,6 +1970,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     $('icoUpdate').innerHTML = ICONS.update;
     $('icoQuit').innerHTML = ICONS.power;
     $('icoQr').innerHTML = ICONS.qr;
+    $('icoPrev').innerHTML = ICONS.results;
+    $('btnLoadPrev').innerHTML = ICONS.update + ' بارگذاری مجدد لیست';
+    $('btnRetestPrev').innerHTML = ICONS.run + ' تست مجدد موفق‌های قبلی';
     $('btnQuitApp').innerHTML = ICONS.power + ' خروج از برنامه';
     $('btnUpdateInstall').innerHTML = ICONS.update + ' به‌روزرسانی و راه‌اندازی مجدد';
     $('toggleToken').innerHTML = ICONS.eye;
@@ -1955,7 +2074,8 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     const pillLabels = {idle:'آماده', starting:'در حال شروع', running:'در حال اجرا', netcheck:'بررسی اینترنت', fetching:'دریافت کاندیداها', binary:'دریافت هسته', testing:'در حال تست', reporting:'ثبت نتایج', done:'پایان یافته', stopped:'متوقف شده', failed:'خطا'};
     pillText.textContent = pillLabels[phase] || st.message || phase;
     const titleLabels = {idle:'آماده برای شروع', starting:'آماده‌سازی…', netcheck:'بررسی اتصال و سرعت اینترنت سیستم', fetching:'دریافت کاندیداها از سرور', binary:'دریافت sing-box', testing:'تست کانفیگ‌ها از اینترنت شما', reporting:'ثبت نتایج در پنل', done:'تست با موفقیت تمام شد', stopped:'تست متوقف شد', failed:'اجرا با خطا مواجه شد'};
-    $('phaseTitle').textContent = (phase === 'done' && st.goal_reached) ? 'هدف تست محقق شد ✅' : (titleLabels[phase] || (running ? 'در حال اجرا…' : 'آماده برای شروع'));
+    const retestMode = st.mode === 'retest';
+    $('phaseTitle').textContent = (phase === 'done' && st.goal_reached && !retestMode) ? 'هدف تست محقق شد ✅' : (titleLabels[phase] || (running ? 'در حال اجرا…' : 'آماده برای شروع'));
     $('statusText').textContent = st.error ? '' : (st.message || (phase === 'idle' ? 'پس از تنظیمات، «شروع تست» را بزنید.' : ''));
     const errBox = $('errorBox');
     if (st.error) { errBox.classList.remove('hidden'); errBox.textContent = 'خطا: ' + st.error; }
@@ -1969,16 +2089,17 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     $('progressCount').textContent = faNum(done) + ' از ' + faNum(total);
     $('progressPct').textContent = faNum(pct) + '٪';
 
-    const goalCount = Number(st.goal_count || 0);
-    const goalHit = Number(st.goal_hit || 0);
+    const goalCount = Number(retestMode ? (st.retest_total || st.goal_count || 0) : (st.goal_count || 0));
+    const goalHit = Number(retestMode ? (st.retest_done || 0) : (st.goal_hit || 0));
     const goalPct = goalCount ? Math.min(100, Math.round(goalHit * 100 / goalCount)) : 0;
-    $('goalLabelText').textContent = st.goal_label || '—';
+    $('goalLabelText').textContent = retestMode ? 'تست مجدد موفق‌های قبلی' : (st.goal_label || '—');
     $('goalCounterText').textContent = faNum(goalHit) + ' از ' + faNum(goalCount);
     $('goalBar').style.width = goalPct + '%';
     $('goalBar').classList.toggle('active', running);
     $('goalPctText').textContent = faNum(goalPct) + '٪';
     $('goalMetaText').textContent = 'تست‌شده در این اجرا: ' + faNum(st.tested_total || st.done || 0)
       + ' • دور: ' + faNum(st.rounds || 0)
+      + (retestMode && st.retest_ok ? (' • سالم: ' + faNum(st.retest_ok)) : '')
       + (st.max_total ? (' • سقف: ' + faNum(st.max_total)) : '');
 
     const net = st.internet || {};
@@ -2297,14 +2418,122 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     }
   }
 
+  function renderPrevious(st){
+    st = st || {};
+    const running = !!st.running;
+    const items = Array.isArray(state.previous) ? state.previous : [];
+    const sig = JSON.stringify(items) + '|' + JSON.stringify(state.previousSummary || {}) + '|'
+      + (state.previousLoading ? '1' : '0') + '|' + (state.previousLoaded ? '1' : '0') + '|'
+      + (state.previousError || '') + '|' + (running ? '1' : '0') + '|'
+      + $('client').value + '|' + $('network').value;
+    if (state._prevSig === sig) return;
+    state._prevSig = sig;
+    $('prevCount').textContent = faNum(items.length);
+    const netSel = $('network');
+    const netLabel = netSel && netSel.options[netSel.selectedIndex] ? netSel.options[netSel.selectedIndex].textContent : '';
+    if (state.previousLoading) $('prevHint').textContent = 'در حال بارگذاری از سرور…';
+    else if (state.previousError) $('prevHint').textContent = 'خطا: ' + state.previousError;
+    else if (!state.previousLoaded) $('prevHint').textContent = 'در حال آماده‌سازی…';
+    else if (!items.length) $('prevHint').textContent = 'هنوز کانفیگ موفقی در این پروفایل ذخیره نشده است.';
+    else $('prevHint').textContent = 'ذخیره‌شده برای ' + ($('client').value.trim() || 'local') + ' • ' + (netLabel || '—');
+    $('btnRetestPrev').disabled = running || !items.length;
+    $('btnLoadPrev').disabled = state.previousLoading;
+    const table = $('prevTable');
+    table.innerHTML = '';
+    const cols = ['وضعیت','عملیات','تگ','پروتکل','سرور','دانلود اسپید','جمینای','گوگل','کشور'];
+    table.appendChild(el('thead', {}, [el('tr', {}, cols.map(t => el('th', {text:t})))]));
+    const body = el('tbody');
+    if (!items.length) {
+      const empty = el('div', {cls:'empty'}, [
+        el('div', {cls:'e-ico', html:ICONS.inbox}),
+        el('div', {cls:'e-title', text: state.previousLoading ? 'در حال بارگذاری…' : 'لیست موفق‌های قبلی خالی است'}),
+        el('div', {cls:'e-desc', text:'پس از تست موفق، کانفیگ‌های سالم اینجا ذخیره می‌شوند و پس از رفرش یا اجرای مجدد هم باقی می‌مانند.'})
+      ]);
+      body.appendChild(el('tr', {}, [el('td', {colspan:'9', style:'border:none;padding:0'}, [empty])]));
+    }
+    for (const r of items) {
+      let stBadge;
+      if (r.connected) stBadge = badge('متصل با اسپید', 'ok', true);
+      else if (r.ok) stBadge = badge('اسپید ناکافی', 'warn', true);
+      else stBadge = badge('ناموفق', 'bad', true);
+      const speedVal = (r.speed_mbps !== null && r.speed_mbps !== undefined) ? Number(r.speed_mbps) : null;
+      const isVariant = r.cf_variant || /-cf-/.test(r.tag || '');
+      const btnCopy = el('button', {type:'button', cls:'row-btn', title:'کپی این کانفیگ'}, [el('span', {cls:'btn-ico', html:ICONS.copy}), el('span', {text:'کپی'})]);
+      const btnQr = el('button', {type:'button', cls:'row-btn', title:'نمایش QR برای اتصال موبایل / v2rayN'}, [el('span', {cls:'btn-ico', html:ICONS.qr}), el('span', {text:'QR'})]);
+      if (!r.tag) { btnCopy.disabled = true; btnQr.disabled = true; }
+      btnCopy.addEventListener('click', (ev) => { ev.stopPropagation(); copySingleConfig(r.tag, btnCopy); });
+      btnQr.addEventListener('click', (ev) => { ev.stopPropagation(); openQrModal(r.tag); });
+      body.appendChild(el('tr', {}, [
+        el('td', {}, [stBadge, r.fast ? badge('FAST', 'warn', false) : null,
+          isVariant ? badge('IP تمیز', 'info', false) : null]),
+        el('td', {}, [el('div', {cls:'row-actions'}, [btnCopy, btnQr])]),
+        el('td', {}, [el('span', {cls:'mono', text:esc(r.tag || '')})]),
+        el('td', {}, [badge(esc(r.scheme || '?'), 'info', false)]),
+        el('td', {}, [el('span', {cls:'mono', text:esc((r.server || '') + (r.port ? ':' + r.port : ''))})]),
+        el('td', {text: speedVal !== null ? (speedVal.toFixed(2) + ' Mbps') : '—'}),
+        el('td', {}, [yesNo(r.gemini_ok)]),
+        el('td', {}, [yesNo(r.google_ok)]),
+        el('td', {}, [r.country ? badge(esc(r.country), 'violet', false) : el('span', {cls:'dim', text:'—'})])
+      ]));
+    }
+    table.appendChild(body);
+  }
+
   function render(){
     const st = state.data || {};
     updateRuntime(st.runtime || {});
     renderUpdate(st);
     renderRun(st);
     renderSummary(st);
+    renderPrevious(st);
     renderExports(st);
     renderResults(st);
+  }
+
+  async function loadPrevious(manual){
+    if (state.previousLoading) return;
+    state.previousLoading = true;
+    state._prevSig = '';
+    renderPrevious(state.data || {});
+    try {
+      const server = $('server').value.trim();
+      let token = $('token').value.trim();
+      const password = $('password').value;
+      const client = $('client').value.trim();
+      const network = $('network').value;
+      if (!/^https?:\/\//i.test(server) || !client || !network) {
+        state.previous = []; state.previousSummary = {}; state.previousLoaded = true;
+        state.previousError = '';
+        return;
+      }
+      if (!token && !password) {
+        await autoFetchToken(false);
+        token = $('token').value.trim();
+      }
+      if (!token && !password) {
+        state.previous = []; state.previousSummary = {}; state.previousLoaded = true;
+        state.previousError = '';
+        return;
+      }
+      const qs = new URLSearchParams({server: server, token: token, client: client, network: network});
+      const res = await fetch('/api/previous?' + qs.toString(), {cache:'no-store'});
+      let data = {};
+      try { data = await res.json(); } catch (e) { /* non-json */ }
+      if (!res.ok || !data.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      state.previous = Array.isArray(data.results) ? data.results : [];
+      state.previousSummary = data.summary || {};
+      state.previousLoaded = true;
+      state.previousError = '';
+      if (manual) toast('لیست موفق‌های قبلی بارگذاری شد (' + faNum(state.previous.length) + ' کانفیگ).', 'ok');
+    } catch (e) {
+      state.previousLoaded = true;
+      state.previousError = (e && e.message) || 'خطا در بارگذاری';
+      if (manual) toast('بارگذاری موفق‌های قبلی ناموفق بود: ' + state.previousError, 'bad');
+    } finally {
+      state.previousLoading = false;
+      state._prevSig = '';
+      renderPrevious(state.data || {});
+    }
   }
 
   async function poll(){
@@ -2312,9 +2541,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       const res = await fetch('/api/state', {cache:'no-store'});
       if (res.ok) {
         const st = await res.json();
-        if (st.running && !state.data.running) state.startedAt = Date.now();
+        const wasRunning = !!(state.data && state.data.running);
+        if (st.running && !wasRunning) state.startedAt = Date.now();
         state.data = st;
         render();
+        if (wasRunning && !st.running) loadPrevious(false);
       }
     } catch (e) { /* local server down */ }
   }
@@ -2509,7 +2740,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     }
   }
 
-  async function startTest(){
+  async function startTest(options){
+    options = options || {};
+    const retest = !!options.retest;
     const errBox = $('errorBox');
     errBox.classList.add('hidden');
     const server = $('server').value.trim();
@@ -2528,7 +2761,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       toast(!network ? 'لطفاً شبکه / اپراتور فعلی را انتخاب کنید.' : 'آدرس پنل باید با http:// یا https:// شروع شود.', 'bad');
       return;
     }
-    if (!Number.isFinite(goalCount) || goalCount < 1 || !Number.isFinite(maxTotal) || maxTotal < goalCount) {
+    if (!retest && (!Number.isFinite(goalCount) || goalCount < 1 || !Number.isFinite(maxTotal) || maxTotal < goalCount)) {
       $('goal_count').focus();
       $('goal_count').scrollIntoView({behavior:'smooth', block:'center'});
       toast('تعداد هدف و سقف کل تست را درست وارد کنید (سقف باید حداقل به اندازهٔ تعداد هدف باشد).', 'bad');
@@ -2550,6 +2783,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       auto_token: true,
       client: $('client').value.trim(), network: network,
       goal: $('goal').value, goal_count: $('goal_count').value, max_total: $('max_total').value,
+      retest_previous: retest,
       limit: $('limit').value, offset: $('offset').value, concurrency: $('concurrency').value,
       min_speed: $('min_speed').value, fast_mbps: $('fast_mbps').value, timeout: $('timeout').value,
       speed_bytes: $('speed_bytes').value, speed_timeout: $('speed_timeout').value
@@ -2564,7 +2798,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       state.filter = 'all'; state.search = ''; state.sort = 'default';
       $('searchInput').value = ''; $('sortSelect').value = 'default';
       document.querySelectorAll('#filterChips .filter-chip').forEach(x => x.classList.toggle('active', x.dataset.filter === 'all'));
-      toast('تست شروع شد؛ نتایج به‌صورت زنده نمایش داده می‌شوند.', 'ok');
+      toast(retest ? 'تست مجدد موفق‌های قبلی شروع شد؛ نتایج به‌صورت زنده نمایش داده می‌شوند.' : 'تست شروع شد؛ نتایج به‌صورت زنده نمایش داده می‌شوند.', 'ok');
       poll();
     } catch (e) {
       toast('خطا در ارتباط با سرور محلی: ' + e.message, 'bad');
@@ -2574,7 +2808,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   }
 
   function setupEvents(){
-    $('btnStart').addEventListener('click', startTest);
+    $('btnStart').addEventListener('click', () => startTest());
+    $('btnLoadPrev').addEventListener('click', () => loadPrevious(true));
+    $('btnRetestPrev').addEventListener('click', () => startTest({retest:true}));
     $('btnStop').addEventListener('click', async () => {
       $('btnStop').disabled = true;
       try {
@@ -2659,7 +2895,13 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       $('quitText').textContent = 'سرور محلی متوقف شد. می‌توانید این تب مرورگر را ببندید و برای اجرای دوباره، فایل اجرایی را باز کنید.';
       $('quitActions').innerHTML = '';
     });
-    $('network').addEventListener('change', () => markInvalid($('network'), !$('network').value));
+    $('network').addEventListener('change', () => {
+      markInvalid($('network'), !$('network').value);
+      if (!(state.data && state.data.running)) loadPrevious(false);
+    });
+    $('client').addEventListener('change', () => {
+      if (!(state.data && state.data.running)) loadPrevious(false);
+    });
     $('token').addEventListener('input', () => { autoTokenServer = ''; markInvalid($('token'), false); });
     $('password').addEventListener('input', () => markInvalid($('token'), false));
     $('server').addEventListener('change', () => {
@@ -2702,7 +2944,10 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   setupPresets();
   setupResultsTools();
   setupEvents();
-  loadSavedSettings().then(() => { autoFetchToken(false); });
+  loadSavedSettings().then(async () => {
+    await autoFetchToken(false);
+    await loadPrevious(false);
+  });
   render();
   poll();
   setInterval(poll, 700);
@@ -2916,6 +3161,58 @@ class LocalHandler(BaseHTTPRequestHandler):
             runtime = getattr(self.server, "runtime_info", {}) or {}
             data_dir = runtime.get("data_dir") or local_probe.default_data_dir()
             return self._send_json(200, {"ok": True, "settings": load_saved_settings(data_dir)})
+        if parsed.path == "/api/previous":
+            qs = urllib.parse.parse_qs(parsed.query)
+            server = str((qs.get("server") or [""])[0] or "").strip().rstrip("/")
+            token = str((qs.get("token") or [""])[0] or "").strip()
+            client = str((qs.get("client") or [""])[0] or "").strip()[:64]
+            network = str((qs.get("network") or [""])[0] or "").strip()
+            with STATE.lock:
+                creds = dict(STATE.creds)
+                params = dict(STATE.params)
+            if not server:
+                server = str(creds.get("server") or params.get("server") or "").strip().rstrip("/")
+            if not token:
+                token = str(creds.get("token") or "")
+            if not client:
+                client = str(params.get("client") or "")
+            if not network:
+                network = str(params.get("network") or "")
+            if not server or not _is_secure_update_url(server):
+                return self._send_json(400, {"ok": False, "error": "آدرس پنل معتبر نیست"})
+            if not client or not network:
+                return self._send_json(200, {
+                    "ok": True, "results": [], "summary": {}, "needs_profile": True,
+                    "client": client, "network": network})
+            same_server = creds.get("server") == server
+            user = str(creds.get("user") or "admin") if same_server else "admin"
+            password = str(creds.get("password") or "") if same_server else ""
+            if not token and not password:
+                return self._send_json(400, {"ok": False,
+                                             "error": "کد دسترسی تست در دسترس نیست؛ اتصال را بررسی کنید"})
+            query = "/api/local/results?only=success&client=%s&network=%s" % (
+                urllib.parse.quote(client), urllib.parse.quote(network))
+            try:
+                res = local_probe.api_request(
+                    server, query, user=user, password=password, token=token, timeout=60)
+            except Exception as exc:               # noqa: BLE001
+                return self._send_json(502, {"ok": False,
+                                             "error": "دریافت موفق‌های قبلی ناموفق بود: %s" % str(exc)[:180]})
+            if not STATE.running:
+                with STATE.lock:
+                    STATE.creds = {"server": server, "token": token,
+                                   "user": user, "password": password}
+                    merged = dict(STATE.params)
+                    merged.update({"server": server, "client": client, "network": network})
+                    STATE.params = merged
+            return self._send_json(200, {
+                "ok": True,
+                "results": res.get("results") or [],
+                "summary": res.get("summary") or {},
+                "profile": res.get("profile", ""),
+                "client": client,
+                "network": network,
+            })
         if parsed.path in ("/api/link", "/api/qr"):
             qs = urllib.parse.parse_qs(parsed.query)
             tag = str((qs.get("tag") or [""])[0] or "").strip()
@@ -2923,7 +3220,7 @@ class LocalHandler(BaseHTTPRequestHandler):
                 creds = dict(STATE.creds)
                 params = dict(STATE.params)
             if not creds.get("server"):
-                return self._send_json(400, {"ok": False, "error": "ابتدا تست را شروع کنید"})
+                return self._send_json(400, {"ok": False, "error": "ابتدا تست را شروع کنید یا موفق‌های قبلی را بارگذاری کنید"})
             if not tag:
                 return self._send_json(400, {"ok": False, "error": "تگ کانفیگ مشخص نیست"})
             try:

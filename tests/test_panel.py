@@ -736,3 +736,114 @@ def test_panel_auth_failure_throttle(panel_env):
         assert blocked.status_code == 429
         assert "Retry-After" in blocked.headers
         assert client.get("/api/status", headers=_auth()).status_code == 429
+
+
+def test_local_saved_success_list_only_filter_and_raw_not_exposed(panel_env):
+    _, base, *_ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "prev-user", "network": "wifi", "results": [
+                {"tag": "vless-2", "ok": True, "connected": True, "fast": True,
+                 "speed_mbps": 4.5, "google_ok": True, "gemini_ok": True},
+                {"tag": "ss-1", "ok": True, "connected": False, "fast": False,
+                 "speed_mbps": 0.1, "google_ok": False, "gemini_ok": False},
+                {"tag": "ghost-fail", "ok": False, "connected": False, "error": "timeout"},
+            ]}))
+        view = client.get("/api/local/results?client=prev-user&network=wifi&only=success",
+                          headers=_auth()).json()
+        assert view["ok"] is True and view["only"] == "success"
+        assert view["filtered"] == 2
+        assert sorted(r["tag"] for r in view["results"]) == ["ss-1", "vless-2"]
+        assert view["summary"]["tested"] == 3 and view["summary"]["ok"] == 2
+        assert all("raw" not in r for r in view["results"])
+        failed = client.get("/api/local/results?client=prev-user&network=wifi&only=failed",
+                            headers=_auth()).json()
+        assert [r["tag"] for r in failed["results"]] == ["ghost-fail"]
+        conn = client.get("/api/local/results?client=prev-user&network=wifi&only=connected",
+                          headers=_auth()).json()
+        assert [r["tag"] for r in conn["results"]] == ["vless-2"]
+        bad = client.get("/api/local/results?client=prev-user&network=wifi&only=nope",
+                         headers=_auth())
+        assert bad.status_code == 400
+
+
+def test_local_success_raw_survives_source_change_and_retest_prunes_dead(panel_env):
+    controller, base, _, store, _ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    vless_raw = "vless://u@1.2.3.4:443?security=tls&sni=a.com&type=ws#extra"
+    with httpx.Client(base_url=base) as client:
+        first = client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "retest-user", "network": "wifi", "results": [
+                {"tag": "vless-2", "ok": True, "connected": True, "fast": True,
+                 "speed_mbps": 5.0, "google_ok": True, "gemini_ok": True},
+                {"tag": "ss-1", "ok": True, "connected": False, "fast": False,
+                 "speed_mbps": 0.1, "google_ok": False, "gemini_ok": False},
+            ]})).json()
+        profile = first["profile"]
+        stored = store.local_results(profile=profile)
+        assert stored["vless-2"]["raw"] == vless_raw
+        assert stored["ss-1"]["raw"].startswith("ss://")
+
+        # Subscription update drops vless-2 from the gathered candidates.
+        store.save_candidates([])
+
+        # Stored raw link keeps exports/copy working after the source dropped it,
+        # and preserves raw when a successful retest is recorded.
+        exp = client.get("/api/local/export?format=plain&category=connected"
+                         "&client=retest-user&network=wifi", headers=_auth()).json()
+        assert exp["count"] == 1 and vless_raw in exp["content"]
+        link = client.get("/api/local/link?tag=vless-2", headers=_auth())
+        assert link.status_code == 200 and link.json()["raw"] == vless_raw
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "retest-user", "network": "wifi",
+            "results": [{"tag": "vless-2", "ok": True, "connected": True,
+                         "fast": True, "speed_mbps": 6.0, "google_ok": True,
+                         "gemini_ok": True}]}))
+        assert store.local_results(profile=profile)["vless-2"]["raw"] == vless_raw
+
+        success = client.get("/api/local/results?client=retest-user&network=wifi&only=success",
+                             headers=_auth()).json()["results"]
+        before = max(float(r["tested_epoch"]) for r in success) + 0.001
+        batch = client.get(
+            "/api/local/retest_candidates?client=retest-user&network=wifi"
+            "&before=%.3f&limit=1" % before, headers=_auth()).json()
+        assert batch["ok"] is True
+        assert batch["total_success"] == 2 and batch["total"] == 2
+        assert len(batch["candidates"]) == 1
+        cand = batch["candidates"][0]
+        assert isinstance(cand["profile"], dict) and cand["raw"]
+        first_tag = cand["tag"]
+
+        # Re-test batch 1: mark it dead. It must drop out of the success list.
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "retest-user", "network": "wifi",
+            "results": [{"tag": first_tag, "ok": False, "connected": False,
+                         "error": "timeout"}]}))
+        # Same cutoff returns the remaining old success only.
+        batch2 = client.get(
+            "/api/local/retest_candidates?client=retest-user&network=wifi"
+            "&before=%.3f&limit=10" % before, headers=_auth()).json()
+        assert [c["tag"] for c in batch2["candidates"]] and len(batch2["candidates"]) == 1
+        second_tag = batch2["candidates"][0]["tag"]
+        assert second_tag != first_tag
+        # Re-test remaining one: stays healthy.
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "retest-user", "network": "wifi",
+            "results": [{"tag": second_tag, "ok": True, "connected": True,
+                         "fast": True, "speed_mbps": 7.0, "google_ok": True,
+                         "gemini_ok": True}]}))
+        batch3 = client.get(
+            "/api/local/retest_candidates?client=retest-user&network=wifi"
+            "&before=%.3f&limit=10" % before, headers=_auth()).json()
+        assert batch3["candidates"] == []
+        remaining = client.get("/api/local/results?client=retest-user&network=wifi&only=success",
+                               headers=_auth()).json()
+        assert [r["tag"] for r in remaining["results"]] == [second_tag]
+        assert remaining["summary"]["connected"] == 1
+        exp2 = client.get("/api/local/export?format=plain&category=connected"
+                          "&client=retest-user&network=wifi", headers=_auth()).json()
+        assert exp2["count"] == 1
+        bad_before = client.get("/api/local/retest_candidates?client=retest-user"
+                                "&network=wifi&before=abc", headers=_auth())
+        assert bad_before.status_code == 400

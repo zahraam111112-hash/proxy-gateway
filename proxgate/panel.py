@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import collections
+import copy
 import hashlib
 import hmac
 import json
@@ -534,6 +535,107 @@ class PanelController:
             "candidates": batch,
         }
 
+    def local_retest_candidates(self, client: str | None = None,
+                                network: str | None = None,
+                                profile: str | None = None,
+                                before: str | float | None = None,
+                                limit: int = 50, offset: int = 0) -> dict:
+        """Return previously successful local configs for a re-test run.
+
+        Only entries with ``tested_epoch`` older than ``before`` are returned,
+        oldest first. Recording results updates ``tested_epoch``, so fetching
+        again with the same ``before`` naturally returns the next batch until
+        every previous success has been re-tested (healthy ones stay, failed
+        ones drop out of the success list/exports).
+        """
+        settings = self._settings()
+        test_url = str(settings.get("test_url") or "https://www.gstatic.com/generate_204")
+        before_val: float | None = None
+        if before is not None and str(before).strip() != "":
+            try:
+                before_val = float(before)
+            except (TypeError, ValueError):
+                raise ValueError("before must be a number") from None
+        chosen, chosen_row = self._resolve_local_profile(profile, client, network)
+        stored = self.store.local_results(profile=chosen) if chosen else {}
+        entries, _ = self._candidate_entries()
+        raw_by_tag = self._local_raw_by_tag(entries)
+        for tag, stored_entry in stored.items():
+            if isinstance(stored_entry, dict) and stored_entry.get("raw"):
+                raw_by_tag.setdefault(tag, str(stored_entry["raw"]))
+        success_entries = [
+            (tag, entry) for tag, entry in stored.items()
+            if isinstance(entry, dict) and entry.get("ok")
+        ]
+        total_success = len(success_entries)
+        eligible: list[tuple[str, dict, str, dict]] = []
+        skipped_no_raw = 0
+        skipped_xray = 0
+        for tag, entry in success_entries:
+            try:
+                tested_epoch = float(entry.get("tested_epoch") or 0)
+            except (TypeError, ValueError):
+                tested_epoch = 0.0
+            if before_val is not None and tested_epoch >= before_val:
+                continue
+            raw = raw_by_tag.get(tag)
+            if not raw:
+                skipped_no_raw += 1
+                continue
+            info = self._cached_link_info(raw)
+            skip = info.get("skip")
+            if skip == "xray":
+                skipped_xray += 1
+                continue
+            if skip:
+                continue
+            eligible.append((tag, entry, raw, info))
+        eligible.sort(key=lambda item: (
+            float(item[1].get("tested_epoch") or 0), item[0]))
+        offset = max(0, int(offset))
+        limit = max(1, min(500, int(limit)))
+        batch = eligible[offset:offset + limit]
+        candidates: list[dict] = []
+        for tag, entry, raw, info in batch:
+            candidates.append({
+                "tag": tag,
+                "scheme": info["scheme"],
+                "server": info["server"],
+                "port": info["port"],
+                "transport": info["transport"],
+                "tls": bool(info["tls"]),
+                "in_server_pool": False,
+                "server_latency_ms": None,
+                "profile": copy.deepcopy(info["profile"]),
+                "raw": info.get("raw") or raw,
+                "sni": info.get("sni") or "",
+                "host": info.get("host") or "",
+                "cf_fronted": bool(info.get("cf_fronted")),
+                "cf_variant": bool(entry.get("cf_variant")),
+                "variant_of": str(entry.get("variant_of") or ""),
+                "clean_ip": str(entry.get("clean_ip") or ""),
+            })
+        device = chosen_row.get("client") if chosen_row else (client or "")
+        net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
+        return {
+            "ok": True,
+            "test_url": test_url,
+            "client": device or chosen,
+            "network": net or "unknown",
+            "network_label": networks.network_label(net),
+            "profile": chosen,
+            "total_success": total_success,
+            "total": len(eligible),
+            "offset": offset,
+            "limit": len(candidates),
+            "before": before_val,
+            "skipped_no_raw": skipped_no_raw,
+            "skipped_xray": skipped_xray,
+            "cf_ips": self.store.cf_ips()[:6],
+            "clean_ip_variants": 0,
+            "candidates": candidates,
+        }
+
     def local_record_results(self, payload) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("body must be an object")
@@ -544,10 +646,31 @@ class PanelController:
             raise ValueError("results must be a list")
         if len(items) > 1000:
             raise ValueError("too many results in one request (max 1000)")
+        # Resolve raw share links so successful local configs keep their raw
+        # link for later copy/QR/retest even after subscriptions move on.
+        try:
+            entries, _meta = self._candidate_entries()
+            raw_by_tag = self._local_raw_by_tag(entries)
+        except Exception:                          # noqa: BLE001
+            raw_by_tag = {}
+        try:
+            existing_stored = self.store.local_results(
+                client=client, network=network, strict=True)
+        except Exception:                          # noqa: BLE001
+            existing_stored = {}
+        for tag, existing in (existing_stored or {}).items():
+            if isinstance(existing, dict) and existing.get("raw"):
+                raw_by_tag.setdefault(tag, str(existing["raw"]))
         clean: list[dict] = []
         for item in items:
             if not isinstance(item, dict) or not str(item.get("tag") or "").strip():
                 continue
+            tag = str(item["tag"]).strip()
+            if item.get("ok") and not item.get("raw"):
+                raw = raw_by_tag.get(tag)
+                if raw:
+                    item = dict(item)
+                    item["raw"] = raw
             entry = {
                 "tag": str(item["tag"]).strip()[:80],
                 "ok": bool(item.get("ok")),
@@ -581,6 +704,9 @@ class PanelController:
                 "sni_error": str(item.get("sni_error") or "")[:160],
                 "sni_ip": item.get("sni_ip"),
             }
+            raw_link = str(item.get("raw") or "").strip()
+            if entry.get("ok") and raw_link:
+                entry["raw"] = raw_link[:8192]
             clean.append(entry)
         summary = self.store.record_local_results(client, clean, network)
         logger.info("panel stored %d local-probe results from %s/%s (%d working)",
@@ -613,7 +739,11 @@ class PanelController:
 
     def local_results_view(self, client: str | None = None,
                            network: str | None = None,
-                           profile: str | None = None) -> dict:
+                           profile: str | None = None,
+                           only: str | None = None) -> dict:
+        only_key = str(only or "").strip().lower()
+        if only_key not in ("", "success", "ok", "connected", "failed"):
+            raise ValueError("only must be success, connected or failed")
         last_local_run = self.store.last_local_run()
         clients = self.store.local_clients()
         chosen, chosen_row = self._resolve_local_profile(profile, client, network)
@@ -621,7 +751,9 @@ class PanelController:
         items = []
         for entry in stored.values():
             if isinstance(entry, dict):
-                items.append(_enrich_location(entry))
+                public = _enrich_location(entry)
+                public.pop("raw", None)          # never expose raw links here
+                items.append(public)
         items.sort(key=lambda r: (
             not _local_base_connected(r),
             -(float(r["speed_mbps"]) if r.get("speed_mbps") is not None else -1.0),
@@ -652,6 +784,12 @@ class PanelController:
             "regions": dict(sorted(region_counts.items(), key=lambda kv: -kv[1])),
             "countries": dict(sorted(country_counts.items(), key=lambda kv: -kv[1])),
         }
+        if only_key in ("success", "ok"):
+            items = [r for r in items if r.get("ok")]
+        elif only_key == "connected":
+            items = [r for r in items if _local_base_connected(r)]
+        elif only_key == "failed":
+            items = [r for r in items if not r.get("ok")]
         last_run = last_local_run
         if chosen_row:
             last_run = chosen_row.get("last_run") or last_run
@@ -666,6 +804,8 @@ class PanelController:
             "clients": clients,
             "last_run": last_run,
             "summary": summary,
+            "only": only_key,
+            "filtered": len(items),
             "results": items,
         }
 
@@ -703,6 +843,8 @@ class PanelController:
         raw_by_tag = self._local_raw_by_tag(entries)
         raw = raw_by_tag.get(tag)
         if not raw:
+            raw = self.store.local_result_raw(tag)
+        if not raw:
             raise LookupError("config not found")
         info = self._cached_link_info(raw)
         return {"ok": True, "tag": tag, "raw": raw,
@@ -732,6 +874,11 @@ class PanelController:
         stored = self.store.local_results(profile=chosen) if chosen else {}
         entries, _ = self._candidate_entries()
         raw_by_tag = self._local_raw_by_tag(entries)
+        for tag, stored_entry in stored.items():
+            if isinstance(stored_entry, dict):
+                stored_raw = stored_entry.get("raw")
+                if stored_raw and tag not in raw_by_tag:
+                    raw_by_tag[tag] = str(stored_raw)
 
         def matches(entry: dict) -> bool:
             if not isinstance(entry, dict):
@@ -1287,8 +1434,22 @@ class PanelHandler(BaseHTTPRequestHandler):
                 client = (qs.get("client") or [None])[0]
                 network = (qs.get("network") or [None])[0]
                 profile = (qs.get("profile") or [None])[0]
+                only = (qs.get("only") or [None])[0]
                 return self._send_json(200, controller.local_results_view(
-                    client, network, profile))
+                    client, network, profile, only))
+            if parsed.path == "/api/local/retest_candidates":
+                qs = parse_qs(parsed.query)
+                client = (qs.get("client") or [None])[0]
+                network = (qs.get("network") or [None])[0]
+                profile = (qs.get("profile") or [None])[0]
+                before = (qs.get("before") or [None])[0]
+                try:
+                    limit = int((qs.get("limit") or ["50"])[0])
+                    offset = int((qs.get("offset") or ["0"])[0])
+                except ValueError:
+                    raise ValueError("limit and offset must be integers") from None
+                return self._send_json(200, controller.local_retest_candidates(
+                    client, network, profile, before, limit, offset))
             if parsed.path == "/api/local/export":
                 qs = parse_qs(parsed.query)
                 fmt = (qs.get("format") or ["base64"])[0]

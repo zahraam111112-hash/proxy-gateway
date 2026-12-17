@@ -713,3 +713,154 @@ def test_local_link_and_qr_endpoints_and_copy_qr_page_controls(monkeypatch):
         local_gui.STATE.update(creds=old_creds, params=old_params)
         server.shutdown()
         server.server_close()
+
+
+def test_parse_start_request_retest_previous_flag():
+    params, _ = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "tok", "network": "wifi",
+        "retest_previous": True})
+    assert params["retest_previous"] is True
+    params2, _ = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "tok", "network": "wifi"})
+    assert params2["retest_previous"] is False
+
+
+def test_run_job_retests_previous_successful_configs_and_reports_removed(monkeypatch):
+    from proxgate import local_probe
+    local_gui.STOP_EVENT.clear()
+    calls = {"candidates": [], "reports": []}
+
+    def fake_api(server, path, **kwargs):
+        if path.startswith("/api/local/results?only=success"):
+            return {"ok": True, "results": [
+                {"tag": "old-a", "ok": True, "tested_epoch": 100.0},
+                {"tag": "old-b", "ok": True, "tested_epoch": 90.0},
+            ], "summary": {"tested": 2, "ok": 2}}
+        if path.startswith("/api/local/retest_candidates"):
+            calls["candidates"].append(path)
+            if len(calls["candidates"]) == 1:
+                return {"ok": True, "total_success": 2, "total": 2,
+                        "test_url": "https://x/204", "cf_ips": [],
+                        "candidates": [{"tag": "old-a", "profile": {}},
+                                       {"tag": "old-b", "profile": {}}]}
+            return {"ok": True, "total_success": 2, "total": 0, "cf_ips": [],
+                    "candidates": []}
+        if path == "/api/local/results":
+            calls["reports"].append(kwargs.get("body"))
+            return {"last_run": {"tested": 2, "ok": 1}}
+        raise AssertionError(path)
+
+    def fake_probe(candidates, **kwargs):
+        res = [
+            {"tag": "old-a", "ok": True, "connected": True, "fast": True},
+            {"tag": "old-b", "ok": False, "connected": False},
+        ]
+        cb = kwargs["progress_cb"]
+        for i, item in enumerate(res):
+            cb(item, i + 1, len(res))
+        return res
+
+    monkeypatch.setattr(local_probe, "check_local_internet", lambda **kw: _ok_internet(**kw))
+    monkeypatch.setattr(local_probe, "api_request", fake_api)
+    monkeypatch.setattr(local_probe, "download_binary", lambda *a, **k: "fake")
+    monkeypatch.setattr(local_probe, "probe_candidates", fake_probe)
+    params, creds = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "tok", "network": "wifi",
+        "retest_previous": True, "limit": 2, "max_total": 10})
+    try:
+        local_gui.run_job(params, creds)
+        snap = local_gui.STATE.snapshot()
+    finally:
+        local_gui.STATE.update(running=False)
+    assert snap["phase"] == "done" and snap["mode"] == "retest"
+    assert snap["retest_total"] == 2 and snap["retest_done"] == 2
+    assert snap["retest_ok"] == 1
+    assert snap["tested_total"] == 2
+    assert "2 کانفیگ تست شد" in snap["message"]
+    assert "1 سالم ماند" in snap["message"]
+    assert "1 ناموفق" in snap["message"]
+    assert len(calls["candidates"]) == 2
+    assert "before=100.001" in calls["candidates"][0]
+    assert len(calls["reports"]) == 1
+    assert len(calls["reports"][0]["results"]) == 2
+
+
+def test_run_job_retest_without_previous_success_is_clean_noop(monkeypatch):
+    from proxgate import local_probe
+    local_gui.STOP_EVENT.clear()
+    fetched = []
+
+    def fake_api(server, path, **kwargs):
+        if path.startswith("/api/local/results?only=success"):
+            return {"ok": True, "results": [], "summary": {}}
+        fetched.append(path)
+        raise AssertionError(path)
+
+    monkeypatch.setattr(local_probe, "check_local_internet", lambda **kw: _ok_internet(**kw))
+    monkeypatch.setattr(local_probe, "api_request", fake_api)
+    params, creds = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "tok", "network": "wifi",
+        "retest_previous": True})
+    try:
+        local_gui.run_job(params, creds)
+        snap = local_gui.STATE.snapshot()
+    finally:
+        local_gui.STATE.update(running=False)
+    assert snap["phase"] == "done" and snap["mode"] == "retest"
+    assert "کانفیگ موفق قبلی" in snap["message"]
+    assert fetched == []
+
+
+def test_local_previous_endpoint_loads_saved_success_and_enables_copy(monkeypatch):
+    from proxgate import local_probe
+    server = local_gui.LocalServer(
+        ("127.0.0.1", 0), local_gui.LocalHandler,
+        default_server="https://example.test/proxgate", default_client="tester")
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % port
+    old_creds = dict(local_gui.STATE.creds)
+    old_params = dict(local_gui.STATE.params)
+    seen = []
+
+    def fake_api(server_url, path, **kwargs):
+        seen.append((server_url, path, kwargs.get("token")))
+        if path.startswith("/api/local/results?only=success"):
+            return {"ok": True, "profile": "tester::wifi",
+                    "summary": {"tested": 2, "ok": 1, "connected": 1},
+                    "results": [{"tag": "old-a", "ok": True, "connected": True,
+                                 "speed_mbps": 5.0, "tested_epoch": 100.0}]}
+        if path.startswith("/api/local/link"):
+            return {"ok": True, "tag": "old-a", "raw": "vless://old-a@1.2.3.4:443#a"}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(local_probe, "api_request", fake_api)
+    try:
+        local_gui.STATE.update(creds={}, params={})
+        with httpx.Client(base_url=base) as client:
+            page = client.get("/").text
+            for needle in ("previousCard", "btnRetestPrev", "btnLoadPrev",
+                           "renderPrevious", "loadPrevious", "retest_previous"):
+                assert needle in page
+            need_profile = client.get(
+                "/api/previous?server=https://example.test/proxgate&token=tok&network=wifi")
+            assert need_profile.status_code == 200 and need_profile.json()["needs_profile"] is True
+            bad_server = client.get("/api/previous?server=http://example.test/x&token=t&client=c&network=wifi")
+            assert bad_server.status_code == 400
+            res = client.get("/api/previous?server=https://example.test/proxgate&token=tok&client=tester&network=wifi")
+            assert res.status_code == 200
+            data = res.json()
+            assert data["ok"] is True and len(data["results"]) == 1
+            assert data["results"][0]["tag"] == "old-a"
+            assert seen[0][1].endswith("only=success&client=tester&network=wifi")
+            # loading previous results also sets local creds so copy/QR work before a new run
+            link = client.get("/api/link?tag=old-a")
+            assert link.status_code == 200 and link.json()["raw"].startswith("vless://old-a@")
+            blocked = client.get("/api/previous?server=https://example.test/proxgate",
+                                 headers={"Host": "evil.example"})
+            assert blocked.status_code == 403
+    finally:
+        local_gui.STATE.update(creds=old_creds, params=old_params)
+        server.shutdown()
+        server.server_close()
