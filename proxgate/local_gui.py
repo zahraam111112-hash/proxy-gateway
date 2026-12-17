@@ -704,6 +704,49 @@ class State:
 STATE = State()
 STOP_EVENT = threading.Event()
 GEMINI_LOCK = threading.Lock()
+
+# Telegram MTProto proxy mode (independent of the VPN/sing-box test runner).
+PROXY_LOCK = threading.RLock()
+PROXY_STOP_EVENT = threading.Event()
+PROXY_STATE = {
+    "running": False,
+    "phase": "idle",
+    "message": "آماده",
+    "error": "",
+    "total": 0,
+    "done": 0,
+    "ok": 0,
+    "tls_ok": 0,
+    "results": [],
+    "params": {},
+    "last_run": None,
+}
+_PROXY_TOKEN_LOCK = threading.Lock()
+_PROXY_TOKEN_CACHE: dict[str, tuple[float, str]] = {}
+_PROXY_TOKEN_TTL_S = 300.0
+
+def proxy_snapshot() -> dict:
+    with PROXY_LOCK:
+        results = list(PROXY_STATE.get("results") or [])
+        results.sort(key=lambda r: (
+            not bool(r.get("ok")),
+            not (r.get("tls_ok") is True),
+            float(r["latency_ms"]) if r.get("latency_ms") is not None else 1e9,
+            str(r.get("server") or ""),
+        ))
+        return {
+            "running": bool(PROXY_STATE.get("running")),
+            "phase": PROXY_STATE.get("phase") or "idle",
+            "message": PROXY_STATE.get("message") or "آماده",
+            "error": PROXY_STATE.get("error") or "",
+            "total": int(PROXY_STATE.get("total") or 0),
+            "done": int(PROXY_STATE.get("done") or 0),
+            "ok": int(PROXY_STATE.get("ok") or 0),
+            "tls_ok": int(PROXY_STATE.get("tls_ok") or 0),
+            "results": results[:500],
+            "params": dict(PROXY_STATE.get("params") or {}),
+            "last_run": PROXY_STATE.get("last_run"),
+        }
 GEMINI_INFO = {"browser": False, "logged_in": False, "checking": False, "message": ""}
 
 
@@ -1198,6 +1241,155 @@ def make_qr_svg(data: str, box_size: int = 8, border: int = 4) -> bytes:
     return svg.encode("utf-8")
 
 
+def parse_proxy_start_request(body: dict) -> tuple[dict, dict]:
+    """Validate a local proxy-test request (server/client/network/limits)."""
+    if not isinstance(body, dict):
+        raise ValueError("body must be an object")
+    server = str(body.get("server") or DEFAULT_SERVER).strip().rstrip("/")
+    if not server:
+        raise ValueError("آدرس پنل را وارد کنید")
+    if not _is_secure_update_url(server):
+        raise ValueError("آدرس پنل باید معتبر و https باشد (http فقط برای لوکال‌هاست مجاز است)")
+    network_raw = str(body.get("network") or "").strip()
+    if not network_raw:
+        raise ValueError("شبکه/اپراتور فعلی را وارد کنید (وای‌فای / ایرانسل / همراه اول / سایر)")
+    params = {
+        "server": server,
+        "client": str(body.get("client") or "local").strip()[:64] or "local",
+        "network": local_probe.normalize_network(network_raw),
+        "limit": _clamp_int(body.get("limit", 100), "limit", 1, 500, 100),
+        "offset": _clamp_int(body.get("offset", 0), "offset", 0, 100000, 0),
+        "concurrency": _clamp_int(body.get("concurrency", 8), "concurrency", 1, 32, 8),
+        "timeout_s": _clamp_float(body.get("timeout", 2.5), "timeout", 0.5, 30.0, 2.5),
+        "tls_probe": bool(body.get("tls_probe", True)),
+        "force": bool(body.get("force")),
+    }
+    auth = {"server": server, "token": str(body.get("token") or "").strip(),
+            "user": str(body.get("user") or "admin").strip()[:64],
+            "password": str(body.get("password") or "")}
+    return params, auth
+
+def _public_proxy_token(server: str) -> str:
+    now = time.time()
+    with _PROXY_TOKEN_LOCK:
+        cached = _PROXY_TOKEN_CACHE.get(server)
+        if cached and now - cached[0] < _PROXY_TOKEN_TTL_S:
+            return cached[1]
+    token = fetch_public_probe_token(server)
+    with _PROXY_TOKEN_LOCK:
+        _PROXY_TOKEN_CACHE[server] = (time.time(), token)
+    return token
+
+def _resolve_proxy_auth(server: str, auth: dict | None = None) -> dict:
+    """Token/basic-auth for the panel's /api/local/proxies/* endpoints."""
+    server = str(server or "").strip().rstrip("/")
+    if not server or not _is_secure_update_url(server):
+        raise ValueError("آدرس پنل معتبر نیست")
+    out = dict(auth or {})
+    out["server"] = server
+    out["user"] = str(out.get("user") or "admin").strip()[:64] or "admin"
+    out["password"] = str(out.get("password") or "")
+    out["token"] = str(out.get("token") or "").strip()
+    if not out["token"] and not out["password"]:
+        with STATE.lock:
+            creds = dict(STATE.creds)
+        if creds.get("server") == server and creds.get("token"):
+            out["token"] = str(creds.get("token") or "")
+            out["user"] = str(creds.get("user") or "admin")
+            out["password"] = str(creds.get("password") or "")
+        elif creds.get("server") == server and creds.get("password"):
+            out["password"] = str(creds.get("password") or "")
+            out["user"] = str(creds.get("user") or "admin")
+        else:
+            out["token"] = _public_proxy_token(server)
+    return out
+
+def _proxy_api(auth: dict, path: str, *, method: str = "GET",
+               body: dict | None = None, timeout: float = 60.0) -> dict:
+    return local_probe.api_request(
+        auth["server"], path, user=auth.get("user") or "admin",
+        password=auth.get("password") or "", token=auth.get("token") or "",
+        method=method, body=body, timeout=timeout)
+
+def run_proxy_job(params: dict, auth: dict) -> None:
+    """Fetch local proxy candidates, probe TCP/FakeTLS, post per-profile results."""
+    client = params["client"]
+    network = params["network"]
+    results: list[dict] = []
+    try:
+        with PROXY_LOCK:
+            PROXY_STATE.update({
+                "running": True, "phase": "fetching",
+                "message": "دریافت کاندیداهای پراکسی از سرور…", "error": "",
+                "total": 0, "done": 0, "ok": 0, "tls_ok": 0,
+                "results": [], "last_run": None, "params": dict(params),
+            })
+        qs = urllib.parse.urlencode({
+            "limit": params["limit"], "offset": params["offset"],
+            "client": client, "network": network,
+            "force": "1" if params.get("force") else "0",
+        })
+        fetched = _proxy_api(auth, "/api/local/proxies/candidates?" + qs, timeout=60)
+        candidates = fetched.get("candidates") if isinstance(fetched, dict) else []
+        if not isinstance(candidates, list):
+            candidates = []
+        with PROXY_LOCK:
+            PROXY_STATE.update({
+                "phase": "testing", "total": len(candidates), "done": 0,
+                "message": ("تست TCP/FakeTLS %d پراکسی از این شبکه…" % len(candidates))
+                if candidates else "پراکسی جدیدی برای تست نبود؛ همه تازه تست شده‌اند یا منقضی نیستند.",
+            })
+
+        def on_progress(item: dict, done: int, total: int) -> None:
+            with PROXY_LOCK:
+                if item.get("ok"):
+                    PROXY_STATE["ok"] = int(PROXY_STATE.get("ok") or 0) + 1
+                if item.get("tls_ok") is True:
+                    PROXY_STATE["tls_ok"] = int(PROXY_STATE.get("tls_ok") or 0) + 1
+                PROXY_STATE["done"] = done
+                PROXY_STATE["total"] = total
+
+        if candidates:
+            results = local_probe.probe_proxy_candidates(
+                candidates, concurrency=params["concurrency"],
+                timeout_s=params["timeout_s"], tls_probe=params["tls_probe"],
+                progress_cb=on_progress, stop_event=PROXY_STOP_EVENT)
+        stopped = PROXY_STOP_EVENT.is_set()
+        ok_count = sum(1 for r in results if r.get("ok"))
+        tls_count = sum(1 for r in results if r.get("tls_ok") is True)
+        posted: dict = {}
+        if results:
+            with PROXY_LOCK:
+                PROXY_STATE.update({
+                    "phase": "reporting",
+                    "message": "ثبت %d نتیجه در پنل…" % len(results),
+                })
+            posted = _proxy_api(auth, "/api/local/proxies/results", method="POST",
+                                body={"client": client, "network": network,
+                                      "results": results}, timeout=60)
+        if stopped:
+            message = "تست متوقف شد؛ %d نتیجهٔ انجام‌شده ثبت شد." % len(results)
+        elif not candidates:
+            message = "پراکسی جدیدی برای تست نبود؛ همه تازه تست شده‌اند یا منقضی نیستند."
+        else:
+            message = "%d پراکسی تست شد: %d سالم، %d با FakeTLS سالم." % (
+                len(results), ok_count, tls_count)
+        with PROXY_LOCK:
+            PROXY_STATE.update({
+                "running": False, "phase": "done", "message": message,
+                "error": "", "total": len(candidates), "done": len(results),
+                "ok": ok_count, "tls_ok": tls_count, "results": results,
+                "last_run": (posted.get("last_run") if isinstance(posted, dict) else None)
+                or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
+    except Exception as exc:                 # noqa: BLE001
+        with PROXY_LOCK:
+            PROXY_STATE.update({
+                "running": False, "phase": "error",
+                "message": "تست پراکسی ناموفق بود",
+                "error": str(exc)[:240], "results": results,
+            })
+
 def _local_export(creds: dict, params: dict, category: str, fmt: str,
                   region: str | None = None) -> dict:
     client = urllib.parse.quote(str(params.get("client") or ""))
@@ -1600,6 +1792,33 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   .brand p{font-size:11px}
   .card-head .hint{width:100%; margin-inline-start:0}
 }
+/* mode switch + telegram MTProto proxy search */
+.mode-bar{display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:0 0 16px; padding:10px 14px; border-radius:16px; border:1px solid var(--line); background:rgba(12,20,30,.78); box-shadow:var(--shadow)}
+.mode-switch{display:flex; gap:4px; padding:4px; border-radius:999px; background:rgba(8,14,22,.78); border:1px solid var(--line)}
+.mode-switch button{border:0; background:transparent; color:var(--muted); border-radius:999px; min-height:34px; padding:6px 13px; font-size:12px; box-shadow:none}
+.mode-switch button:hover:not(:disabled){background:rgba(45,212,191,.08); color:var(--text); transform:none; border:0}
+.mode-switch button.active{background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#03222b; box-shadow:0 6px 16px rgba(45,212,191,.25)}
+.mode-hint{font-size:11.5px; color:var(--dim)}
+.px-stats{display:grid; grid-template-columns:repeat(auto-fit,minmax(128px,1fr)); gap:10px; margin-bottom:12px}
+.px-stat{padding:10px 12px; border:1px solid var(--line); border-radius:12px; background:rgba(8,14,22,.45)}
+.px-stat span{display:block; font-size:11px; color:var(--muted)}
+.px-stat b{display:block; font-size:20px; margin-top:3px; letter-spacing:-.3px}
+.px-table{min-width:1020px}
+.px-table td{vertical-align:top; padding:9px 8px; white-space:normal}
+.px-table th{white-space:nowrap}
+.px-endpoint{font-family:var(--mono); direction:ltr; text-align:left; font-size:11.5px; word-break:break-all}
+.px-sub{display:block; color:var(--dim); font-size:10.5px; margin-top:2px; line-height:1.6; font-weight:400}
+.px-actions{display:flex; gap:5px; flex-wrap:wrap}
+.px-actions button{min-height:29px; padding:4px 8px; font-size:11px; border-radius:8px}
+.px-badges{display:flex; gap:4px; flex-wrap:wrap; margin-top:3px}
+.px-chk{display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); min-height:34px; cursor:pointer}
+.px-chk input{accent-color:var(--accent); width:15px; height:15px}
+@media(max-width:760px){
+  .mode-bar{padding:9px 10px}
+  .mode-switch{width:100%}
+  .mode-switch button{flex:1; padding:7px 8px; font-size:11.5px}
+}
+
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation:none!important; transition:none!important; scroll-behavior:auto!important}
 }
@@ -1641,6 +1860,15 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     </div>
   </section>
 
+  <div class="mode-bar">
+    <div class="mode-switch" id="modeSwitch" role="tablist" aria-label="انتخاب نوع جستجو">
+      <button type="button" data-mode="vpn" class="active" role="tab" aria-selected="true">🔐 جستجوی VPN / کانفیگ‌ها</button>
+      <button type="button" data-mode="proxy" role="tab" aria-selected="false">✈️ جستجوی پراکسی تلگرام</button>
+    </div>
+    <span class="mode-hint" id="modeHint">کانفیگ‌های Xray/V2Ray • تست واقعی از این شبکه</span>
+  </div>
+
+  <div id="vpnMode">
   <div class="layout">
     <div class="stack">
       <section class="card" id="setupCard">
@@ -1885,6 +2113,110 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     </div>
   </section>
 
+  </div>
+
+  <div id="proxyMode" class="hidden">
+    <section class="card">
+      <div class="card-head">
+        <div class="ico">✈️</div>
+        <h2>جستجوی پراکسی تلگرام (MTProto)</h2>
+        <span class="hint">لیست از منابع عمومی • تست TCP و FakeTLS از این شبکه</span>
+      </div>
+      <div class="section-label">مشخصات این تست</div>
+      <div class="form-grid">
+        <label class="field span2">
+          <span>آدرس سرور <small class="opt">Panel URL</small></span>
+          <input type="text" id="pxServer" dir="ltr" value="__DEFAULT_SERVER__" placeholder="https://your-panel.example/proxgate" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">
+          <span>نام این سیستم <small class="opt">client</small></span>
+          <input type="text" id="pxClient" dir="ltr" value="__DEFAULT_CLIENT__" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="field">
+          <span>شبکه / اپراتور فعلی <small class="opt">برای ثبت نتیجهٔ محلی</small></span>
+          <select id="pxNetwork">
+            <option value="">— انتخاب کنید —</option>
+            <option value="wifi">وای‌فای (WiFi)</option>
+            <option value="irancell">ایرانسل</option>
+            <option value="mci">همراه اول (MCI)</option>
+            <option value="other">سایر</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>تعداد در هر دور <small class="opt">limit</small></span>
+          <input type="number" id="pxLimit" min="1" max="500" value="100" inputmode="numeric">
+        </label>
+        <label class="field">
+          <span>تست هم‌زمان <small class="opt">concurrency</small></span>
+          <input type="number" id="pxConcurrency" min="1" max="32" value="8" inputmode="numeric">
+        </label>
+        <label class="field">
+          <span>تایم‌اوت <small class="opt">ثانیه</small></span>
+          <input type="number" id="pxTimeout" min="0.5" max="30" step="0.5" value="2.5" inputmode="decimal">
+        </label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button type="button" id="btnPxTest" class="primary">شروع تست پراکسی‌ها</button>
+        <button type="button" id="btnPxStop" class="danger" disabled>توقف</button>
+        <label class="px-chk" title="حتی پراکسی‌هایی که به‌تازگی سالم تست شده‌اند دوباره تست شوند"><input type="checkbox" id="pxForce"> تست مجدد سالم‌های اخیر</label>
+      </div>
+      <div id="pxStatus" class="phase-msg" style="margin-top:8px">برای شروع، «شروع تست پراکسی‌ها» را بزنید.</div>
+      <div class="progress-track"><div class="progress-bar" id="pxProgressBar"></div></div>
+      <div class="progress-meta"><span id="pxProgressCount">۰ از ۰</span><span id="pxProgressPct">۰٪</span></div>
+    </section>
+
+    <section class="card" style="margin-top:16px">
+      <div class="card-head">
+        <div class="ico">📡</div>
+        <h2>لیست پراکسی‌ها <span class="badge muted" id="pxTotalBadge" style="margin-inline-start:4px">۰</span></h2>
+        <span class="hint" id="pxRefreshHint">—</span>
+      </div>
+      <div class="px-stats" id="pxStats"></div>
+      <div class="row" style="margin-bottom:10px">
+        <div class="search-wrap" style="flex:1; max-width:320px">
+          <span class="s-ico">⌕</span>
+          <input type="text" id="pxSearch" placeholder="جستجو در آدرس، کشور، منبع یا شناسه…" autocomplete="off">
+        </div>
+        <select id="pxStatusFilter" aria-label="فیلتر وضعیت" style="width:auto; max-width:190px">
+          <option value="all">همه</option>
+          <option value="local_ok">سالم در تست لوکال</option>
+          <option value="local_tested">تست‌شده لوکال</option>
+          <option value="local_untested">تست‌نشده لوکال</option>
+          <option value="healthy">TCP سالم (سرور)</option>
+          <option value="tls">FakeTLS سالم</option>
+          <option value="verified">تأییدشدهٔ منبع</option>
+        </select>
+        <select id="pxTypeFilter" aria-label="نوع Secret" style="width:auto; max-width:170px">
+          <option value="">همهٔ انواع</option>
+          <option value="fake_tls">FakeTLS</option>
+          <option value="secure">Secure</option>
+          <option value="plain">Plain</option>
+        </select>
+        <select id="pxSort" aria-label="مرتب‌سازی" style="width:auto; max-width:190px">
+          <option value="local_latency">کمترین پینگ لوکال</option>
+          <option value="latency">کمترین پینگ سرور</option>
+          <option value="verified">منبع تأییدشده</option>
+          <option value="country">کشور</option>
+        </select>
+        <button type="button" class="small" id="btnPxReload">بارگذاری مجدد لیست</button>
+      </div>
+      <div class="row" style="margin-bottom:10px">
+        <button type="button" class="primary small" id="btnPxCopyLocal">کپی سالم‌های لوکال</button>
+        <button type="button" class="small" id="btnPxDownloadLocal">دانلود سالم‌های لوکال</button>
+        <button type="button" class="small" id="btnPxCopyHealthy">کپی TCP سالم‌های سرور</button>
+        <span class="dim" style="font-size:11px">خروجی: خطی، لینک‌های <span dir="ltr">tg://proxy</span></span>
+      </div>
+      <div class="tablewrap" id="pxTableWrap" style="max-height:620px">
+        <table id="pxTable" class="px-table"></table>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <span class="dim" id="pxPageInfo" style="font-size:11px"></span>
+        <span class="spacer"></span>
+        <button type="button" class="small hidden" id="btnPxMore">نمایش بیشتر</button>
+      </div>
+    </section>
+  </div>
+
   <footer class="footer">
     <span>ProxGate Local — ساخته‌شده برای تست واقعی از شبکهٔ ایران</span>
     <span class="footer-actions">
@@ -1930,7 +2262,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 (function(){
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const state = {data:{running:false, phase:'idle', results:[], summary:{}}, filter:'all', search:'', sort:'default', startedAt:0, updateDismissedVersion:'', pendingCheck:false, previous:[], previousSummary:{}, previousLoaded:false, previousLoading:false, previousError:'', _prevSig:''};
+  const state = {data:{running:false, phase:'idle', results:[], summary:{}}, filter:'all', search:'', sort:'default', startedAt:0, updateDismissedVersion:'', pendingCheck:false, previous:[], previousSummary:{}, previousLoaded:false, previousLoading:false, previousError:'', _prevSig:'', mode:'vpn', px:null, pxLoading:false, pxError:'', pxReq:0, pxLastPoll:0, pxRunning:false, pxLimit:200, pxTimer:null, pxSearchTimer:null};
   const esc = (v) => String(v === null || v === undefined ? '' : v);
   const faNum = (n) => { try { return Number(n || 0).toLocaleString('fa-IR'); } catch(e) { return String(n || 0); } };
 
@@ -2546,6 +2878,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         state.data = st;
         render();
         if (wasRunning && !st.running) loadPrevious(false);
+        if (state.mode === 'proxy') pollProxyState();
       }
     } catch (e) { /* local server down */ }
   }
@@ -2807,6 +3140,373 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     }
   }
 
+  // ---- Telegram MTProto proxy search mode ----
+  function pxBaseParams(){
+    return {
+      server: $('pxServer').value.trim(),
+      client: $('pxClient').value.trim() || 'local',
+      network: $('pxNetwork').value
+    };
+  }
+
+  function syncProxyInputsFromMain(){
+    if ($('pxServer')) $('pxServer').value = $('server').value;
+    if ($('pxClient')) $('pxClient').value = $('client').value;
+    if ($('pxNetwork')) $('pxNetwork').value = $('network').value;
+  }
+
+  function switchMode(mode, silent){
+    const target = mode === 'proxy' ? 'proxy' : 'vpn';
+    state.mode = target;
+    const isProxy = target === 'proxy';
+    document.body.classList.toggle('proxy-mode', isProxy);
+    $('vpnMode').classList.toggle('hidden', isProxy);
+    $('proxyMode').classList.toggle('hidden', !isProxy);
+    document.querySelectorAll('#modeSwitch button').forEach((b) => {
+      const active = b.dataset.mode === target;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    $('modeHint').textContent = isProxy
+      ? 'پراکسی‌های MTProto تلگرام • تست TCP و FakeTLS از این شبکه'
+      : 'کانفیگ‌های Xray/V2Ray • تست واقعی از این شبکه';
+    if (isProxy) {
+      if (!silent) {
+        state.pxLastPoll = 0;
+        loadProxyCatalog(false);
+        pollProxyState(true);
+      }
+    } else if (!silent) {
+      loadPrevious(false);
+    }
+  }
+
+  function proxyRow(it){
+    const server = String(it.server || '');
+    const port = Number(it.port || 0);
+    const secretType = String(it.secret_type || 'plain');
+    const typeLabel = secretType === 'fake_tls' ? 'FakeTLS'
+      : (secretType === 'secure' ? 'Secure' : (secretType === 'plain' ? 'Plain' : secretType));
+    const typeClass = secretType === 'fake_tls' ? 'info'
+      : (secretType === 'secure' ? 'violet' : 'muted');
+    const endpoint = el('td', {}, [
+      el('div', {cls:'px-endpoint', text: server + ':' + port}),
+      it.sni ? el('span', {cls:'px-sub px-endpoint', text:'SNI: ' + it.sni}) : null,
+      it.tier ? el('span', {cls:'px-sub', text:'Tier: ' + it.tier}) : null
+    ]);
+    const typeCell = el('td', {}, [
+      badge(typeLabel, typeClass, false),
+      it.source_verified ? el('div', {cls:'px-badges'}, [badge('تأیید منبع', 'ok', true)]) : null
+    ]);
+    const place = el('td', {}, [
+      el('div', {text: (it.country || '—') + (it.region ? ' • ' + it.region : '')}),
+      it.asn_org ? el('span', {cls:'px-sub', text:String(it.asn_org)}) : (it.asn ? el('span', {cls:'px-sub', text:'AS' + it.asn}) : null),
+      (Array.isArray(it.source_names) && it.source_names.length)
+        ? el('span', {cls:'px-sub', text: it.source_names.join('، ')}) : null
+    ]);
+    const st = it.server_test || null;
+    const serverCell = el('td', {}, st ? [
+      st.ok ? badge('TCP سالم: ' + fmtMs(st.latency_ms), 'ok', true) : badge('غیرقابل‌دسترس', 'bad', true),
+      st.tls_ok === true ? el('div', {cls:'px-badges'}, [badge('FakeTLS سالم: ' + fmtMs(st.tls_latency_ms), 'ok', true)]) : null,
+      st.tls_ok === false ? el('div', {cls:'px-badges'}, [badge('FakeTLS ناموفق', 'bad', true)]) : null
+    ] : [badge('تست نشده', 'muted', false)]);
+    const loc = it.local || null;
+    const localCell = el('td', {}, loc ? [
+      loc.ok ? badge('سالم: ' + fmtMs(loc.latency_ms), 'ok', true) : badge('ناموفق', 'bad', true),
+      loc.tls_ok === true ? el('div', {cls:'px-badges'}, [badge('FakeTLS سالم: ' + fmtMs(loc.tls_latency_ms), 'ok', true)]) : null,
+      loc.tls_ok === false ? el('div', {cls:'px-badges'}, [badge('FakeTLS ناموفق', 'bad', true)]) : null,
+      (loc.error && !loc.ok) ? el('span', {cls:'px-sub', text:String(loc.error).slice(0, 90)}) : null
+    ] : [badge('تست نشده', 'muted', false)]);
+    const link = String(it.link || '');
+    const tme = String(it.tme_link || '');
+    const actions = el('div', {cls:'px-actions'}, [
+      el('button', {type:'button', cls:'small', text:'کپی tg', onclick: async () => {
+        if (!link) return;
+        const ok = await copyText(link);
+        toast(ok ? ('لینک کپی شد: ' + server + ':' + port) : 'کپی ناموفق بود', ok ? 'ok' : 'bad');
+      }}),
+      el('button', {type:'button', cls:'small', text:'باز کردن', onclick: () => {
+        if (!/^https:\/\/t\.me\/proxy\?/i.test(tme)) { toast('لینک معتبر تلگرام موجود نیست', 'bad'); return; }
+        window.open(tme, '_blank', 'noopener');
+      }})
+    ]);
+    return el('tr', {}, [endpoint, typeCell, place, serverCell, localCell, el('td', {}, [actions])]);
+  }
+
+  function renderProxyCatalog(){
+    const data = state.px || {summary:{}, items:[], total:0, filtered:0, profile_clients:[], refreshing:false};
+    const sum = data.summary || {};
+    const stats = $('pxStats');
+    stats.innerHTML = '';
+    [
+      ['کل پراکسی‌ها', sum.total || data.total || 0],
+      ['TCP سالم (سرور)', sum.reachable || 0],
+      ['FakeTLS سالم', sum.tls_ok || 0],
+      ['تأییدشدهٔ منبع', sum.source_verified || 0],
+      ['سالم در تست لوکال', sum.local_ok || 0],
+      ['تست‌شده لوکال', sum.local_tested || 0]
+    ].forEach(([label, value]) => {
+      stats.appendChild(el('div', {cls:'px-stat'}, [
+        el('span', {text:label}), el('b', {text:faNum(value)})
+      ]));
+    });
+    $('pxTotalBadge').textContent = faNum(data.total || 0);
+    if (data.refreshing) {
+      $('pxRefreshHint').textContent = 'در حال به‌روزرسانی لیست سرور…';
+    } else if (data.last_refresh) {
+      $('pxRefreshHint').textContent = 'آخرین به‌روزرسانی سرور: ' + data.last_refresh
+        + (data.profile ? (' • پروفایل: ' + data.profile) : '');
+    } else {
+      const st = data.state || {};
+      $('pxRefreshHint').textContent = st.last_error
+        ? ('خطا در رفرش سرور: ' + st.last_error) : 'لیست سرور هنوز رفرش نشده';
+    }
+    const table = $('pxTable');
+    table.innerHTML = '';
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    ['پراکسی', 'نوع', 'کشور / منبع', 'تست سرور', 'تست لوکال', 'عملیات']
+      .forEach((t) => hr.appendChild(el('th', {text:t})));
+    thead.appendChild(hr);
+    table.appendChild(thead);
+    const tbody = document.createElement('tbody');
+    const items = Array.isArray(data.items) ? data.items : [];
+    $('pxPageInfo').textContent = items.length
+      ? ('نمایش ' + faNum(items.length) + ' از ' + faNum(data.filtered || items.length) + ' نتیجه')
+      : '';
+    if (state.pxLoading && !items.length) {
+      tbody.appendChild(el('tr', {}, [el('td', {cls:'dim', colspan:'6', text:'در حال بارگذاری لیست پراکسی‌ها…'})]));
+    } else if (state.pxError && !items.length) {
+      tbody.appendChild(el('tr', {}, [el('td', {cls:'dim', colspan:'6', text:'خطا: ' + state.pxError})]));
+    } else if (!items.length) {
+      tbody.appendChild(el('tr', {}, [el('td', {cls:'dim', colspan:'6', text:'پراکسی‌ای با این فیلترها پیدا نشد.'})]));
+    } else {
+      items.forEach((it) => tbody.appendChild(proxyRow(it)));
+    }
+    table.appendChild(tbody);
+    $('btnPxMore').classList.toggle('hidden', items.length >= (data.filtered || items.length));
+  }
+
+  async function loadProxyCatalog(manual){
+    const base = pxBaseParams();
+    if (!/^https?:\/\//i.test(base.server)) {
+      if (manual) toast('آدرس پنل معتبر نیست.', 'bad');
+      return;
+    }
+    if (!base.network) {
+      state.pxLoading = false;
+      if (!state.px || manual) {
+        state.pxError = 'برای بارگذاری لیست، شبکه / اپراتور فعلی را انتخاب کنید.';
+        renderProxyCatalog();
+      }
+      if (manual) toast('شبکه / اپراتور فعلی را انتخاب کنید.', 'warn');
+      return;
+    }
+    const reqId = ++state.pxReq;
+    const qs = new URLSearchParams({
+      server: base.server, client: base.client, network: base.network,
+      q: $('pxSearch').value.trim(), status: $('pxStatusFilter').value,
+      type: $('pxTypeFilter').value, sort: $('pxSort').value,
+      limit: String(state.pxLimit), offset: '0'
+    });
+    state.pxLoading = true;
+    state.pxError = '';
+    if (!state.px) renderProxyCatalog();
+    try {
+      const res = await fetch('/api/proxy/catalog?' + qs.toString(), {cache:'no-store'});
+      let data = {};
+      try { data = await res.json(); } catch (e) { /* non-json */ }
+      if (reqId !== state.pxReq) return;
+      if (!res.ok || !data.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      state.px = data;
+      state.pxLoading = false;
+      state.pxError = '';
+      renderProxyCatalog();
+      if (manual) toast('لیست پراکسی‌ها بارگذاری شد (' + faNum(data.total || 0) + ' پراکسی).', 'ok');
+      clearTimeout(state.pxTimer);
+      if (data.refreshing) {
+        state.pxTimer = setTimeout(() => loadProxyCatalog(false), 4000);
+      }
+    } catch (e) {
+      if (reqId !== state.pxReq) return;
+      state.pxLoading = false;
+      state.pxError = (e && e.message) || 'خطا در دریافت لیست';
+      renderProxyCatalog();
+      if (manual) toast('بارگذاری لیست پراکسی‌ها ناموفق بود: ' + state.pxError, 'bad');
+    }
+  }
+
+  async function pollProxyState(force){
+    if (state.mode !== 'proxy') return;
+    const now = Date.now();
+    if (!force && now - state.pxLastPoll < 650) return;
+    state.pxLastPoll = now;
+    try {
+      const res = await fetch('/api/proxy/state', {cache:'no-store'});
+      if (!res.ok) return;
+      const st = await res.json();
+      if (!st.ok) return;
+      const wasRunning = !!state.pxRunning;
+      state.pxRunning = !!st.running;
+      $('btnPxTest').disabled = !!st.running;
+      $('btnPxStop').disabled = !st.running;
+      const total = Number(st.total || 0), done = Number(st.done || 0);
+      const pct = total > 0 ? Math.min(100, Math.round(done * 100 / total)) : (st.running ? 4 : 0);
+      $('pxProgressBar').style.width = pct + '%';
+      $('pxProgressBar').classList.toggle('active', !!st.running);
+      $('pxProgressCount').textContent = faNum(done) + ' از ' + faNum(total);
+      $('pxProgressPct').textContent = faNum(pct) + '٪';
+      const baseMsg = st.message || 'آماده';
+      $('pxStatus').textContent = st.error ? (baseMsg + ' — ' + st.error) : baseMsg;
+      if (wasRunning && !st.running) {
+        if (st.phase === 'done' && !st.error) {
+          toast(baseMsg, (st.ok || 0) > 0 ? 'ok' : 'warn');
+          await loadProxyCatalog(false);
+          state.pxLastPoll = Date.now();
+        } else if (st.error) {
+          toast('تست پراکسی‌ها ناموفق بود: ' + st.error, 'bad');
+        }
+      }
+    } catch (e) { /* local server busy */ }
+  }
+
+  async function startProxyTest(){
+    const base = pxBaseParams();
+    if (!/^https?:\/\//i.test(base.server)) {
+      toast('آدرس پنل معتبر نیست.', 'bad');
+      $('pxServer').focus();
+      return;
+    }
+    if (!base.network) {
+      toast('شبکه / اپراتور فعلی را انتخاب کنید.', 'bad');
+      $('pxNetwork').focus();
+      return;
+    }
+    const payload = Object.assign({}, base, {
+      limit: $('pxLimit').value, offset: 0, concurrency: $('pxConcurrency').value,
+      timeout: $('pxTimeout').value, tls_probe: true, force: $('pxForce').checked
+    });
+    $('btnPxTest').disabled = true;
+    try {
+      const res = await fetch('/api/proxy/start', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)
+      });
+      let data = {};
+      try { data = await res.json(); } catch (e) { /* non-json */ }
+      if (!res.ok || !data.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      state.pxRunning = true;
+      $('btnPxStop').disabled = false;
+      $('pxStatus').textContent = 'در حال شروع تست پراکسی‌ها…';
+      toast('تست پراکسی‌ها شروع شد؛ پس از پایان، نتایج ثبت و لیست به‌روز می‌شود.', 'ok');
+      state.pxLastPoll = 0;
+      pollProxyState(true);
+    } catch (e) {
+      $('btnPxTest').disabled = false;
+      toast('خطا در شروع تست پراکسی: ' + ((e && e.message) || 'نامشخص'), 'bad');
+    }
+  }
+
+  async function stopProxyTest(){
+    $('btnPxStop').disabled = true;
+    try {
+      const res = await fetch('/api/proxy/stop', {
+        method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'
+      });
+      let data = {};
+      try { data = await res.json(); } catch (e) { /* non-json */ }
+      if (res.ok && data.ok) toast('درخواست توقف تست پراکسی ارسال شد.', 'warn');
+    } catch (e) {
+      toast('خطا در توقف: ' + e.message, 'bad');
+    }
+  }
+
+  async function proxyExport(scope, download){
+    const base = pxBaseParams();
+    if (!/^https?:\/\//i.test(base.server)) { toast('آدرس پنل معتبر نیست.', 'bad'); return; }
+    const qs = new URLSearchParams({server: base.server, format: 'tg', scope: scope});
+    if (base.client) qs.set('client', base.client);
+    if (base.network) qs.set('network', base.network);
+    try {
+      const res = await fetch('/api/proxy/export?' + qs.toString(), {cache:'no-store'});
+      let data = {};
+      try { data = await res.json(); } catch (e) { /* non-json */ }
+      if (!res.ok || !data.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      const content = String(data.content || '');
+      if (!content.trim()) {
+        toast(scope === 'local_ok'
+          ? 'هنوز پراکسی سالمی در تست لوکال این پروفایل ثبت نشده است.'
+          : 'پراکسی سالمی در لیست سرور پیدا نشد.', 'warn');
+        return;
+      }
+      if (download) {
+        const blob = new Blob([content + '\n'], {type: 'text/plain;charset=utf-8'});
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'proxgate-' + scope + '-proxies.txt';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        toast('فایل خروجی پراکسی‌ها دانلود شد (' + faNum(data.count || 0) + ' لینک).', 'ok');
+      } else {
+        const ok = await copyText(content);
+        toast(ok ? ('کپی شد (' + faNum(data.count || 0) + ' لینک).') : 'کپی ناموفق بود', ok ? 'ok' : 'bad');
+      }
+    } catch (e) {
+      toast('خروجی پراکسی‌ها ناموفق بود: ' + ((e && e.message) || 'نامشخص'), 'bad');
+    }
+  }
+
+  function setupProxyEvents(){
+    document.querySelectorAll('#modeSwitch button').forEach((b) => {
+      b.addEventListener('click', () => switchMode(b.dataset.mode));
+    });
+    $('btnPxReload').addEventListener('click', () => {
+      state.pxLimit = 200;
+      loadProxyCatalog(true);
+    });
+    $('btnPxTest').addEventListener('click', startProxyTest);
+    $('btnPxStop').addEventListener('click', stopProxyTest);
+    $('btnPxCopyLocal').addEventListener('click', () => proxyExport('local_ok', false));
+    $('btnPxDownloadLocal').addEventListener('click', () => proxyExport('local_ok', true));
+    $('btnPxCopyHealthy').addEventListener('click', () => proxyExport('healthy', false));
+    $('btnPxMore').addEventListener('click', () => {
+      state.pxLimit = Math.min(1000, state.pxLimit + 200);
+      loadProxyCatalog(false);
+    });
+    $('pxSearch').addEventListener('input', () => {
+      clearTimeout(state.pxSearchTimer);
+      state.pxSearchTimer = setTimeout(() => {
+        state.pxLimit = 200;
+        loadProxyCatalog(false);
+      }, 350);
+    });
+    ['pxStatusFilter', 'pxTypeFilter', 'pxSort'].forEach((id) => {
+      $(id).addEventListener('change', () => {
+        state.pxLimit = 200;
+        loadProxyCatalog(false);
+      });
+    });
+    $('pxNetwork').addEventListener('change', () => {
+      state.pxLastPoll = 0;
+      pollProxyState(true);
+      if (state.mode === 'proxy') loadProxyCatalog(false);
+    });
+    [['server', 'pxServer'], ['client', 'pxClient'], ['network', 'pxNetwork']].forEach(([a, b]) => {
+      const fromMain = () => {
+        if ($(a).value !== $(b).value) $(b).value = $(a).value;
+      };
+      const fromProxy = () => {
+        if ($(b).value !== $(a).value) $(a).value = $(b).value;
+      };
+      $(a).addEventListener('input', fromMain);
+      $(a).addEventListener('change', fromMain);
+      $(b).addEventListener('input', fromProxy);
+      $(b).addEventListener('change', fromProxy);
+    });
+  }
+
   function setupEvents(){
     $('btnStart').addEventListener('click', () => startTest());
     $('btnLoadPrev').addEventListener('click', () => loadPrevious(true));
@@ -2936,6 +3636,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
           b.classList.toggle('active', b.dataset.limit === String($('limit').value) && b.dataset.concurrency === String($('concurrency').value) && b.dataset.timeout === String($('timeout').value));
         });
       }
+      syncProxyInputsFromMain();
     } catch (e) { /* ignore */ }
   }
 
@@ -2944,6 +3645,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   setupPresets();
   setupResultsTools();
   setupEvents();
+  setupProxyEvents();
   loadSavedSettings().then(async () => {
     await autoFetchToken(false);
     await loadPrevious(false);
@@ -3290,6 +3992,45 @@ class LocalHandler(BaseHTTPRequestHandler):
             except Exception as exc:               # noqa: BLE001
                 return self._send_json(500, {"ok": False, "error": str(exc)})
             return self._send_download(buffer.getvalue(), "proxgate-local-output.zip", "application/zip")
+        if parsed.path in ("/api/proxy/catalog", "/api/proxy/export"):
+            qs = urllib.parse.parse_qs(parsed.query)
+            def q(name, default=""):
+                return str((qs.get(name) or [default])[0] or default)
+            try:
+                server = q("server") or str(getattr(self.server, "default_server", DEFAULT_SERVER))
+                auth = _resolve_proxy_auth(server, {
+                    "token": q("token"), "user": q("user"), "password": q("password")})
+                if parsed.path == "/api/proxy/catalog":
+                    forwarded = {}
+                    for key in ("q", "kind", "status", "type", "source", "verified",
+                                "sort", "profile", "limit", "offset", "client", "network"):
+                        value = q(key)
+                        if value:
+                            forwarded[key] = value
+                    upstream = "/api/local/proxies/catalog"
+                    if forwarded:
+                        upstream += "?" + urllib.parse.urlencode(forwarded)
+                else:
+                    forwarded = {}
+                    for key in ("format", "scope", "kind", "source", "verified",
+                                "client", "network", "profile"):
+                        value = q(key)
+                        if value:
+                            forwarded[key] = value
+                    forwarded["format"] = forwarded.get("format") or "tg"
+                    forwarded["scope"] = forwarded.get("scope") or "local_ok"
+                    upstream = "/api/local/proxies/export?" + urllib.parse.urlencode(forwarded)
+                data = _proxy_api(auth, upstream, timeout=60)
+                return self._send_json(200, data if isinstance(data, dict) else {"ok": True, "data": data})
+            except ValueError as exc:
+                return self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:           # noqa: BLE001
+                return self._send_json(502, {"ok": False,
+                                             "error": "درخواست پراکسی ناموفق بود: %s" % str(exc)[:200]})
+        if parsed.path == "/api/proxy/state":
+            snap = proxy_snapshot()
+            snap["ok"] = True
+            return self._send_json(200, snap)
         return self._send_json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):                             # noqa: N802
@@ -3364,6 +4105,31 @@ class LocalHandler(BaseHTTPRequestHandler):
             if not ok:
                 return self._send_json(409, {"ok": False, "error": error, "update": update_snapshot()})
             return self._send_json(200, {"ok": True, "update": update_snapshot()})
+        if parsed.path == "/api/proxy/start":
+            with PROXY_LOCK:
+                if PROXY_STATE.get("running"):
+                    return self._send_json(409, {"ok": False, "error": "یک تست پراکسی در حال اجراست"})
+            try:
+                params, auth = parse_proxy_start_request(body)
+                auth = _resolve_proxy_auth(auth["server"], auth)
+            except ValueError as exc:
+                return self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:           # noqa: BLE001
+                return self._send_json(502, {"ok": False,
+                                             "error": "دریافت دسترسی تست ناموفق بود: %s" % str(exc)[:200]})
+            PROXY_STOP_EVENT.clear()
+            with PROXY_LOCK:
+                PROXY_STATE.update({
+                    "running": True, "phase": "starting",
+                    "message": "در حال شروع تست پراکسی‌ها…", "error": "",
+                    "total": 0, "done": 0, "ok": 0, "tls_ok": 0,
+                    "results": [], "params": params, "last_run": None,
+                })
+            threading.Thread(target=run_proxy_job, args=(params, auth), daemon=True).start()
+            return self._send_json(200, {"ok": True})
+        if parsed.path == "/api/proxy/stop":
+            PROXY_STOP_EVENT.set()
+            return self._send_json(200, {"ok": True})
         return self._send_json(404, {"ok": False, "error": "not found"})
 
 

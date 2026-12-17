@@ -32,6 +32,7 @@ import base64
 import concurrent.futures
 import copy
 import getpass
+import ipaddress
 import json
 import os
 import platform
@@ -1412,6 +1413,199 @@ def test_candidate(candidate: dict, *, binary: str, test_url: str,
         _kill_proc(proc)
         shutil.rmtree(tmpdir, ignore_errors=True)
 
+
+# ---------------------------------------------------------------------------
+# Telegram MTProto proxy probing (stdlib only; no sing-box/TDLib needed)
+# ---------------------------------------------------------------------------
+
+_PROXY_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+
+def proxy_target_block_reason(host: str) -> str:
+    """Why a proxy endpoint host is unsafe to dial, or "" when public."""
+    value = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not value:
+        return "empty server address"
+    if value == "localhost" or value == "localhost.localdomain" or value.endswith(_PROXY_LOCAL_SUFFIXES):
+        return "local hostname"
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return ""
+    if not address.is_global or address.is_multicast or address.is_unspecified:
+        return "non-public address"
+    return ""
+
+def _resolve_proxy_target(host: str, port: int) -> tuple[tuple | None, str]:
+    """Resolve host once, rejecting any private/loopback/metadata answer."""
+    reason = proxy_target_block_reason(host)
+    if reason:
+        return None, "blocked target: %s" % reason
+    try:
+        infos = socket.getaddrinfo(host, int(port), 0, socket.SOCK_STREAM)
+    except Exception as exc:                 # noqa: BLE001
+        return None, "resolve %s: %s" % (host, str(exc)[:100])
+    chosen = None
+    for info in infos or ():
+        address = info[4][0]
+        bad = proxy_target_block_reason(address)
+        if bad:
+            return None, "blocked target: %s resolves to %s (%s)" % (host, address, bad)
+        if chosen is None:
+            chosen = info
+    if chosen is None:
+        return None, "resolve %s: no address" % host
+    return chosen, ""
+
+def _open_proxy_socket(info: tuple, timeout_s: float) -> socket.socket:
+    family, socktype, proto, _canonname, sockaddr = info
+    sock = socket.socket(family, socktype, proto)
+    try:
+        sock.settimeout(timeout_s)
+        sock.connect(sockaddr)
+    except Exception:
+        try:
+            sock.close()
+        except Exception:                    # noqa: BLE001
+            pass
+        raise
+    return sock
+
+def _proxy_tls_context() -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+def probe_proxy_endpoint(candidate: dict, *, timeout_s: float = 2.5,
+                         tls_probe: bool = True) -> dict:
+    """TCP connect + optional FakeTLS handshake probe from this network.
+
+    Mirrors the server probe fields so results can be posted to
+    /api/local/proxies/results unchanged. FakeTLS is only checked when the
+    secret is ``ee...`` with a valid embedded SNI domain.
+    """
+    host = str(candidate.get("server") or "").strip()
+    try:
+        port = int(candidate.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    result = {
+        "ok": False,
+        "latency_ms": None,
+        "tls_ok": None,
+        "tls_latency_ms": None,
+        "error": "",
+        "tls_error": "",
+        "at": time.time(),
+    }
+    if not host or not 0 < port < 65536:
+        result["error"] = "bad endpoint"
+        return result
+    info, reason = _resolve_proxy_target(host, port)
+    if reason:
+        result["error"] = reason
+        return result
+
+    started = time.perf_counter()
+    sock = None
+    try:
+        sock = _open_proxy_socket(info, timeout_s)
+        result["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        result["ok"] = True
+    except socket.timeout:
+        result["error"] = "timeout"
+        return result
+    except Exception as exc:                 # noqa: BLE001
+        result["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
+        return result
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:                # noqa: BLE001
+                pass
+
+    sni = str(candidate.get("sni") or "").strip()
+    secret_type = str(candidate.get("secret_type") or "").strip()
+    if tls_probe and secret_type == "fake_tls" and sni:
+        tls_started = time.perf_counter()
+        raw = None
+        tls_sock = None
+        try:
+            raw = _open_proxy_socket(info, timeout_s)
+            tls_sock = _proxy_tls_context().wrap_socket(raw, server_hostname=sni)
+            result["tls_ok"] = True
+            result["tls_latency_ms"] = round(
+                (time.perf_counter() - tls_started) * 1000.0, 1)
+        except socket.timeout:
+            result["tls_ok"] = False
+            result["tls_error"] = "timeout"
+        except Exception as exc:             # noqa: BLE001
+            result["tls_ok"] = False
+            result["tls_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
+        finally:
+            for obj in (tls_sock, raw):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:        # noqa: BLE001
+                        pass
+    return result
+
+def probe_proxy_candidates(candidates: list[dict], *, concurrency: int = 8,
+                           timeout_s: float = 2.5, tls_probe: bool = True,
+                           progress_cb=None, stop_event=None) -> list[dict]:
+    """Probe proxy candidates concurrently from this network.
+
+    Returns result records with the candidate metadata (id/server/kind/...)
+    needed by POST /api/local/proxies/results. A stop event returns the
+    results completed so far.
+    """
+    items = [c for c in (candidates or []) if isinstance(c, dict)]
+    if not items:
+        return []
+    results: list[dict] = []
+    lock = threading.Lock()
+    total = len(items)
+    workers = max(1, min(int(concurrency or 1), total))
+
+    def one(candidate: dict) -> dict:
+        res = probe_proxy_endpoint(candidate, timeout_s=timeout_s, tls_probe=tls_probe)
+        out = {
+            "id": str(candidate.get("id") or ""),
+            "server": candidate.get("server") or "",
+            "kind": candidate.get("kind") or "mtproto",
+            "secret_type": candidate.get("secret_type") or "",
+            "source_verified": bool(candidate.get("source_verified")),
+        }
+        out.update(res)
+        return out
+
+    def wrapped(candidate: dict) -> None:
+        if stop_event is not None and stop_event.is_set():
+            return
+        res = one(candidate)
+        with lock:
+            results.append(res)
+            done = len(results)
+        if progress_cb is not None:
+            try:
+                progress_cb(res, done, total)
+            except Exception:                # noqa: BLE001
+                pass
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = []
+        for candidate in items:
+            if stop_event is not None and stop_event.is_set():
+                break
+            pending.append(pool.submit(wrapped, candidate))
+        for future in pending:
+            try:
+                future.result()
+            except Exception:                # noqa: BLE001
+                pass
+    return results
 
 def probe_candidates(candidates: list[dict], *, binary: str, test_url: str,
                      timeout_s: float, startup_s: float,

@@ -197,6 +197,11 @@ Environment variables:
 
 What it does:
 
+- **Mode bar** — a top switch toggles between **«جستجوی VPN / کانفیگ‌ها»**
+  (the existing config pool/local tests) and **«جستجوی پراکسی تلگرام»**
+  (Telegram MTProto proxy catalog): search, status/kind/secret/source filters,
+  server and local test badges, copy `tg://` or open/copy `t.me`, refresh and
+  healthy-list export (plain `.txt`, `tg://` or `t.me` format).
 - **Overview** — service/core status, pool sizes, listener ports, last cycle
   (active tests / cached / new dead / sources / publish / swap), next refresh
   countdown, source health, server test-memory card (ok / dead / total), local
@@ -237,6 +242,140 @@ the bundled Vazirmatn font and shield logo (`/local-client/fonts/Vazirmatn-Varia
 `/local-client/logo.png`, `/local-client/favicon.ico`, served from the image's
 `/app/assets` copied by the `Dockerfile`; `deploy.sh` ships `assets/` with the
 build context).
+
+## Telegram MTProto proxy search (پراکسی تلگرام)
+
+Alongside VPN/Xray configs the gateway collects, probes and serves free public
+Telegram MTProto proxies. Both the admin panel and ProxGate Local have a top
+segmented switch — **«جستجوی VPN / کانفیگ‌ها» ↔ «جستجوی پراکسی تلگرام»** — so
+the same client can search either mode without mixing VPN and proxy state.
+Proxy refresh runs independently of the fail-closed VPN pool and never touches
+the sing-box/Xray cores.
+
+### Sources wired by default
+
+Curated from active, auto-updated public GitHub feeds (research checked
+2026-12-17; counts move as the feeds update — a live aggregation of these five
+feeds produced about **2,094 unique MTProto links** in 0.6 s, ~1,390 marked
+source-verified, with secret types roughly 990 FakeTLS / 679 plain / 425
+secure):
+
+| source | URL | format | verified flag / notes |
+|---|---|---|---|
+| `0xradikal-verified` | `0xRadikal/Free-Telegram-Proxy` → `verified/proxies.json` | `0xradikal-json` | real relay checks every ~15 min; rich country/ASN/RTT/uptime/tier metadata |
+| `solispirit-verified` | `SoliSpirit/mtproto` → `verified.txt` | text | TDLib-checked list (~12 h) |
+| `tgmtproxy` | `tgmtproxy/telegram-mtproto-proxy-list` → `proxies.txt` | text | hourly alive list (~900) |
+| `argh94-mtproto` | `Argh94/Proxy-List` → `MTProto.txt` | text | hourly list (~340); the repo also publishes other protocols |
+| `dubblebyte` | `dubblebyte/free-mtproto-proxies` → `all_proxies.txt` | text | tested every few hours (~200) |
+
+The scraper/bot repositories reviewed in research (v2ray-scraper,
+AnonProxies, ProxyCollector and similar) were tooling/other-protocol
+references and need runners or credentials; raw MTProto-specific feeds give
+the most direct value and are wired by default. A new feed is one entry in
+`sources.yaml` under `proxy_sources` (or `DEFAULT_PROXY_SOURCES` in
+`proxgate/telegram_proxy.py`), not a code change:
+
+```yaml
+proxy_sources:
+  - name: my-feed
+    url: https://raw.githubusercontent.com/owner/repo/main/proxies.txt
+    format: text            # or 0xradikal-json
+    verified: false
+```
+
+### How it works (design + operation plan)
+
+1. **Collect + normalize** (`proxgate/telegram_proxy.py`): fetch all feeds
+   (16 MB cap each, gzip-aware, stdlib HTTP), parse `tg://proxy?...` and
+   `https://t.me/proxy?...` links, normalize server/port/secret and merge
+   duplicates across feeds by `id = sha1(kind|server|port|secret)[:16]`.
+   `source_names`, `source_verified`, country/ASN/RTT/uptime, etc. are merged
+   and kept on the canonical record. Non-proxy lines and comments are ignored;
+   malformed links are counted per-source instead of failing the refresh.
+2. **Secret classification**: `ee…` = FakeTLS (with extracted SNI domain when
+   valid), `dd…` = secure, other 16-byte hex = plain. The UI shows the type
+   and SNI so users know whether a FakeTLS check applies.
+3. **Server probe** (`refresh_proxies`): TCP connect latency plus, for FakeTLS
+   with a domain, a real TLS handshake using that SNI (`tls_ok` true/false;
+   `null` means not applicable for plain/secure). Runs with bounded
+   concurrency (default 128, 2 s timeout), so ~2–3k links finish in tens of
+   seconds. Only records that carried `server_test.ok` are retained when they
+   disappear from all feeds, for `proxy_retain_healthy_hours` (24 h), then
+   re-probed and dropped if stale.
+4. **Publish + persist**: the supervisor refreshes on boot, every
+   `proxy_refresh_minutes` (60), or immediately via the panel refresh button;
+   the result replaces the catalog in SQLite (`proxies` table) and the state
+   (`proxy_state`) carries per-source reports, totals, timings and last error.
+   Per-device/network local results live in `proxy_local_results` keyed by
+   `profile_key` (e.g. `Laptop::wifi`).
+5. **Local probe** (`local_probe.py` + `local_gui.py`): switching ProxGate
+   Local to «جستجوی پراکسی تلگرام» shows the catalog for the selected
+   client/network. «شروع تست پراکسی‌ها» asks the server for untested/due
+   candidates, probes TCP (+ FakeTLS when applicable) from the laptop's own
+   network with a thread pool (default concurrency 8), posts results to the
+   profile, and refreshes the table. Locally dead links are skipped for that
+   profile, fresh local passes are cached; «تست مجدد سالم‌های اخیر» forces a
+   retest. Exports: **کپی/دانلود سالم‌های لوکال** (`scope=local_ok`) and
+   **کپی TCP سالم‌های سرور** (`scope=healthy`).
+6. **Safety**: every probe target is checked before dialing. Literal private,
+   loopback, link-local/metadata, multicast and local-hostname targets are
+   refused, and hostnames are resolved first so a public-looking name pointing
+   at `127.0.0.1` / `169.254.169.254` is refused too (server and local agent).
+   Feed metadata is rendered with `textContent`, never raw HTML. The
+   `/api/local/*` proxy routes remain token-or-Basic-Auth scoped and cannot
+   change panel settings.
+
+Configuration defaults (validated in `proxgate/__main__.py`):
+
+| key | default | meaning |
+|---|---|---|
+| `proxy_enabled` | `true` | run the periodic proxy catalog refresh loop |
+| `proxy_refresh_minutes` | `60` | catalog refresh interval (1–1440) |
+| `proxy_timeout_s` | `2.0` | per-proxy TCP/TLS timeout for server probes (0.5–30) |
+| `proxy_concurrency` | `128` | concurrent server probes (1–512) |
+| `proxy_tls_probe` | `true` | perform FakeTLS handshake for `ee…` secrets with SNI |
+| `proxy_max_candidates` | `3000` | probe cap per refresh; higher-priority links win |
+| `proxy_retain_healthy_hours` | `24` | keep/re-probe healthy links missing from all feeds |
+
+### Proxy APIs
+
+Admin (Basic Auth):
+
+| method | path | purpose |
+|---|---|---|
+| GET | `/api/proxies` | catalog: `q`, `kind`, `status`, `source`, `verified`, `type` (secret type), `sort` (`latency`, `local_latency`, `server`, `country`, `verified`, `recent`), `client`, `network`, `profile`, `limit`, `offset` |
+| POST | `/api/proxies/refresh` | request an immediate refresh (if this process owns the proxy loop) |
+| GET | `/api/proxies/export` | export lines: `format=tg|tme`, `scope=healthy|all|verified|tls|local_ok|local_tested`, plus same filters/profile |
+
+Local probe token (`X-Probe-Token`) or Basic Auth:
+
+| method | path | purpose |
+|---|---|---|
+| GET | `/api/local/proxies/catalog` | public-token view of the catalog (same filters as admin) |
+| GET | `/api/local/proxies/candidates` | untested/due candidates for this profile (`client`, `network`, `limit` 1–500, `offset`, `force=1`) |
+| POST | `/api/local/proxies/results` | record local probe results for `client`/`network` (max 1000 per request) |
+| GET | `/api/local/proxies/export` | export healthy (`healthy`) or locally working (`local_ok`, `local_tested`) links |
+
+ProxGate Local loopback endpoints (used by its own page): `GET
+/api/proxy/catalog`, `GET /api/proxy/export`, `GET /api/proxy/state`, `POST
+/api/proxy/start`, `POST /api/proxy/stop`. The local app automatically obtains
+the public probe token from `<panel>/local-client/config.json` (cached 5 min)
+just like the VPN flow, so users do not copy tokens.
+
+### What a probe proves — and what it does not
+
+This is intentionally honest: without a Telegram client/TDLib session the
+server or laptop cannot prove the secret is accepted by Telegram's proxy
+frontier. `ok` / `latency_ms` prove only that TCP accepts connections;
+`tls_ok` proves a TLS handshake with the embedded SNI succeeds for FakeTLS.
+Plain/sec secrets report `tls_ok: null`. Upstream `source_verified` flags
+(from feeds that did real relay checks) are stored separately and shown as a
+badge, and local per-network results are kept separately, so the UI can rank
+and let the user pick links that look best from both viewpoints. A future
+optional TDLib probe (with a real Telegram login/session) would be the natural
+next step for stronger verification; until then treat proxy links as free
+community infrastructure and avoid sending sensitive traffic through unknown
+operators.
 
 ## Local probe (Iran / laptop network)
 
@@ -341,6 +480,14 @@ without a terminal or SSH tunnel:
    «حالت: پرتابل» and the data path), so the folder can be copied to another
    PC/USB. Installed builds keep data under the install folder (`data/`).
    Token/password are never saved.
+   **Telegram proxy mode:** use the top switch **«جستجوی پراکسی تلگرام»** in
+   ProxGate Local to browse the server's MTProto proxy catalog for the same
+   client/network, run local TCP/FakeTLS probes (default limit 100,
+   concurrency 8, timeout 2.5 s), and copy/download locally working or
+   server-healthy `tg://proxy` links. This mode shares the panel URL and
+   client/network fields with VPN mode; the probe token is fetched
+   automatically from the public config endpoint, and results are stored per
+   `(client, network)` profile on the server (see the proxy section above).
 4. In the local page opened in the browser, enter the panel URL shown on the
    public page (it is not baked into the build) and the **probe token** the
    admin shares from the panel's **تست لوکال (ایران)** tab, then click Start.
@@ -521,6 +668,10 @@ Everything lives in `sources.yaml`:
 | `cf_probe_count` | Cloudflare edge IPs probed per rescue scan (default 48) |
 | `cf_keep` | fastest working clean edge IPs cached on the volume (default 6) |
 | `max_rescue` | maximum failed Worker configs retried per cycle (default 40) |
+| `proxy_enabled` / `proxy_refresh_minutes` | Telegram proxy refresh loop on/off and interval (default true / 60) |
+| `proxy_timeout_s` / `proxy_concurrency` / `proxy_tls_probe` | server probe timeout, concurrency and FakeTLS handshake toggle |
+| `proxy_max_candidates` / `proxy_retain_healthy_hours` | per-refresh probe cap (3000) and retention of healthy links missing from feeds (24 h) |
+| `proxy_sources` | optional list of `{name, url, format: text|0xradikal-json, verified}` feeds (defaults to the five built-in feeds) |
 
 Adding a source is a YAML line (or an add button in the panel), not a code
 change. Currently configured feeds: `barry-far/V2ray-config/Sub1.txt`,
@@ -548,7 +699,8 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-306 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
+312 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
+Telegram proxy parsing/collection/catalog refresh/SSRF guards and local proxy mode (panel + ProxGate Local),
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,
 Xray transports/ciphers, Cloudflare clean-IP rescue and SNI diagnosis,
@@ -606,7 +758,8 @@ state, graceful shutdown, and the panel's auth/API/config/blacklist routes.
 | `proxgate/xray.py` | the same Link in Xray's dialect, same fail-closed rule |
 | `proxgate/collector.py` | one cycle: fetch → parse → filter → test → stage → validate → swap |
 | `proxgate/__main__.py` | supervisor: config validation, cores, snapshot/rollback, shutdown, panel wiring |
-| `proxgate/store.py` | SQLite state for history/pool/blacklist/candidates/server-tests/local results |
+| `proxgate/telegram_proxy.py` | Telegram MTProto proxy feed collection/parsing, catalog refresh, TCP+FakeTLS probing and target guard |
+| `proxgate/store.py` | SQLite state for history/pool/blacklist/candidates/server-tests/local results and proxy catalog/local results |
 | `proxgate/panel.py` | authenticated panel HTTP API + controller |
 | `proxgate/panel_ui.py` | embedded single-page Persian UI |
 | `proxgate/health.py` | stdlib healthcheck: a real request through our own inbound |

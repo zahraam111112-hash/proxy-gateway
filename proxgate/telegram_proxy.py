@@ -35,11 +35,14 @@ import json
 import logging
 import os
 import re
+import socket
 import ssl
 import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+
+from .links import blocked_target_reason, is_ip_literal
 
 logger = logging.getLogger("proxgate.telegram_proxy")
 
@@ -372,8 +375,34 @@ async def collect_sources(sources: list[dict], *, timeout_s: float = 25.0,
     return list(merged.values()), reports
 
 
+async def target_block_reason(host: str, port: int = 0,
+                              timeout_s: float = 4.0) -> str:
+    """Why a proxy endpoint is unsafe to dial from the server/laptop, or ''.
+
+    Public feeds can be edited by anyone. Literal private/loopback/metadata
+    addresses are refused outright, and a hostname is resolved first so a
+    public-looking name pointing at 127.0.0.1 or 169.254.169.254 is refused too.
+    """
+    reason = blocked_target_reason(host)
+    if reason:
+        return reason
+    if is_ip_literal(host):
+        return ""
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=timeout_s)
+    except Exception:                          # noqa: BLE001 — connect will fail honestly
+        return ""
+    for info in infos or []:
+        address = info[4][0]
+        bad = blocked_target_reason(address)
+        if bad:
+            return "resolves to %s (%s)" % (address, bad)
+    return ""
+
 async def probe_proxy(proxy: dict, *, timeout_s: float = 2.5,
-                      tls_probe: bool = True) -> dict:
+                      tls_probe: bool = True, allow_private: bool = False) -> dict:
     """TCP reachability + optional FakeTLS handshake probe for one proxy."""
     host = str(proxy.get("server") or "")
     try:
@@ -392,6 +421,15 @@ async def probe_proxy(proxy: dict, *, timeout_s: float = 2.5,
     if not host or not 0 < port < 65536:
         result["error"] = "bad endpoint"
         return result
+    if not allow_private:
+        try:
+            reason = await target_block_reason(host, port,
+                                               timeout_s=min(4.0, max(1.0, timeout_s)))
+        except Exception:                      # noqa: BLE001
+            reason = ""
+        if reason:
+            result["error"] = "blocked target: %s" % reason[:120]
+            return result
 
     started = time.perf_counter()
     writer = None

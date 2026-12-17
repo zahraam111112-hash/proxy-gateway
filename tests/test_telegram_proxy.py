@@ -149,7 +149,7 @@ async def test_probe_proxy_tcp_ok_and_closed_port():
     try:
         ok = await tp.probe_proxy(
             {"server": "127.0.0.1", "port": port, "secret_type": "plain"},
-            timeout_s=1.0, tls_probe=True)
+            timeout_s=1.0, tls_probe=True, allow_private=True)
         assert ok["ok"] is True and ok["latency_ms"] is not None
         assert ok["tls_ok"] is None
     finally:
@@ -158,7 +158,7 @@ async def test_probe_proxy_tcp_ok_and_closed_port():
 
     closed = await tp.probe_proxy(
         {"server": "127.0.0.1", "port": 1, "secret_type": "plain"},
-        timeout_s=0.3)
+        timeout_s=0.3, allow_private=True)
     assert closed["ok"] is False and closed["latency_ms"] is None
     assert closed["error"]
 
@@ -176,12 +176,24 @@ async def test_probe_proxy_faketls_marks_tls_failure_without_killing_tcp():
     try:
         res = await tp.probe_proxy(
             {"server": "127.0.0.1", "port": port, "secret_type": "fake_tls",
-             "sni": "example.com"}, timeout_s=0.3, tls_probe=True)
+             "sni": "example.com"}, timeout_s=0.3, tls_probe=True, allow_private=True)
         assert res["ok"] is True
         assert res["tls_ok"] is False and res["tls_error"]
     finally:
         server.close()
         await server.wait_closed()
+
+
+async def test_probe_proxy_blocks_private_and_local_targets():
+    for host in ("127.0.0.1", "169.254.169.254", "10.0.0.5", "localhost", "[::1]"):
+        res = await tp.probe_proxy(
+            {"server": host, "port": 443, "secret_type": "plain"},
+            timeout_s=0.5, tls_probe=True)
+        assert res["ok"] is False and res["latency_ms"] is None
+        assert res["error"].startswith("blocked target:"), (host, res)
+    assert tp.blocked_target_reason("127.0.0.1")
+    assert tp.blocked_target_reason("localhost")
+    assert tp.blocked_target_reason("1.1.1.1") == ""
 
 
 async def test_probe_proxies_runs_concurrently_and_reports_progress():
