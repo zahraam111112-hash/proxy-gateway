@@ -68,7 +68,7 @@ def app_version() -> str:
 
             return version("proxgate")
         except Exception:                          # noqa: BLE001
-            return "0.4.1"
+            return "0.4.2"
 
 
 def _dir_writable(path: str) -> bool:
@@ -600,9 +600,6 @@ def refresh_gemini_info() -> dict:
     try:
         browser = local_probe.find_browser()
         info["browser"] = bool(browser)
-        if browser:
-            profile = local_probe.default_gemini_profile()
-            info["logged_in"] = bool(local_probe.cookies_logged_in(profile))
     except Exception as exc:                   # noqa: BLE001
         info["message"] = str(exc)
     with GEMINI_LOCK:
@@ -1301,8 +1298,8 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         <div class="gemini-box" id="geminiBox">
           <div class="g-ico" id="icoGemini"></div>
           <div class="g-body">
-            <div class="g-title" id="geminiTitle">تست دقیق جمینای</div>
-            <div class="g-text" id="geminiInfo">در حال بررسی وضعیت مرورگر و ورود گوگل…</div>
+            <div class="g-title" id="geminiTitle">بررسی جمینای (بدون نیاز به ورود)</div>
+            <div class="g-text" id="geminiInfo">در حال بررسی وضعیت مرورگر…</div>
             <button type="button" id="btnGeminiLogin" class="small"></button>
           </div>
         </div>
@@ -1424,7 +1421,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     $('togglePassword').innerHTML = ICONS.eye;
     $('btnStart').innerHTML = ICONS.play + ' شروع تست';
     $('btnStop').innerHTML = ICONS.stop + ' توقف';
-    $('btnGeminiLogin').innerHTML = ICONS.gem + ' ورود به گوگل (برای دقت جمینای)';
+    $('btnGeminiLogin').innerHTML = ICONS.gem + ' بررسی جمینای (بدون نیاز به ورود)';
     $('btnZip').innerHTML = ICONS.download + ' دانلود همهٔ خروجی‌ها (ZIP)';
   }
 
@@ -1550,24 +1547,19 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 
     const gm = (st.gemini) || {};
     const box = $('geminiBox');
-    box.classList.remove('logged','warn');
     const btn = $('btnGeminiLogin');
-    btn.disabled = !!gm.checking;
+    box.classList.remove('logged','warn');
+    btn.style.display = 'none';
+    btn.disabled = true;
     if (gm.checking) {
       box.classList.add('warn');
-      $('geminiInfo').textContent = gm.message || 'در حال باز کردن پنجرهٔ ورود گوگل…';
-      btn.innerHTML = ICONS.gem + ' در حال باز کردن پنجره…';
+      $('geminiInfo').textContent = gm.message || 'در حال آماده‌سازی مرورگر…';
     } else if (!gm.browser) {
       box.classList.add('warn');
-      $('geminiInfo').textContent = 'مرورگر Chrome / Edge / Brave پیدا نشد؛ تست دقیق جمینای غیرفعال است و خروجی gemini خالی می‌ماند.';
-      btn.innerHTML = ICONS.gem + ' ورود به گوگل (مرورگر یافت نشد)';
-    } else if (!gm.logged_in) {
-      $('geminiInfo').textContent = 'برای تست دقیق جمینای یک‌بار روی دکمهٔ زیر بزنید و در پنجرهٔ بازشده وارد حساب گوگل خود شوید. تا قبل از ورود، خروجی gemini خالی می‌ماند.';
-      btn.innerHTML = ICONS.gem + ' ورود به گوگل (برای دقت جمینای)';
+      $('geminiInfo').textContent = 'مرورگر Chrome / Edge / Brave پیدا نشد؛ بررسی جمینای غیرفعال است و خروجی gemini خالی می‌ماند.';
     } else {
       box.classList.add('logged');
-      $('geminiInfo').textContent = 'حساب گوگل برای تست دقیق جمینای متصل است؛ نتایج جمینای بر اساس حساب شما بررسی می‌شود.';
-      btn.innerHTML = ICONS.gem + ' ورود مجدد به گوگل';
+      $('geminiInfo').textContent = 'بررسی جمینای بدون نیاز به ورود انجام می‌شود: صفحهٔ چت gemini.google.com/app در مرورگر باز می‌شود؛ اگر صفحهٔ چت باز شود سالم و اگر Forbidden یا «لوکیشن در دسترس نیست» باشد ناموفق ثبت می‌شود.';
     }
   }
 
@@ -1580,7 +1572,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       ['conn', ICONS.shield, 'متصل با اسپید', s.connected || 0, 'اتصال ۲xx + دانلود موفق'],
       ['fast', ICONS.speed, 'سریع', s.fast || 0, 'بالای آستانهٔ سرعت سریع'],
       ['google', ICONS.google, 'گوگل', s.google || 0, 'دسترسی google.com'],
-      ['gemini', ICONS.gem, 'جمینای', s.gemini || 0, 'تأیید شده با حساب گوگل']
+      ['gemini', ICONS.gem, 'جمینای', s.gemini || 0, 'باز شدن صفحهٔ چت جمینای']
     ];
     const box = $('summaryCards');
     box.innerHTML = '';
@@ -1599,7 +1591,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       ['connected', ICONS.shield, 'کانفیگ‌های متصل', 'اتصال ۲xx + دانلود موفق با سرعت بالای حد مجاز'],
       ['fast', ICONS.speed, 'کانفیگ‌های سریع', 'متصل با سرعت بالای آستانهٔ سریع'],
       ['google', ICONS.google, 'کانفیگ‌های گوگل', 'متصل + دسترسی سالم به google.com'],
-      ['gemini', ICONS.gem, 'کانفیگ‌های جمینای', 'متصل + تأیید دسترسی جمینای با حساب گوگل'],
+      ['gemini', ICONS.gem, 'کانفیگ‌های جمینای', 'متصل + باز شدن صفحهٔ چت جمینای (بدون نیاز به ورود)'],
       ['clean_ip', ICONS.shield, 'نسخه‌های IP تمیز', 'کانفیگ‌های متصل با IP جایگزین Cloudflare (همان SNI/Host)']
     ];
     const box = $('exportCards');

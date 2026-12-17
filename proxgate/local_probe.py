@@ -14,8 +14,9 @@ harvested candidate configs, and for each one tests from *this* network:
   2. real download speed (Cloudflare speed sample through the config),
   3. exit country (Cloudflare trace),
   4. Google reachability (google.com/generate_204),
-  5. Gemini reachability (Gemini API + Gemini web page; region-wall phrase
-     is treated as blocked).
+  5. Gemini reachability without sign-in: the rendered page must show the
+     Gemini chat UI; Google's 403 Forbidden or location-unavailable page marks
+     it blocked.
 
 Per-tag results are posted back to the panel, and separate v2rayN-ready files
 are written for the categories: connected (reachable + speed), fast, google,
@@ -34,6 +35,7 @@ import getpass
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import sqlite3
@@ -105,15 +107,48 @@ _REGION_BLOCK_PHRASES = (
     b"isn't available in your country",
     b"is not available in your country",
     b"unavailable in your country",
+    b"this location is not available",
+    b"location is not available",
+    b"not available in your location",
+    b"isn't available in your location",
+    b"is not available in your location",
+    b"unavailable in your location",
+    b"not available in your region",
+    b"isn't available in your region",
+    b"is not available in your region",
+    b"not supported in your region",
+    b"not available in your area",
 )
 _GEMINI_BROWSER_LOCK = threading.Lock()
 _GEMINI_CHALLENGE_PHRASES = (
     "unusual traffic",
     "recaptcha",
-    "before you continue",
     "google.com/sorry",
     "sign in - google accounts",
-    "gemini.google.com/signin",
+)
+_GEMINI_FORBIDDEN_PHRASES = (
+    "403. that’s an error",
+    "403. that's an error",
+    "your client does not have permission",
+    "error 403 (forbidden)",
+    "error 403",
+    "error 451",
+    "unavailable for legal reasons",
+    "access denied",
+    "you don't have permission to access",
+    "you don't have permission to access this resource",
+    "sorry, you have been blocked",
+)
+#: Rendered chat-page landmarks (logged-out page opens the chat shell directly).
+_GEMINI_CHAT_MARKERS = (
+    "hi, i'm gemini",
+    "hi, i’m gemini",
+    "where should we start",
+    "where should we begin",
+    "assistant-messages",
+    "gemini - new chat",
+    "ask gemini",
+    "enter a prompt for gemini",
 )
 
 
@@ -214,7 +249,7 @@ def download_binary(server: str, user: str, password: str, cache_dir: str,
 
 
 # ---------------------------------------------------------------------------
-# Gemini signed-in browser checks
+# Gemini logged-out browser checks (no Google sign-in required)
 # ---------------------------------------------------------------------------
 
 def default_data_dir() -> str:
@@ -326,52 +361,59 @@ def cookies_logged_in(profile_dir: str) -> bool:
     return False
 
 
-def classify_gemini_dom(dom: str, logged_in: bool) -> tuple[bool | None, str]:
-    """Verdict from a rendered Gemini page DOM.
+def classify_gemini_dom(dom: str, logged_in: bool = True) -> tuple[bool | None, str]:
+    """Verdict from a rendered Gemini page DOM — no Google sign-in required.
 
-    Only a signed-in rendered page can prove Gemini is usable for this user:
-    Google decides the region per signed-in account, so a logged-out HTTP
-    probe produced false positives (reported Gemini OK while the browser
-    showed "Gemini isn't currently supported in your country").
+    Opening https://gemini.google.com/app without signing in either renders
+    the Gemini chat page (the route works) or Google's 403 Forbidden page /
+    a location-unavailable page (the route is rejected). The `logged_in`
+    argument is kept only for API compatibility and is ignored.
     """
     low = (dom or "").lower()
-    for phrase in (
-        "currently supported in your country",
-        "isn't currently supported",
-        "is not currently supported",
-        "not supported in your country",
-        "not available in your country",
-        "isn't available in your country",
-        "is not available in your country",
-        "unavailable in your country",
-    ):
-        if phrase in low:
-            return False, "region blocked: Gemini says it isn't supported in this country"
-    if not logged_in:
-        return None, "Gemini not verified: probe browser profile is not signed in (run --gemini-login once)"
-    if len(low) < 2000:
+    if not low.strip():
         return None, "Gemini page did not render"
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", low, re.S)
+    title = title_match.group(1) if title_match else ""
+    if "error 403" in title or "forbidden" in title or "error 451" in title:
+        return False, "forbidden: Google returned a 403/Forbidden page"
+    for phrase in _GEMINI_FORBIDDEN_PHRASES:
+        if phrase in low:
+            return False, "forbidden: Google returned a 403/Forbidden page (%s)" % phrase
+    for phrase in _REGION_BLOCK_PHRASES:
+        if phrase.decode("ascii", "ignore") in low:
+            return False, ("location unavailable (region blocked): Gemini says this location "
+                           "isn't available")
+    for marker in _GEMINI_CHAT_MARKERS:
+        if marker in low:
+            return True, ""
     for phrase in _GEMINI_CHALLENGE_PHRASES:
         if phrase in low:
             return None, "Google showed a sign-in/challenge page (%s)" % phrase
+    if len(low) < 2000:
+        return None, "Gemini page did not render"
     if "gemini" not in low:
         return None, "Gemini page did not render"
-    return True, ""
+    return None, "Gemini chat page did not appear (chat UI markers missing)"
 
 
-def run_gemini_browser(browser: str, profile_dir: str, proxy_port: int,
+def run_gemini_browser(browser: str, profile_dir: str | None, proxy_port: int,
                        timeout_s: float = 45.0, virtual_time_ms: int = 15000) -> tuple[str, str]:
     """Render gemini.google.com/app headlessly through the local proxy.
 
-    Uses the persistent probe profile (signed in once via --gemini-login).
-    Serialised because Chromium locks a profile to one process at a time.
-    Note: `--virtual-time-budget` is deliberately NOT passed: with the
-    signed-in Gemini page (streaming/background requests) headless Chrome
-    never finishes and hits the timeout with no DOM; without it the page
-    dumps after ~10-15s. `virtual_time_ms` is kept for API compatibility.
+    Uses a fresh empty temporary profile when `profile_dir` is not given, so
+    the check never depends on a Google sign-in or on cookies from an earlier
+    run. Serialised because concurrent full Chromium runs are heavy.
+    Note: `--virtual-time-budget` is deliberately NOT passed: with Gemini's
+    streaming/background requests headless Chrome never finishes and hits the
+    timeout with no DOM; without it the page dumps after ~10-25s.
+    `virtual_time_ms` is kept for API compatibility.
     """
     user_agent = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+    guest_dir = None
+    if not profile_dir:
+        guest_dir = tempfile.mkdtemp(prefix="pg-gemini-guest-")
+        profile_dir = guest_dir
     args = [
         browser, "--headless=new", "--disable-gpu", "--no-first-run",
         "--no-default-browser-check", "--mute-audio", "--disable-extensions",
@@ -381,16 +423,20 @@ def run_gemini_browser(browser: str, profile_dir: str, proxy_port: int,
         "--proxy-server=http://127.0.0.1:%d" % proxy_port,
         "--dump-dom", GEMINI_WEB_URL,
     ]
-    with _GEMINI_BROWSER_LOCK:
-        try:
-            proc = subprocess.run(
-                args, capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=max(5.0, float(timeout_s)),
-            )
-        except subprocess.TimeoutExpired:
-            return "", "browser timed out after %.0fs" % timeout_s
-        except Exception as exc:                   # noqa: BLE001
-            return "", "browser failed: %s" % str(exc)[:120]
+    try:
+        with _GEMINI_BROWSER_LOCK:
+            try:
+                proc = subprocess.run(
+                    args, capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=max(5.0, float(timeout_s)),
+                )
+            except subprocess.TimeoutExpired:
+                return "", "browser timed out after %.0fs" % timeout_s
+            except Exception as exc:                   # noqa: BLE001
+                return "", "browser failed: %s" % str(exc)[:120]
+    finally:
+        if guest_dir:
+            shutil.rmtree(guest_dir, ignore_errors=True)
     dom = proc.stdout or ""
     if not dom.strip():
         return "", "browser returned no DOM (rc=%s)" % proc.returncode
@@ -1128,24 +1174,21 @@ def _run_checks_on_port(candidate: dict, port: int, *,
         else:
             result["gemini_method"] = "browser"
             browser = gemini_browser or find_browser()
-            profile_dir = gemini_profile or default_gemini_profile()
-            signed_in = bool(gemini_logged_in) if gemini_logged_in else cookies_logged_in(profile_dir)
             if not browser:
                 result["gemini_ok"] = None
                 result["gemini_error"] = "no Chromium browser found (pass --gemini-browser)"
-            elif not signed_in:
-                result["gemini_ok"] = None
-                result["gemini_error"] = ("Gemini not verified: probe browser profile is not signed in "
-                                          "(run 'python local_probe.py --gemini-login' once)")
             else:
+                # Always render logged-out (fresh temporary profile): a working
+                # route opens the chat page itself; a blocked route shows 403
+                # Forbidden or a location-unavailable page. No sign-in needed.
                 dom, berr = run_gemini_browser(
-                    browser, profile_dir, port,
+                    browser, None, port,
                     timeout_s=gemini_timeout_s, virtual_time_ms=gemini_vt_ms)
                 if berr:
                     result["gemini_ok"] = None
                     result["gemini_error"] = "Gemini browser: " + berr
                 else:
-                    verdict, reason = classify_gemini_dom(dom, True)
+                    verdict, reason = classify_gemini_dom(dom, False)
                     result["gemini_ok"] = verdict
                     result["gemini_error"] = reason
                     result["gemini_web_ok"] = verdict
@@ -1257,10 +1300,10 @@ def probe_candidates(candidates: list[dict], *, binary: str, test_url: str,
     if gemini_check in ("auto", "browser"):
         if gemini_browser is None:
             gemini_browser = find_browser()
-        if gemini_profile is None:
-            gemini_profile = default_gemini_profile()
+        # No sign-in is required: the browser check renders the logged-out
+        # Gemini page in a fresh temporary profile.
         if gemini_logged_in is None:
-            gemini_logged_in = cookies_logged_in(gemini_profile)
+            gemini_logged_in = False
 
     def record(res: dict | None) -> None:
         if res is None:
@@ -1444,14 +1487,11 @@ def run_probe(args, password: str) -> int:
     gemini_logged_in = False
     if gemini_check in ("auto", "browser"):
         gemini_browser = find_browser(getattr(args, "gemini_browser", None))
-        gemini_logged_in = cookies_logged_in(gemini_profile) if gemini_browser else False
         if not gemini_browser:
             print("Gemini check: no Chrome/Edge/Brave found — Gemini results will be 'unknown'.", flush=True)
-        elif not gemini_logged_in:
-            print("Gemini check: probe browser profile is not signed in — Gemini results will be 'unknown'. "
-                  "Run once: python local_probe.py --gemini-login", flush=True)
         else:
-            print("Gemini check: signed-in browser profile will render gemini.google.com/app.", flush=True)
+            print("Gemini check: headless browser will open gemini.google.com/app "
+                  "without sign-in (chat page vs Forbidden/location error).", flush=True)
 
     started = time.monotonic()
     total_candidates = len(candidates)
@@ -1486,7 +1526,7 @@ def run_probe(args, password: str) -> int:
         if res.get("sni_blocked") and res.get("sni_error"):
             detail = (detail + " | " if detail else "") + "SNI: " + str(res.get("sni_error"))
         if res.get("connected") and res.get("gemini_ok") is None and res.get("gemini_error"):
-            detail = (detail + " | " if detail else "") + "gemini: needs signed-in probe"
+            detail = (detail + " | " if detail else "") + "gemini: " + str(res.get("gemini_error"))[:80]
         print("[%s] %2d/%d %s %s:%s%s%s %s %s" % (
             state, done, total_candidates, res.get("tag", ""),
             res.get("server", ""), res.get("port", ""),
@@ -1516,8 +1556,8 @@ def run_probe(args, password: str) -> int:
     print("\nlocal probe done in %.1fs: %s" % (elapsed, json.dumps(summary, ensure_ascii=False)), flush=True)
     if (gemini_check in ("auto", "browser")
             and any(r.get("connected") and r.get("gemini_ok") is None for r in results)):
-        print("Gemini was not verified (not reported as OK). Sign in once with: "
-              "python local_probe.py --gemini-login", flush=True)
+        print("Gemini was not verified for some connected configs (browser could not render "
+              "gemini.google.com/app).", flush=True)
 
     payload = {"client": client_name, "network": network, "results": results}
     reply = api_request(server, "/api/local/results", user=args.user, password=password,
@@ -1626,15 +1666,15 @@ def main(argv=None) -> int:
     parser.add_argument("--tag", action="append", default=None,
                         help="only test this tag (repeatable)")
     parser.add_argument("--gemini-login", action="store_true",
-                        help="open a browser once to sign in a dedicated probe profile for accurate Gemini checks")
+                        help="legacy: open a browser to sign in (no longer needed — Gemini is checked logged-out)")
     parser.add_argument("--gemini-check", choices=("auto", "browser", "http", "off"),
                         default="auto",
-                        help="Gemini check mode: browser (signed-in headless render, default), "
+                        help="Gemini check mode: browser (logged-out headless render, default), "
                              "http (legacy approximate, can false-positive), off")
     parser.add_argument("--gemini-browser", default=None,
                         help="path to Chrome/Edge/Brave for the Gemini browser check")
     parser.add_argument("--gemini-profile", default=None,
-                        help="persistent probe browser profile (default <data-dir>/gemini-profile)")
+                        help="legacy probe browser profile (ignored by the logged-out check)")
     parser.add_argument("--data-dir", default=None,
                         help="data directory for cached sing-box and Gemini profile (or PROXGATE_DATA_DIR)")
     parser.add_argument("--gemini-timeout", type=float, default=45.0,

@@ -289,35 +289,72 @@ def test_classify_gemini_dom_detects_region_block_phrase():
            "Stay tuned!</div></body></html>")
     verdict, reason = local_probe.classify_gemini_dom(dom, True)
     assert verdict is False
-    assert "region blocked" in reason
+    assert "region blocked" in reason or "location unavailable" in reason
 
 
-def test_classify_gemini_dom_does_not_claim_ok_without_sign_in():
+def test_classify_gemini_dom_detects_location_unavailable():
+    dom = ("<html><title>Google Gemini</title><body>"
+           "<h1>This location is not available</h1></body></html>")
+    verdict, reason = local_probe.classify_gemini_dom(dom, False)
+    assert verdict is False
+    assert "location" in reason
+
+
+def test_classify_gemini_dom_detects_forbidden_403_page():
+    dom = ("<html><title>Error 403 (Forbidden)!!1</title><body>"
+           "403. That’s an error. Your client does not have permission to get URL "
+           "/app/ from this server. That’s all we know.</body></html>")
+    verdict, reason = local_probe.classify_gemini_dom(dom, False)
+    assert verdict is False
+    assert "forbidden" in reason
+
+
+def test_classify_gemini_dom_guest_chat_page_is_ok_without_login():
+    dom = ("<html><title>Google Gemini</title><body>"
+           "<a href='https://gemini.google.com/signin'>Sign in</a>"
+           " New chat <h1>Hi, I'm Gemini. Where should we start?</h1>"
+           "<assistant-messages>" + ("content " * 400) + "</assistant-messages>"
+           " Before you continue to Google </body></html>")
+    verdict, reason = local_probe.classify_gemini_dom(dom, False)
+    assert verdict is True
+    assert reason == ""
+    assert local_probe.classify_gemini_dom(dom, True)[0] is True
+
+
+def test_classify_gemini_dom_generic_shell_without_chat_ui_is_unknown():
     dom = "<html><title>Google Gemini</title><body>" + ("Gemini app shell " * 300) + "</body></html>"
     verdict, reason = local_probe.classify_gemini_dom(dom, False)
     assert verdict is None
-    assert "not signed in" in reason
-
-
-def test_classify_gemini_dom_signed_in_page_is_ok():
-    dom = "<html><title>Google Gemini</title><body>Gemini Hi, I'm Gemini " + ("content " * 400) + "</body></html>"
-    verdict, reason = local_probe.classify_gemini_dom(dom, True)
-    assert verdict is True
-    assert reason == ""
+    assert "chat" in reason or "did not render" in reason
 
 
 def test_classify_gemini_dom_challenge_is_unknown_not_ok():
-    dom = "<html><title>Sign in - Google Accounts</title><body>" + ("x " * 2000) + "</body></html>"
+    dom = "<html><title>Sign in - Google Accounts</title><body>unusual traffic " + ("x " * 2000) + "</body></html>"
     verdict, reason = local_probe.classify_gemini_dom(dom, True)
     assert verdict is None
     assert "challenge" in reason or "sign-in" in reason
 
 
-def test_classify_gemini_dom_signin_landing_is_unknown():
-    dom = ('<html><body><a href="https://gemini.google.com/signin">Sign in</a>'
-           ' Gemini Hi, I\'m Gemini ' + ('x ' * 2000) + '</body></html>')
-    verdict, _reason = local_probe.classify_gemini_dom(dom, True)
-    assert verdict is None
+def test_run_gemini_browser_uses_clean_guest_profile_and_cleans_up(monkeypatch):
+    captured = {}
+
+    class FakeProc:
+        stdout = "<html><title>Google Gemini</title><body>ok</body></html>"
+        returncode = 0
+
+    def fake_run(args, **kwargs):
+        captured["args"] = list(args)
+        return FakeProc()
+
+    monkeypatch.setattr(local_probe.subprocess, "run", fake_run)
+    dom, err = local_probe.run_gemini_browser("chrome", None, 12345, timeout_s=5)
+    assert err == "" and "Google Gemini" in dom
+    user_dir = next(a for a in captured["args"] if a.startswith("--user-data-dir="))
+    profile = user_dir.split("=", 1)[1]
+    assert "pg-gemini-guest-" in profile
+    import os
+    assert not os.path.exists(profile)
+    assert any(a == "--dump-dom" for a in captured["args"])
 
 
 def test_cdp_session_detection_parses_cookie_names():

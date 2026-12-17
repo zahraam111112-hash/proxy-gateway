@@ -837,7 +837,7 @@ def _version() -> str:
 
             return version("proxgate")
         except Exception:                          # noqa: BLE001
-            return "0.4.1"
+            return "0.4.2"
 
 
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")

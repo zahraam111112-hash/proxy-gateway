@@ -337,29 +337,19 @@ token is supplied. The agent:
      through the same tunnel; reports Mbps,
   3. exit country from Cloudflare `/cdn-cgi/trace`,
   4. Google reachability (`google.com/generate_204`),
-  5. **Gemini (accurate, signed-in browser)**: renders
-     `gemini.google.com/app` in headless Chrome/Edge using a dedicated
-     persistent probe profile signed in with your Google account, and treats
-     the page text "Gemini isn't currently supported in your country" as
-     blocked. A plain logged-out HTTP request is **not** trusted (it used to
-     report Gemini OK while the signed-in browser showed the region wall).
-     Sign in once on the laptop:
-
-```bash
-python local_probe.py --gemini-login
-# sign in with the Google account you use for Gemini; the probe detects the
-# session over the browser's DevTools protocol and closes the window itself
-```
-
-Like Gemini-Config-Checker, the login window uses an isolated profile on your
-normal network (no project proxy unless you pass `--login-proxy`) and closes
-automatically once the Google session cookies are present. The session is
-remembered for later runs; sign in again only if it expires.
-
-     Until the probe profile is signed in, `gemini_ok` stays unknown (`None`)
-     and the `gemini` output is empty — never a false positive. `--gemini-check
-     auto|browser|http|off` selects the mode (`http` is the old approximate
-     check, kept only for debugging; `off` disables Gemini).
+  5. **Gemini (headless browser, no sign-in required)**: opens
+     `gemini.google.com/app` in headless Chrome/Edge using a fresh temporary
+     profile (never a signed-in account profile). If the route works the page
+     renders the Gemini chat UI ("Hi, I'm Gemini. Where should we start?",
+     `<assistant-messages>`), so Gemini is OK. If the route is blocked the
+     rendered page is Google's `Error 403 (Forbidden)!!1` page
+     ("403. That's an error. Your client does not have permission…") or a
+     location-unavailable page ("This location is not available" / "not
+     available in your country"), which marks Gemini blocked. No Google login
+     is needed; `--gemini-login`/`--gemini-profile` are legacy and ignored by
+     the check. `--gemini-check auto|browser|http|off` selects the mode (`http`
+     is the old approximate check, kept only for debugging; `off` disables
+     Gemini).
 - computes categories: `connected` = reachability + speed ≥ `--min-speed`
   (0.5 Mbps); `fast` = connected + speed ≥ `--fast-mbps` (2 Mbps);
   `google` = connected + Google OK; `gemini` = connected + Gemini OK;
