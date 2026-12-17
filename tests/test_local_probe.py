@@ -390,3 +390,51 @@ def test_hidden_process_kwargs_prevents_console_window():
         assert kw.get("startupinfo") is not None
     else:
         assert kw == {}
+
+
+def test_check_local_internet_offline(monkeypatch):
+    monkeypatch.setattr(local_probe, "_direct_http_get",
+                        lambda *a, **k: {"status": 0, "bytes": 0,
+                                         "elapsed_s": 0.1, "error": "dns failed"})
+    res = local_probe.check_local_internet(required_mbps=0.5)
+    assert res["reachable"] is False and res["sufficient"] is False
+    assert "برقرار نیست" in res["error"]
+
+
+def test_check_local_internet_slow_and_fast(monkeypatch):
+    calls = []
+
+    def fake_get(url, timeout_s=6.0, max_bytes=0, max_time_s=None):
+        calls.append((url, max_bytes))
+        if max_bytes == 0:
+            return {"status": 204, "bytes": 0, "elapsed_s": 0.05, "error": ""}
+        return {"status": 200, "bytes": 100_000, "elapsed_s": 5.0, "error": ""}
+
+    monkeypatch.setattr(local_probe, "_direct_http_get", fake_get)
+    slow = local_probe.check_local_internet(required_mbps=2.0)
+    assert slow["reachable"] is True and slow["speed_mbps"] == 0.16
+    assert slow["sufficient"] is False
+    assert "کمتر" in slow["error"]
+
+    monkeypatch.setattr(local_probe, "_direct_http_get", lambda url, timeout_s=6.0,
+                        max_bytes=0, max_time_s=None: (
+                            {"status": 204, "bytes": 0, "elapsed_s": 0.05, "error": ""}
+                            if max_bytes == 0 else
+                            {"status": 200, "bytes": 1_000_000, "elapsed_s": 0.5, "error": ""}))
+    fast = local_probe.check_local_internet(required_mbps=2.0)
+    assert fast["reachable"] is True and fast["speed_mbps"] == 16.0
+    assert fast["sufficient"] is True and fast["error"] == ""
+
+
+def test_check_local_internet_quick_mode_skips_speed(monkeypatch):
+    seen = []
+
+    def fake_get(url, timeout_s=6.0, max_bytes=0, max_time_s=None):
+        seen.append(max_bytes)
+        return {"status": 204, "bytes": 0, "elapsed_s": 0.02, "error": ""}
+
+    monkeypatch.setattr(local_probe, "_direct_http_get", fake_get)
+    res = local_probe.check_local_internet(required_mbps=5.0, measure_speed=False)
+    assert res["reachable"] is True and res["sufficient"] is True
+    assert res["speed_skipped"] is True and res["speed_mbps"] is None
+    assert seen == [0]

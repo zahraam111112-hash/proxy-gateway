@@ -36,6 +36,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import local_probe
 
+try:
+    import qrcode
+except Exception:                              # noqa: BLE001
+    qrcode = None
+
 # Public hosted panel baked in as the default for the distributed Windows
 # builds; other deployments can override it with PROXGATE_DEFAULT_SERVER or
 # --server. The probe token is fetched automatically from the same server.
@@ -647,6 +652,7 @@ class State:
         self.max_total = DEFAULT_MAX_TOTAL
         self.tested_total = 0
         self.rounds = 0
+        self.internet: dict = {"checked": False, "checking": False, "reachable": None}
 
     def snapshot(self) -> dict:
         with self.lock:
@@ -674,6 +680,7 @@ class State:
                 "max_total": self.max_total,
                 "tested_total": self.tested_total,
                 "rounds": self.rounds,
+                "internet": dict(self.internet),
                 "client": self.params.get("client", ""),
                 "network": self.params.get("network", ""),
                 "network_label": local_probe.NETWORK_LABELS_FA.get(self.params.get("network", ""), ""),
@@ -810,12 +817,45 @@ def run_job(params: dict, creds: dict) -> None:
     batch_limit = int(params.get("limit") or 50)
     try:
         STATE.update(
-            running=True, phase="fetching", message="در حال دریافت کاندیداها از سرور…",
+            running=True, phase="netcheck", message="بررسی اتصال و سرعت اینترنت سیستم…",
             error="", results=[], done=0, total=0, summary={}, last_run=None,
             params=dict(params), creds=dict(creds),
             goal=goal, goal_label=goal_label, goal_count=goal_count, goal_hit=0,
             goal_reached=False, max_total=max_total, tested_total=0, rounds=0,
+            internet={"checked": False, "checking": True, "reachable": None,
+                      "speed_mbps": None, "required_mbps": None},
         )
+        requires_fast = goal in ("fast", "fast_gemini")
+        required_mbps = max(0.0, float(params.get("min_speed_mbps") or 0.0))
+        if requires_fast:
+            required_mbps = max(required_mbps, float(params.get("fast_mbps") or 0.0))
+
+        def internet_check(*, measure_speed: bool = True,
+                           required: float | None = None) -> dict:
+            return local_probe.check_local_internet(
+                test_url="https://www.gstatic.com/generate_204",
+                speed_url=params.get("speed_url") or local_probe.DEFAULT_SPEED_URL,
+                speed_bytes=int(params.get("speed_bytes") or 1_000_000),
+                timeout_s=min(6.0, max(2.0, float(params.get("timeout_s") or 6.0))),
+                speed_timeout_s=float(params.get("speed_timeout_s") or 12.0),
+                max_speed_s=6.0,
+                required_mbps=(required_mbps if required is None else required),
+                measure_speed=measure_speed,
+            )
+
+        internet = internet_check(measure_speed=True)
+        STATE.update(internet=internet)
+        if STOP_EVENT.is_set():
+            STATE.update(running=False, phase="stopped", message="تست متوقف شد")
+            return
+        if not internet.get("reachable") or not internet.get("sufficient", True):
+            STATE.update(
+                running=False, phase="failed",
+                message="تست انجام نشد — مشکل اینترنت سیستم",
+                error=internet.get("error") or "اتصال اینترنت سیستم برقرار نیست",
+            )
+            return
+        STATE.update(phase="fetching", message="اینترنت سیستم سالم است؛ در حال دریافت کاندیداها از سرور…")
         cache_dir = local_probe.default_data_dir()
         binary = None
         seen_tags: set[str] = set()
@@ -830,6 +870,23 @@ def run_job(params: dict, creds: dict) -> None:
                 STATE.update(running=False, phase="stopped", message="تست متوقف شد")
                 return
             rounds += 1
+            if rounds > 1:
+                quick = internet_check(measure_speed=False, required=0)
+                if not quick.get("reachable"):
+                    STATE.update(
+                        internet=quick, running=False, phase="failed",
+                        message="اتصال اینترنت سیستم حین تست قطع شد",
+                        error=quick.get("error") or "اتصال اینترنت سیستم قطع شد",
+                    )
+                    return
+                merged = dict(internet)
+                merged.update({
+                    "checked": True, "reachable": True,
+                    "latency_ms": quick.get("latency_ms"),
+                    "checked_at": quick.get("checked_at"),
+                })
+                internet = merged
+                STATE.update(internet=internet)
             STATE.update(phase="fetching", rounds=rounds,
                          message="دور %d — دریافت کاندیداهای جدید از سرور…" % rounds)
             query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s" % (
@@ -878,6 +935,8 @@ def run_job(params: dict, creds: dict) -> None:
                 message="دور %d — تست %d کاندیدا (هدف: %s %d/%d)" % (
                     rounds, len(candidates), goal_label, STATE.goal_hit, goal_count))
             batch_results: list[dict] = []
+            round_start_len = len(STATE.results)
+            round_start_tested = total_tested
 
             def progress(res, done, total, _batch=batch_results):
                 if not isinstance(res, dict):
@@ -912,6 +971,44 @@ def run_job(params: dict, creds: dict) -> None:
                 STATE.goal_hit = sum(
                     1 for r in STATE.results if result_matches_goal(r, goal))
                 goal_hit = STATE.goal_hit
+            if batch_results:
+                any_connected = any(bool(r.get("connected")) for r in batch_results)
+                # If the whole batch failed, re-check the local internet; a
+                # sudden drop/slowdown must not mark good configs dead on the
+                # server profile. When something connected, a cheap
+                # reachability check is enough.
+                post = internet_check(
+                    measure_speed=not any_connected,
+                    required=(required_mbps if not any_connected else 0),
+                )
+                if not post.get("reachable") or (
+                        not any_connected and not post.get("sufficient", True)):
+                    with STATE.lock:
+                        del STATE.results[round_start_len:]
+                        STATE.summary = local_probe.summarize(STATE.results)
+                        STATE.goal_hit = sum(
+                            1 for r in STATE.results if result_matches_goal(r, goal))
+                        STATE.done = round_start_tested
+                        STATE.tested_total = round_start_tested
+                    STATE.update(
+                        internet=post, running=False, phase="failed",
+                        message="تست به دلیل مشکل اینترنت سیستم متوقف شد؛ نتایج این دور ثبت نشد",
+                        error=post.get("error") or "اتصال اینترنت سیستم برقرار نیست",
+                        total=max(round_start_tested, 1), done=round_start_tested,
+                        tested_total=round_start_tested, goal_hit=STATE.goal_hit,
+                    )
+                    return
+                if any_connected:
+                    merged = dict(internet)
+                    merged.update({
+                        "checked": True, "reachable": True,
+                        "latency_ms": post.get("latency_ms"),
+                        "checked_at": post.get("checked_at"),
+                    })
+                    internet = merged
+                else:
+                    internet = post
+                STATE.update(internet=internet)
             total_tested += len(batch_results)
             STATE.update(tested_total=total_tested, done=total_tested,
                          total=max(total_for_round, total_tested), rounds=rounds)
@@ -947,6 +1044,58 @@ def run_job(params: dict, creds: dict) -> None:
                 return
     except Exception as exc:  # noqa: BLE001
         STATE.update(running=False, phase="failed", message="خطا", error=str(exc))
+
+
+def _fetch_local_link(creds: dict, params: dict, tag: str) -> str:
+    tag = str(tag or "").strip()
+    if not tag:
+        raise ValueError("تگ کانفیگ مشخص نیست")
+    path = "/api/local/link?tag=" + urllib.parse.quote(tag)
+    res = local_probe.api_request(
+        creds["server"], path, user=creds.get("user", ""),
+        password=creds.get("password", ""), token=creds.get("token", ""), timeout=60)
+    raw = str(res.get("raw") or "").strip()
+    if not raw:
+        raise RuntimeError("کانفیگ پیدا نشد")
+    return raw
+
+
+def make_qr_svg(data: str, box_size: int = 8, border: int = 4) -> bytes:
+    """Render a compact black/white SVG QR code for a share link."""
+    if qrcode is None:
+        raise RuntimeError("کتابخانهٔ QR (qrcode) در دسترس نیست")
+    text = str(data or "")
+    if not text:
+        raise ValueError("داده‌ای برای ساخت QR وجود ندارد")
+    qr = qrcode.QRCode(
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        border=border, box_size=box_size,
+    )
+    qr.add_data(text)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()                 # includes the quiet-zone border
+    size = len(matrix)
+    dim = size * box_size
+    parts: list[str] = []
+    for y, row in enumerate(matrix):
+        x = 0
+        while x < size:
+            if not row[x]:
+                x += 1
+                continue
+            start = x
+            while x < size and row[x]:
+                x += 1
+            width = (x - start) * box_size
+            parts.append("M%d,%d h%d v%d h-%d z" % (
+                start * box_size, y * box_size, width, box_size, width))
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 %d %d" '
+        'width="%d" height="%d" shape-rendering="crispEdges">'
+        '<rect width="100%%" height="100%%" fill="#ffffff"/>'
+        '<path d="%s" fill="#000000"/></svg>'
+    ) % (dim, dim, dim, dim, "".join(parts))
+    return svg.encode("utf-8")
 
 
 def _local_export(creds: dict, params: dict, category: str, fmt: str,
@@ -1141,7 +1290,7 @@ button.big{min-height:46px; padding:11px 20px; font-size:14px; flex:1}
 .progress-bar.active::after{content:""; position:absolute; inset:0; background:linear-gradient(90deg,transparent,rgba(255,255,255,.35),transparent); animation:shimmer 1.4s infinite}
 @keyframes shimmer{from{transform:translateX(100%)} to{transform:translateX(-100%)}}
 .progress-meta{display:flex; justify-content:space-between; font-size:11px; color:var(--dim); margin-top:6px}
-.steps{display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:12px}
+.steps{display:grid; grid-template-columns:repeat(5,1fr); gap:6px; margin-top:12px}
 .step{
   display:flex; flex-direction:column; align-items:center; gap:4px; text-align:center;
   padding:7px 4px; border-radius:10px; border:1px solid var(--line); background:rgba(8,14,22,.35);
@@ -1214,6 +1363,31 @@ button.big{min-height:46px; padding:11px 20px; font-size:14px; flex:1}
 
 /* results */
 .results-tools{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px}
+.net-box{margin:10px 0 4px; padding:9px 11px; border:1px solid var(--line); border-radius:11px; background:rgba(12,20,30,.55); font-size:11.5px; line-height:1.8}
+.net-box .n-row{display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; align-items:baseline}
+.net-box.bad{border-color:rgba(248,113,113,.4); background:rgba(248,113,113,.07)}
+.net-box.warn{border-color:rgba(251,191,36,.4); background:rgba(251,191,36,.07)}
+.row-actions{display:flex; align-items:center; gap:5px}
+.row-btn{
+  display:inline-flex; align-items:center; gap:4px; cursor:pointer; font-family:inherit;
+  padding:4px 8px; min-height:28px; border-radius:8px; font-size:11px; font-weight:600;
+  color:var(--muted); border:1px solid var(--line); background:rgba(20,33,49,.7); transition:.15s;
+}
+.row-btn:hover:not(:disabled){color:#99f6e4; border-color:rgba(45,212,191,.45); background:rgba(45,212,191,.08)}
+.row-btn:disabled{opacity:.45; cursor:not-allowed}
+.qr-card{max-width:420px; text-align:right}
+.qr-head{display:flex; align-items:center; gap:10px; margin-bottom:10px}
+.qr-head .quit-ico{margin:0; background:rgba(45,212,191,.12); color:var(--accent); border-color:rgba(45,212,191,.3)}
+.qr-head h3{margin:0 0 2px; font-size:14px; text-align:right}
+.qr-tag{color:var(--muted); font-size:10.5px; max-width:100%; overflow:hidden; text-overflow:ellipsis}
+.qr-box{background:#fff; padding:10px; border-radius:16px; display:inline-block; margin:4px auto 10px}
+.qr-box img{width:240px; height:240px; display:block}
+.qr-raw{
+  display:block; direction:ltr; text-align:left; font-family:var(--mono); font-size:10.5px;
+  line-height:1.6; word-break:break-all; max-height:78px; overflow:auto;
+  background:rgba(7,12,18,.7); border:1px solid var(--line); border-radius:10px;
+  padding:8px; margin:8px 0 12px; width:100%; white-space:pre-wrap;
+}
 .filter-chip{
   border:1px solid var(--line); background:rgba(8,14,22,.5); color:var(--muted);
   border-radius:999px; padding:5px 11px; font-size:11.5px; cursor:pointer; font-family:inherit;
@@ -1509,6 +1683,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         <div class="phase-msg" id="statusText">پس از تنظیمات، «شروع تست» را بزنید.</div>
         <div class="progress-track"><div class="progress-bar" id="progressBar"></div></div>
         <div class="progress-meta"><span id="progressCount">۰ از ۰</span><span id="progressPct">۰٪</span></div>
+        <div id="netBox" class="net-box">
+          <div class="n-row"><span>اینترنت سیستم: <b id="netStatus">هنوز بررسی نشده</b></span><span id="netDetail" class="dim">هنگام شروع تست بررسی می‌شود</span></div>
+        </div>
         <div id="goalPanel" style="margin:12px 0 6px;padding:11px 12px;border:1px solid rgba(45,212,191,.25);border-radius:12px;background:rgba(45,212,191,.06)">
           <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:12px">
             <span>هدف تست: <b id="goalLabelText">—</b></span>
@@ -1519,10 +1696,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         </div>
 
         <div class="steps" id="steps">
-          <div class="step" data-step="fetching"><span class="sdot">۱</span><span>دریافت کاندیداها</span></div>
-          <div class="step" data-step="binary"><span class="sdot">۲</span><span>دریافت sing-box</span></div>
-          <div class="step" data-step="testing"><span class="sdot">۳</span><span>تست کانفیگ‌ها</span></div>
-          <div class="step" data-step="reporting"><span class="sdot">۴</span><span>ثبت نتایج</span></div>
+          <div class="step" data-step="netcheck"><span class="sdot">۱</span><span>بررسی اینترنت سیستم</span></div>
+          <div class="step" data-step="fetching"><span class="sdot">۲</span><span>دریافت کاندیداها</span></div>
+          <div class="step" data-step="binary"><span class="sdot">۳</span><span>دریافت sing-box</span></div>
+          <div class="step" data-step="testing"><span class="sdot">۴</span><span>تست کانفیگ‌ها</span></div>
+          <div class="step" data-step="reporting"><span class="sdot">۵</span><span>ثبت نتایج</span></div>
         </div>
 
         <div class="run-actions">
@@ -1560,7 +1738,8 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     </div>
     <div class="row" style="margin-bottom:12px">
       <button class="primary" id="btnZip" disabled></button>
-      <span class="dim" style="font-size:11.5px">ساخت ZIP شامل همهٔ دسته‌ها و کشورها؛ پس از پایان تست فعال می‌شود.</span>
+      <button class="small" id="btnCopyAll" disabled></button>
+      <span class="dim" style="font-size:11.5px">با یک کلیک همهٔ کانفیگ‌های متصل را کپی کنید، یا هر دسته را جداگانه کپی/دانلود کنید.</span>
     </div>
     <div class="exports-grid" id="exportCards"></div>
   </section>
@@ -1609,6 +1788,27 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     </div>
   </div>
 </div>
+<div id="qrOverlay" class="quit-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="qrTitle">
+  <div class="quit-card qr-card">
+    <div class="qr-head">
+      <div class="quit-ico" id="icoQr"></div>
+      <div style="flex:1;min-width:0">
+        <h3 id="qrTitle">QR کانفیگ برای اتصال موبایل / v2rayN</h3>
+        <div id="qrTag" class="mono qr-tag"></div>
+      </div>
+      <button type="button" class="footer-btn" id="btnQrClose" aria-label="بستن" style="padding:5px 9px">✕</button>
+    </div>
+    <div id="qrLoading" class="dim" style="font-size:12px;padding:16px">در حال ساخت QR…</div>
+    <div id="qrBox" class="qr-box hidden"><img id="qrImg" alt="QR کانفیگ"></div>
+    <div id="qrError" class="alert bad hidden" style="text-align:right;margin:8px 0"></div>
+    <div id="qrRaw" class="qr-raw"></div>
+    <div class="quit-actions" id="qrActions">
+      <button type="button" class="primary" id="btnQrCopy">کپی کانفیگ</button>
+      <button type="button" class="ghost" id="btnQrDownload">دانلود QR</button>
+      <button type="button" class="ghost" id="btnQrClose2">بستن</button>
+    </div>
+  </div>
+</div>
 <div id="toast"></div>
 <script>
 (function(){
@@ -1638,7 +1838,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     shield: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4.5 6v6c0 4.6 3.2 7.6 7.5 9 4.3-1.4 7.5-4.4 7.5-9V6L12 3Z"/></svg>',
     inbox: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z"/><path d="M4 13h4l2 3h4l2-3h4"/></svg>',
     update: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg>',
-    power: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>'
+    power: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>',
+    copy: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
+    qr: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3M14 20h7"/></svg>'
   };
 
   function setIcons(){
@@ -1651,6 +1853,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     $('icoSearch').innerHTML = ICONS.search;
     $('icoUpdate').innerHTML = ICONS.update;
     $('icoQuit').innerHTML = ICONS.power;
+    $('icoQr').innerHTML = ICONS.qr;
     $('btnQuitApp').innerHTML = ICONS.power + ' خروج از برنامه';
     $('btnUpdateInstall').innerHTML = ICONS.update + ' به‌روزرسانی و راه‌اندازی مجدد';
     $('toggleToken').innerHTML = ICONS.eye;
@@ -1659,6 +1862,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     $('btnStop').innerHTML = ICONS.stop + ' توقف';
     $('btnGeminiLogin').innerHTML = ICONS.gem + ' بررسی جمینای (بدون نیاز به ورود)';
     $('btnZip').innerHTML = ICONS.download + ' دانلود همهٔ خروجی‌ها (ZIP)';
+    $('btnCopyAll').innerHTML = ICONS.copy + ' کپی همهٔ کانفیگ‌های متصل';
+    $('btnQrCopy').innerHTML = ICONS.copy + ' کپی کانفیگ';
+    $('btnQrDownload').innerHTML = ICONS.download + ' دانلود QR';
   }
 
   function el(tag, attrs, children){
@@ -1746,9 +1952,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     const pillText = $('phasePillText');
     const pillKind = phase === 'done' ? 'ok' : (phase === 'failed' ? 'bad' : (running ? 'info' : (phase === 'stopped' ? 'warn' : '')));
     pill.className = 'chip ' + pillKind;
-    const pillLabels = {idle:'آماده', starting:'در حال شروع', running:'در حال اجرا', fetching:'دریافت کاندیداها', binary:'دریافت هسته', testing:'در حال تست', reporting:'ثبت نتایج', done:'پایان یافته', stopped:'متوقف شده', failed:'خطا'};
+    const pillLabels = {idle:'آماده', starting:'در حال شروع', running:'در حال اجرا', netcheck:'بررسی اینترنت', fetching:'دریافت کاندیداها', binary:'دریافت هسته', testing:'در حال تست', reporting:'ثبت نتایج', done:'پایان یافته', stopped:'متوقف شده', failed:'خطا'};
     pillText.textContent = pillLabels[phase] || st.message || phase;
-    const titleLabels = {idle:'آماده برای شروع', starting:'آماده‌سازی…', fetching:'دریافت کاندیداها از سرور', binary:'دریافت sing-box', testing:'تست کانفیگ‌ها از اینترنت شما', reporting:'ثبت نتایج در پنل', done:'تست با موفقیت تمام شد', stopped:'تست متوقف شد', failed:'اجرا با خطا مواجه شد'};
+    const titleLabels = {idle:'آماده برای شروع', starting:'آماده‌سازی…', netcheck:'بررسی اتصال و سرعت اینترنت سیستم', fetching:'دریافت کاندیداها از سرور', binary:'دریافت sing-box', testing:'تست کانفیگ‌ها از اینترنت شما', reporting:'ثبت نتایج در پنل', done:'تست با موفقیت تمام شد', stopped:'تست متوقف شد', failed:'اجرا با خطا مواجه شد'};
     $('phaseTitle').textContent = (phase === 'done' && st.goal_reached) ? 'هدف تست محقق شد ✅' : (titleLabels[phase] || (running ? 'در حال اجرا…' : 'آماده برای شروع'));
     $('statusText').textContent = st.error ? '' : (st.message || (phase === 'idle' ? 'پس از تنظیمات، «شروع تست» را بزنید.' : ''));
     const errBox = $('errorBox');
@@ -1775,7 +1981,34 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       + ' • دور: ' + faNum(st.rounds || 0)
       + (st.max_total ? (' • سقف: ' + faNum(st.max_total)) : '');
 
-    const order = {fetching:0, binary:1, testing:2, reporting:3};
+    const net = st.internet || {};
+    const netBox = $('netBox');
+    netBox.classList.remove('bad', 'warn');
+    if (net.checking || phase === 'netcheck') {
+      $('netStatus').textContent = 'در حال بررسی…';
+      $('netDetail').textContent = 'اتصال و سرعت پایه سنجیده می‌شود';
+    } else if (!net.checked) {
+      $('netStatus').textContent = 'هنوز بررسی نشده';
+      $('netDetail').textContent = 'هنگام شروع تست بررسی می‌شود';
+    } else if (net.reachable === false) {
+      netBox.classList.add('bad');
+      $('netStatus').textContent = 'قطع / در دسترس نیست';
+      $('netDetail').textContent = (net.error || '').slice(0, 140);
+    } else if (net.sufficient === false) {
+      netBox.classList.add('bad');
+      $('netStatus').textContent = 'متصل — سرعت ناکافی';
+      $('netDetail').textContent = (net.error || '').slice(0, 180);
+    } else {
+      const parts = [];
+      if (net.speed_mbps !== null && net.speed_mbps !== undefined) parts.push('سرعت پایه: ' + faNum(Number(net.speed_mbps).toFixed(2)) + ' Mbps');
+      if (net.latency_ms !== null && net.latency_ms !== undefined) parts.push('تأخیر: ' + faNum(Math.round(net.latency_ms)) + ' ms');
+      if (net.required_mbps) parts.push('حداقل لازم: ' + faNum(Number(net.required_mbps).toFixed(2)) + ' Mbps');
+      $('netStatus').textContent = 'متصل';
+      if (net.warning) { netBox.classList.add('warn'); $('netDetail').textContent = net.warning; }
+      else $('netDetail').textContent = parts.join(' • ');
+    }
+
+    const order = {netcheck:0, fetching:1, binary:2, testing:3, reporting:4};
     const idx = order[phase];
     document.querySelectorAll('#steps .step').forEach((s, i) => {
       s.classList.remove('active','done');
@@ -1835,6 +2068,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 
   function renderExports(st){
     const s = st.summary || {};
+    const exportSig = JSON.stringify(s) + '|' + (st.phase || '');
+    if (state._exportsSig === exportSig) return;
+    state._exportsSig = exportSig;
     const defs = [
       ['connected', ICONS.shield, 'کانفیگ‌های متصل', 'اتصال ۲xx + دانلود موفق با سرعت بالای حد مجاز'],
       ['fast', ICONS.speed, 'کانفیگ‌های سریع', 'متصل با سرعت بالای آستانهٔ سریع'],
@@ -1847,9 +2083,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     for (const [key, ico, title, desc] of defs) {
       const count = Number(s[key] || 0);
       const disabled = count === 0;
-      const btnPlain = el('button', {cls:'small', title:'کپی/دانلود لینک‌های ساده'}, [el('span', {cls:'btn-ico', html:ICONS.link}), el('span', {text:'.txt'})]);
+      const btnCopy = el('button', {cls:'small', title:'کپی همهٔ لینک‌های این دسته'}, [el('span', {cls:'btn-ico', html:ICONS.copy}), el('span', {text:'کپی'})]);
+      const btnPlain = el('button', {cls:'small', title:'دانلود لینک‌های ساده'}, [el('span', {cls:'btn-ico', html:ICONS.link}), el('span', {text:'.txt'})]);
       const btnSub = el('button', {cls:'small primary', title:'دانلود سابسکریپشن base64'}, [el('span', {cls:'btn-ico', html:ICONS.download}), el('span', {text:'-sub.txt'})]);
-      btnPlain.disabled = disabled; btnSub.disabled = disabled;
+      btnCopy.disabled = disabled; btnPlain.disabled = disabled; btnSub.disabled = disabled;
+      btnCopy.addEventListener('click', () => copyAllConfigs(key, btnCopy));
       btnPlain.addEventListener('click', () => { window.location.href = '/api/export?category=' + key + '&format=plain'; });
       btnSub.addEventListener('click', () => { window.location.href = '/api/export?category=' + key + '&format=base64'; });
       box.appendChild(el('div', {cls:'export-card ' + key}, [
@@ -1859,10 +2097,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
           el('div', {cls:'e-count', text:faNum(count)})
         ]),
         el('div', {cls:'e-desc', text:desc}),
-        el('div', {cls:'e-actions'}, [btnPlain, btnSub])
+        el('div', {cls:'e-actions'}, [btnCopy, btnPlain, btnSub])
       ]));
     }
     $('btnZip').disabled = !(st.phase === 'done' && s.connected !== undefined);
+    $('btnCopyAll').disabled = !(Number(s.connected || 0) > 0);
   }
 
   function setupResultsTools(){
@@ -1918,12 +2157,15 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 
   function renderResults(st){
     const all = Array.isArray(st.results) ? st.results : [];
+    const resultSig = state.filter + '|' + state.search + '|' + state.sort + '|' + JSON.stringify(all);
+    if (state._resultsSig === resultSig) return;
+    state._resultsSig = resultSig;
     const {results} = filteredResults(st);
     $('resultCount').textContent = faNum(all.length);
     const maxSpeed = Math.max(1, ...all.map(r => Number(r.speed_mbps || 0)));
     const table = $('resultsTable');
     table.innerHTML = '';
-    const cols = ['وضعیت','تگ','پروتکل','سرور','تاخیر','دانلود اسپید','SNI / Cloudflare','جمینای','گوگل','کشور','خطا'];
+    const cols = ['وضعیت','عملیات','تگ','پروتکل','سرور','تاخیر','دانلود اسپید','SNI / Cloudflare','جمینای','گوگل','کشور','خطا'];
     table.appendChild(el('thead', {}, [el('tr', {}, cols.map(t => el('th', {text:t})))]));
     const body = el('tbody');
     if (!results.length) {
@@ -1932,7 +2174,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         el('div', {cls:'e-title', text: all.length ? 'نتیجه‌ای با این فیلتر پیدا نشد' : 'هنوز نتیجه‌ای نیست'}),
         el('div', {cls:'e-desc', text: all.length ? 'فیلتر یا جستجو را تغییر دهید.' : 'پس از شروع تست، نتایج به‌صورت زنده اینجا نمایش داده می‌شوند.'})
       ]);
-      body.appendChild(el('tr', {}, [el('td', {colspan:'11', style:'border:none;padding:0'}, [empty])]));
+      body.appendChild(el('tr', {}, [el('td', {colspan:'12', style:'border:none;padding:0'}, [empty])]));
     }
     for (const r of results) {
       let stBadge;
@@ -1951,9 +2193,15 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       else if (r.sni_status === 'edge_unreachable') sniCell = badge('لبهٔ CF نیست', 'warn', false);
       else sniCell = el('span', {cls:'dim', text:'—'});
       const isVariant = r.cf_variant || /-cf-/.test(r.tag || '');
+      const btnCopy = el('button', {type:'button', cls:'row-btn', title:'کپی این کانفیگ'}, [el('span', {cls:'btn-ico', html:ICONS.copy}), el('span', {text:'کپی'})]);
+      const btnQr = el('button', {type:'button', cls:'row-btn', title:'نمایش QR برای اتصال موبایل / v2rayN'}, [el('span', {cls:'btn-ico', html:ICONS.qr}), el('span', {text:'QR'})]);
+      if (!r.tag) { btnCopy.disabled = true; btnQr.disabled = true; }
+      btnCopy.addEventListener('click', (ev) => { ev.stopPropagation(); copySingleConfig(r.tag, btnCopy); });
+      btnQr.addEventListener('click', (ev) => { ev.stopPropagation(); openQrModal(r.tag); });
       const row = el('tr', {}, [
         el('td', {}, [stBadge, r.fast ? badge('FAST', 'warn', false) : null,
           isVariant ? badge('IP تمیز', 'info', false) : null]),
+        el('td', {}, [el('div', {cls:'row-actions'}, [btnCopy, btnQr])]),
         el('td', {}, [el('span', {cls:'mono', text:esc(r.tag || '')})]),
         el('td', {}, [badge(esc(r.scheme || '?'), 'info', false)]),
         el('td', {}, [el('span', {cls:'mono', text:esc((r.server || '') + (r.port ? ':' + r.port : ''))})]),
@@ -2100,6 +2348,167 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     return false;
   }
 
+  let qrState = {tag:'', raw:''};
+
+  async function copyText(text){
+    const value = String(text === null || text === undefined ? '' : text);
+    if (!value) return false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch (e) { /* fall through to execCommand */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = value;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-1000px';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return ok;
+    } catch (e) { return false; }
+  }
+
+  async function fetchConfigRaw(tag){
+    const res = await fetch('/api/link?tag=' + encodeURIComponent(tag), {cache:'no-store'});
+    let data = {};
+    try { data = await res.json(); } catch (e) { /* non-json */ }
+    if (!res.ok || !data.ok || !data.raw) {
+      throw new Error((data && data.error) || ('خطا در دریافت کانفیگ (' + res.status + ')'));
+    }
+    return data;
+  }
+
+  async function copySingleConfig(tag, btn){
+    if (!tag) return;
+    const old = btn ? btn.innerHTML : '';
+    try {
+      if (btn) btn.disabled = true;
+      const data = await fetchConfigRaw(tag);
+      const ok = await copyText(data.raw + '\n');
+      if (!ok) {
+        openQrModal(tag);
+        toast('کپی مستقیم ممکن نشد؛ کانفیگ را از پنجرهٔ باز شده کپی کنید.', 'warn');
+        return;
+      }
+      toast('✅ کانفیگ «' + tag + '» کپی شد.', 'ok');
+      if (btn) {
+        btn.innerHTML = ICONS.check + ' کپی شد';
+        setTimeout(() => { if (btn.isConnected) btn.innerHTML = old; }, 1400);
+      }
+    } catch (e) {
+      toast((e && e.message) || 'خطا در کپی کانفیگ', 'bad');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function copyAllConfigs(category, btn){
+    const cat = category || 'connected';
+    const wasDisabled = !!(btn && btn.disabled);
+    try {
+      if (btn) btn.disabled = true;
+      const res = await fetch('/api/export?category=' + encodeURIComponent(cat) + '&format=plain', {cache:'no-store'});
+      if (!res.ok) {
+        let msg = 'خطا در دریافت کانفیگ‌ها (' + res.status + ')';
+        try { const j = await res.json(); if (j && j.error) msg = j.error; } catch (e) {}
+        toast(msg, 'bad');
+        return;
+      }
+      const text = (await res.text()).trim();
+      if (!text) { toast('کانفیگی برای کپی در این دسته پیدا نشد.', 'warn'); return; }
+      const ok = await copyText(text + '\n');
+      if (!ok) { toast('کپی در کلیپ‌بورد ممکن نشد؛ دسترسی Clipboard مرورگر را بررسی کنید.', 'bad'); return; }
+      const count = text.split(/\r?\n/).filter(x => x.trim()).length;
+      toast('✅ ' + faNum(count) + ' کانفیگ کپی شد.', 'ok');
+    } catch (e) {
+      toast('خطا در کپی کانفیگ‌ها: ' + ((e && e.message) || e), 'bad');
+    } finally {
+      if (btn) btn.disabled = wasDisabled;
+    }
+  }
+
+  function openQrModal(tag){
+    if (!tag) return;
+    qrState = {tag: tag, raw: ''};
+    $('qrTag').textContent = tag;
+    $('qrRaw').textContent = '';
+    $('qrError').classList.add('hidden');
+    $('qrError').textContent = '';
+    $('qrBox').classList.add('hidden');
+    $('qrLoading').classList.remove('hidden');
+    $('qrImg').removeAttribute('src');
+    $('btnQrCopy').disabled = true;
+    $('btnQrDownload').disabled = true;
+    $('qrOverlay').classList.remove('hidden');
+    fetchConfigRaw(tag).then(data => {
+      if (qrState.tag !== tag) return;
+      qrState.raw = data.raw;
+      $('qrRaw').textContent = data.raw;
+      $('btnQrCopy').disabled = false;
+      $('btnQrDownload').disabled = false;
+      $('qrLoading').classList.add('hidden');
+      const img = $('qrImg');
+      img.onload = () => {
+        if (qrState.tag !== tag) return;
+        $('qrBox').classList.remove('hidden');
+      };
+      img.onerror = () => {
+        if (qrState.tag !== tag) return;
+        $('qrLoading').classList.add('hidden');
+        $('qrError').classList.remove('hidden');
+        $('qrError').textContent = 'ساخت QR ناموفق بود.';
+      };
+      img.src = '/api/qr?tag=' + encodeURIComponent(tag) + '&t=' + Date.now();
+    }).catch(e => {
+      if (qrState.tag !== tag) return;
+      $('qrLoading').classList.add('hidden');
+      $('qrError').classList.remove('hidden');
+      $('qrError').textContent = (e && e.message) || 'خطا در دریافت کانفیگ';
+    });
+  }
+
+  function closeQrModal(){
+    $('qrOverlay').classList.add('hidden');
+    qrState = {tag:'', raw:''};
+    $('qrImg').removeAttribute('src');
+    $('qrRaw').textContent = '';
+  }
+
+  async function copyQrConfig(){
+    if (!qrState.raw) { toast('کانفیگ هنوز آماده نیست.', 'warn'); return; }
+    const ok = await copyText(qrState.raw);
+    if (ok) toast('✅ کانفیگ کپی شد.', 'ok');
+    else toast('کپی ناموفق بود؛ متن کانفیگ را دستی انتخاب و کپی کنید.', 'bad');
+  }
+
+  async function downloadQrSvg(){
+    if (!qrState.tag) return;
+    try {
+      const res = await fetch('/api/qr?tag=' + encodeURIComponent(qrState.tag) + '&t=' + Date.now(), {cache:'no-store'});
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safe = String(qrState.tag).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40) || 'config';
+      a.href = url;
+      a.download = 'proxgate-' + safe + '.svg';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      toast('فایل QR دانلود شد.', 'ok');
+    } catch (e) {
+      toast('دانلود QR ناموفق بود: ' + ((e && e.message) || e), 'bad');
+    }
+  }
+
   async function startTest(){
     const errBox = $('errorBox');
     errBox.classList.add('hidden');
@@ -2186,6 +2595,12 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       finally { btn.disabled = false; }
     });
     $('btnZip').addEventListener('click', () => { window.location.href = '/api/export-all'; });
+    $('btnCopyAll').addEventListener('click', (ev) => copyAllConfigs('connected', ev.currentTarget));
+    $('btnQrClose').addEventListener('click', closeQrModal);
+    $('btnQrClose2').addEventListener('click', closeQrModal);
+    $('btnQrCopy').addEventListener('click', copyQrConfig);
+    $('btnQrDownload').addEventListener('click', downloadQrSvg);
+    $('qrOverlay').addEventListener('click', (ev) => { if (ev.target === $('qrOverlay')) closeQrModal(); });
     $('btnCheckUpdate').addEventListener('click', async () => {
       state.pendingCheck = true;
       const btn = $('btnCheckUpdate');
@@ -2256,7 +2671,10 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       autoFetchToken(false);
     });
     document.addEventListener('keydown', (ev) => {
-      if (ev.key === 'Escape') $('quitOverlay').classList.add('hidden');
+      if (ev.key === 'Escape') {
+        $('quitOverlay').classList.add('hidden');
+        closeQrModal();
+      }
       if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !(state.data && state.data.running)) { ev.preventDefault(); startTest(); }
     });
   }
@@ -2356,6 +2774,16 @@ class LocalHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Content-Disposition", 'attachment; filename="%s"' % filename)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_svg(self, data: bytes, filename: str = "proxgate-qr.svg") -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Disposition", 'inline; filename="%s"' % filename)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
@@ -2488,6 +2916,31 @@ class LocalHandler(BaseHTTPRequestHandler):
             runtime = getattr(self.server, "runtime_info", {}) or {}
             data_dir = runtime.get("data_dir") or local_probe.default_data_dir()
             return self._send_json(200, {"ok": True, "settings": load_saved_settings(data_dir)})
+        if parsed.path in ("/api/link", "/api/qr"):
+            qs = urllib.parse.parse_qs(parsed.query)
+            tag = str((qs.get("tag") or [""])[0] or "").strip()
+            with STATE.lock:
+                creds = dict(STATE.creds)
+                params = dict(STATE.params)
+            if not creds.get("server"):
+                return self._send_json(400, {"ok": False, "error": "ابتدا تست را شروع کنید"})
+            if not tag:
+                return self._send_json(400, {"ok": False, "error": "تگ کانفیگ مشخص نیست"})
+            try:
+                raw = _fetch_local_link(creds, params, tag)
+            except Exception as exc:               # noqa: BLE001
+                msg = str(exc)[:200]
+                if "not found" in msg.lower():
+                    msg = "کانفیگ در سرور پیدا نشد"
+                return self._send_json(404, {"ok": False, "error": msg})
+            if parsed.path == "/api/link":
+                return self._send_json(200, {"ok": True, "tag": tag, "raw": raw})
+            try:
+                svg = make_qr_svg(raw)
+            except Exception as exc:               # noqa: BLE001
+                return self._send_json(500, {"ok": False, "error": str(exc)[:200]})
+            safe = "".join(ch for ch in tag if ch.isalnum() or ch in "-_.")[:48] or "config"
+            return self._send_svg(svg, "proxgate-%s.svg" % safe)
         if parsed.path == "/api/export":
             qs = urllib.parse.parse_qs(parsed.query)
             category = (qs.get("category") or ["connected"])[0]

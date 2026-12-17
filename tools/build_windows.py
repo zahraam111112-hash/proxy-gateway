@@ -156,8 +156,8 @@ def main() -> int:
         "version": app_ver,
         "sha256": sha256(exe),
         "size": exe.stat().st_size,
-        "notes": ("تست هدف‌محور با ادامهٔ خودکار تا رسیدن به تعداد هدف (مثلاً ۱۰ کانفیگ جمینای سریع) + "
-                  "اجرای کامل پس‌زمینه بدون پنجره‌های CMD + اتصال خودکار به پنل عمومی"),
+        "notes": ("کپی همهٔ کانفیگ‌های متصل با یک کلیک، کپی تکی هر کانفیگ و QR کد برای اتصال موبایل/v2rayN + "
+                  "تست هدف‌محور با ادامهٔ خودکار + اجرای پس‌زمینه بدون پنجرهٔ CMD"),
         "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     (DIST / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

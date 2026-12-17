@@ -91,6 +91,125 @@ LOCAL_BATCH_SIZE = 8
 LOCAL_SPEED_SAMPLE_S = 2.0
 
 
+def _direct_http_get(url: str, timeout_s: float = 6.0, max_bytes: int = 0,
+                     max_time_s: float | None = None) -> dict:
+    """Direct (no tunnel) HTTP GET used to check the laptop's own internet."""
+    out = {"status": 0, "bytes": 0, "elapsed_s": 0.0, "error": ""}
+    started = time.perf_counter()
+    try:
+        req = urllib.request.Request(
+            str(url), headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=max(1.0, float(timeout_s))) as resp:
+            out["status"] = int(getattr(resp, "status", 200) or 0)
+            if max_bytes > 0:
+                total = 0
+                while total < max_bytes:
+                    if max_time_s and (time.perf_counter() - started) >= max_time_s:
+                        break
+                    try:
+                        chunk = resp.read(min(65536, max_bytes - total))
+                    except Exception as exc:           # noqa: BLE001
+                        out["error"] = str(exc)[:140]
+                        break
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                out["bytes"] = total
+    except Exception as exc:                           # noqa: BLE001
+        out["error"] = str(exc)[:160]
+    out["elapsed_s"] = max(0.0, time.perf_counter() - started)
+    return out
+
+
+def check_local_internet(*, test_url: str = "https://www.gstatic.com/generate_204",
+                         speed_url: str = DEFAULT_SPEED_URL,
+                         speed_bytes: int = 1_000_000,
+                         timeout_s: float = 5.0,
+                         speed_timeout_s: float = 10.0,
+                         max_speed_s: float = 6.0,
+                         required_mbps: float = 0.0,
+                         measure_speed: bool = True) -> dict:
+    """Verify the user's own internet is up and fast enough before testing.
+
+    If the local connection is offline or slower than the threshold required
+    by the test goal, configs will all appear dead even though they are fine.
+    The caller can then abort without posting false "dead" results to the
+    panel's per-device/network profile memory.
+    """
+    required = max(0.0, float(required_mbps or 0.0))
+    result = {
+        "checked": True,
+        "checking": False,
+        "reachable": False,
+        "latency_ms": None,
+        "speed_mbps": None,
+        "speed_bytes": 0,
+        "speed_error": "",
+        "speed_skipped": not measure_speed,
+        "required_mbps": round(required, 3),
+        "sufficient": False,
+        "warning": "",
+        "error": "",
+        "tested_url": "",
+        "checked_at": time.time(),
+    }
+    candidates = [test_url, GOOGLE_URL, "https://cp.cloudflare.com/generate_204"]
+    seen: set[str] = set()
+    last_error = ""
+    for url in candidates:
+        url = str(url or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        probe = _direct_http_get(url, timeout_s=timeout_s)
+        status = int(probe.get("status") or 0)
+        if 200 <= status < 400 and not (probe.get("error") and not status):
+            result["reachable"] = True
+            result["latency_ms"] = round(float(probe.get("elapsed_s") or 0.0) * 1000.0, 1)
+            result["tested_url"] = url
+            break
+        if not last_error:
+            last_error = probe.get("error") or ("HTTP %d" % status if status else "connection failed")
+    if not result["reachable"]:
+        result["error"] = "اتصال اینترنت سیستم شما برقرار نیست (%s)" % (last_error or "no connection")
+        return result
+
+    if not measure_speed:
+        result["sufficient"] = True
+        return result
+
+    sample_bytes = int(max(65536, min(int(speed_bytes or 1_000_000), 10_000_000)))
+    speed = _direct_http_get(speed_url, timeout_s=speed_timeout_s,
+                             max_bytes=sample_bytes, max_time_s=max_speed_s)
+    s_status = int(speed.get("status") or 0)
+    s_bytes = int(speed.get("bytes") or 0)
+    elapsed = float(speed.get("elapsed_s") or 0.0)
+    result["speed_bytes"] = s_bytes
+    if s_status in (200, 206) and s_bytes >= 16384 and elapsed > 0:
+        mbps = s_bytes * 8.0 / elapsed / 1_000_000.0
+        result["speed_mbps"] = round(mbps, 2)
+        if speed.get("error"):
+            result["speed_error"] = str(speed.get("error"))[:120]
+    else:
+        result["speed_error"] = str(speed.get("error") or (
+            "HTTP %d" % s_status if s_status else "no speed data"))[:120]
+
+    if result["speed_mbps"] is None:
+        result["sufficient"] = True
+        result["warning"] = "سرعت اینترنت سیستم قابل اندازه‌گیری نشد؛ اتصال برقرار است و تست ادامه پیدا می‌کند."
+        return result
+    if required > 0 and result["speed_mbps"] < required:
+        result["sufficient"] = False
+        result["error"] = (
+            "سرعت اینترنت سیستم شما %.2f Mbps است که از حداقل سرعت لازم برای این هدف "
+            "(%.2f Mbps) کمتر است؛ تست کانفیگ‌ها به‌احتمال زیاد ناموفق می‌شود. "
+            "اتصال اینترنت خود را بررسی کنید یا آستانهٔ سرعت/هدف را کاهش دهید."
+            % (result["speed_mbps"], required))
+        return result
+    result["sufficient"] = True
+    return result
+
+
 def _hidden_process_kwargs() -> dict:
     """Prevent console windows from flashing when spawning helper processes.
 

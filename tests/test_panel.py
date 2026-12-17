@@ -478,6 +478,24 @@ def test_public_local_client_page_and_gui_download(panel_env):
         assert "X-Forwarded-Prefix" not in res.headers
 
 
+
+def test_local_link_endpoint_returns_single_raw_config(panel_env):
+    _, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        link = client.get("/api/local/link?tag=ss-1", headers=_auth())
+        assert link.status_code == 200
+        data = link.json()
+        assert data["ok"] is True and data["tag"] == "ss-1"
+        assert data["raw"] == "ss://YWVzLTI1Ni1nY206cGFzcw==@5.6.7.8:8388#local"
+        assert data["scheme"] == "ss"
+        token_link = client.get("/api/local/link?tag=vless-2",
+                                headers={"X-Probe-Token": "tok-test-123"})
+        assert token_link.status_code == 200
+        assert token_link.json()["raw"].startswith("vless://u@1.2.3.4:443")
+        assert client.get("/api/local/link?tag=ss-1").status_code == 401
+        assert client.get("/api/local/link", headers=_auth()).status_code == 400
+        assert client.get("/api/local/link?tag=does-not-exist", headers=_auth()).status_code == 404
+
 def test_local_results_are_separated_per_client(panel_env):
     _, base, *_ = panel_env
     headers = {**_auth(), "X-Requested-With": "proxgate-panel"}

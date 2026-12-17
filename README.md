@@ -278,6 +278,17 @@ without a terminal or SSH tunnel:
    All helper processes (sing-box batches, headless Gemini browser) are
    spawned with `CREATE_NO_WINDOW`/hidden startup-info on Windows, so no CMD
    or console windows flash while the app runs in the background.
+   **Copy, QR and internet preflight:** in the results table every row has
+   «کپی» (copies the raw share link via the authenticated server-side
+   `/api/local/link?tag=...` lookup) and «QR» (opens a scannable SVG QR code
+   for v2rayN/mobile import, generated locally with the pure-Python `qrcode`
+   dependency). «کپی همهٔ کانفیگ‌های متصل» copies all connected configs from
+   the current profile in one click, and each export category card also has
+   its own copy button. Before any round, the local app measures the system's
+   own internet reachability and baseline download speed; if offline or below
+   the goal's required speed threshold it aborts with a clear message, and if
+   the connection drops/slows during an all-failed batch it discards that
+   batch instead of posting false "dead" tags to the profile memory.
    **Auto-update:** on startup (and periodically every 6 hours) ProxGateLocal
    checks the public manifest at `<panel>/local-client/update.json` (HTTPS
    required; plain HTTP is accepted only for loopback development). When a
@@ -467,7 +478,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-269 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
+277 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,
 Xray transports/ciphers, Cloudflare clean-IP rescue and SNI diagnosis,

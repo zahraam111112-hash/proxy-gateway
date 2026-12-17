@@ -669,6 +669,47 @@ class PanelController:
             "results": items,
         }
 
+    def _local_raw_by_tag(self, entries: list[dict] | None = None) -> dict[str, str]:
+        if entries is None:
+            entries, _ = self._candidate_entries()
+        raw_by_tag = {item["tag"]: item["raw"] for item in entries}
+        raw_by_tag.update(self.store.pool_raw())
+        # Clean-IP alternatives are generated deterministically from the
+        # current top edge IPs, so variant results can be exported/copied too.
+        clean_values = cloudflare.clean_ip_values(self.store.cf_ips(), limit=2)
+        if clean_values:
+            for item in entries:
+                info = self._cached_link_info(item["raw"])
+                link = info.get("link")
+                if not link or not info.get("cf_fronted"):
+                    continue
+                for ip in clean_values:
+                    variant = cloudflare.make_cf_link(link, ip)
+                    if variant.raw:
+                        raw_by_tag[variant.tag] = variant.raw
+        return raw_by_tag
+
+    def local_link(self, tag: str) -> dict:
+        """Return the raw share link for one candidate/result tag.
+
+        Used by the local GUI for per-config copy and QR generation; the tag
+        is looked up in the same raw map that backs local exports (including
+        clean-IP variants).
+        """
+        tag = str(tag or "").strip()
+        if not tag:
+            raise ValueError("tag is required")
+        entries, _ = self._candidate_entries()
+        raw_by_tag = self._local_raw_by_tag(entries)
+        raw = raw_by_tag.get(tag)
+        if not raw:
+            raise LookupError("config not found")
+        info = self._cached_link_info(raw)
+        return {"ok": True, "tag": tag, "raw": raw,
+                "scheme": info.get("scheme", ""),
+                "server": info.get("server", ""),
+                "port": info.get("port", 0)}
+
     def local_export(self, fmt: str = "base64", category: str = "connected",
                      client: str | None = None, region: str | None = None,
                      country: str | None = None, network: str | None = None,
@@ -690,21 +731,7 @@ class PanelController:
         chosen, chosen_row = self._resolve_local_profile(profile, client, network)
         stored = self.store.local_results(profile=chosen) if chosen else {}
         entries, _ = self._candidate_entries()
-        raw_by_tag = {item["tag"]: item["raw"] for item in entries}
-        raw_by_tag.update(self.store.pool_raw())
-        # Clean-IP alternatives are generated deterministically from the
-        # current top edge IPs, so variant results can be exported too.
-        clean_values = cloudflare.clean_ip_values(self.store.cf_ips(), limit=2)
-        if clean_values:
-            for item in entries:
-                info = self._cached_link_info(item["raw"])
-                link = info.get("link")
-                if not link or not info.get("cf_fronted"):
-                    continue
-                for ip in clean_values:
-                    variant = cloudflare.make_cf_link(link, ip)
-                    if variant.raw:
-                        raw_by_tag[variant.tag] = variant.raw
+        raw_by_tag = self._local_raw_by_tag(entries)
 
         def matches(entry: dict) -> bool:
             if not isinstance(entry, dict):
@@ -1273,6 +1300,13 @@ class PanelHandler(BaseHTTPRequestHandler):
                 country = (qs.get("country") or [None])[0]
                 return self._send_json(200, controller.local_export(
                     fmt, category, client, region, country, network, profile))
+            if parsed.path == "/api/local/link":
+                qs = parse_qs(parsed.query)
+                tag = (qs.get("tag") or [""])[0]
+                try:
+                    return self._send_json(200, controller.local_link(tag))
+                except LookupError as exc:
+                    return self._send_json(404, {"ok": False, "error": str(exc)})
             if parsed.path == "/api/local/agent":
                 return self._send_download_text(
                     controller.local_agent_script(), "local_probe.py",

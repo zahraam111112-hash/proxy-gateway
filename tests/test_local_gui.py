@@ -467,9 +467,21 @@ def test_update_requires_https_and_strict_manifest(monkeypatch):
     assert local_gui.main(["--host", "0.0.0.0"]) == 2
 
 
+def _ok_internet(**kwargs):
+    return {
+        "checked": True, "checking": False, "reachable": True,
+        "latency_ms": 15.0, "speed_mbps": 50.0, "speed_bytes": 1_000_000,
+        "speed_error": "", "speed_skipped": not kwargs.get("measure_speed", True),
+        "required_mbps": kwargs.get("required_mbps", 0), "sufficient": True,
+        "warning": "", "error": "", "tested_url": "https://www.gstatic.com/generate_204",
+        "checked_at": 1.0,
+    }
+
+
 def test_run_job_continues_across_rounds_until_goal_reached(monkeypatch):
     from proxgate import local_probe
     local_gui.STOP_EVENT.clear()
+    monkeypatch.setattr(local_probe, "check_local_internet", lambda **kw: _ok_internet(**kw))
     batches = [
         [{"tag": "a1", "profile": {}}, {"tag": "a2", "profile": {}}],
         [{"tag": "b1", "profile": {}}],
@@ -530,6 +542,7 @@ def test_run_job_continues_across_rounds_until_goal_reached(monkeypatch):
 def test_run_job_stops_when_candidates_exhausted_without_goal(monkeypatch):
     from proxgate import local_probe
     local_gui.STOP_EVENT.clear()
+    monkeypatch.setattr(local_probe, "check_local_internet", lambda **kw: _ok_internet(**kw))
     candidates_seq = [[{"tag": "x1", "profile": {}}], []]
 
     def fake_api(server, path, **kwargs):
@@ -559,3 +572,144 @@ def test_run_job_stops_when_candidates_exhausted_without_goal(monkeypatch):
     assert snap["phase"] == "done" and snap["goal_reached"] is False
     assert snap["goal_hit"] == 0 and snap["tested_total"] == 1
     assert "همهٔ کاندیداهای موجود" in snap["message"]
+
+
+def test_run_job_aborts_before_fetching_when_local_internet_is_down(monkeypatch):
+    from proxgate import local_probe
+    local_gui.STOP_EVENT.clear()
+    calls = []
+    monkeypatch.setattr(local_probe, "check_local_internet", lambda **kw: {
+        "checked": True, "checking": False, "reachable": False,
+        "latency_ms": None, "speed_mbps": None, "required_mbps": 0.5,
+        "sufficient": False, "warning": "",
+        "error": "اتصال اینترنت سیستم شما برقرار نیست (offline)",
+    })
+    monkeypatch.setattr(local_probe, "api_request",
+                        lambda *a, **k: calls.append((a, k)) or {})
+    params, creds = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "tok", "network": "wifi"})
+    try:
+        local_gui.run_job(params, creds)
+        snap = local_gui.STATE.snapshot()
+    finally:
+        local_gui.STATE.update(running=False)
+    assert snap["phase"] == "failed" and snap["running"] is False
+    assert snap["results"] == []
+    assert snap["internet"]["reachable"] is False
+    assert "برقرار نیست" in snap["error"]
+    assert calls == []                       # candidates never fetched, nothing marked dead
+
+
+def test_run_job_discards_failed_batch_when_local_internet_slows_mid_run(monkeypatch):
+    from proxgate import local_probe
+    local_gui.STOP_EVENT.clear()
+    checks = []
+    reports = []
+
+    def fake_check(**kwargs):
+        checks.append(kwargs)
+        if len(checks) == 1:
+            return _ok_internet(**kwargs)
+        if not kwargs.get("measure_speed", True):
+            return _ok_internet(**kwargs)
+        return {
+            "checked": True, "checking": False, "reachable": True,
+            "latency_ms": 200.0, "speed_mbps": 0.05, "required_mbps": kwargs.get("required_mbps", 0),
+            "sufficient": False, "warning": "",
+            "error": "سرعت اینترنت سیستم شما 0.05 Mbps ... کمتر است",
+        }
+
+    def fake_api(server, path, **kwargs):
+        if path.startswith("/api/local/candidates"):
+            return {"candidates": [{"tag": "x1", "profile": {}}],
+                    "test_url": "https://x/204", "cf_ips": [], "total": 1}
+        if path == "/api/local/results":
+            reports.append(kwargs.get("body"))
+            return {"last_run": {"tested": 1, "ok": 0}}
+        raise AssertionError(path)
+
+    def fake_probe(candidates, **kwargs):
+        res = [{"tag": "x1", "ok": False, "connected": False}]
+        kwargs["progress_cb"](res[0], 1, 1)
+        return res
+
+    monkeypatch.setattr(local_probe, "check_local_internet", fake_check)
+    monkeypatch.setattr(local_probe, "api_request", fake_api)
+    monkeypatch.setattr(local_probe, "download_binary", lambda *a, **k: "fake")
+    monkeypatch.setattr(local_probe, "probe_candidates", fake_probe)
+    params, creds = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "token": "tok", "network": "wifi",
+        "goal": "connected", "goal_count": 1, "max_total": 10, "limit": 2})
+    try:
+        local_gui.run_job(params, creds)
+        snap = local_gui.STATE.snapshot()
+    finally:
+        local_gui.STATE.update(running=False)
+    assert len(checks) == 2
+    assert snap["phase"] == "failed" and snap["running"] is False
+    assert reports == []                     # bad batch was not posted as dead configs
+    assert snap["results"] == []             # discarded from live results
+    assert snap["tested_total"] == 0 and snap["done"] == 0
+    assert snap["internet"]["sufficient"] is False
+
+
+def test_make_qr_svg_render_structure():
+    svg = local_gui.make_qr_svg("vless://uuid@1.2.3.4:443?security=tls#test")
+    assert svg.startswith(b"<svg")
+    assert b'fill="#ffffff"' in svg and b'<path d="M' in svg
+    assert b"</svg>" in svg
+    with pytest.raises(ValueError):
+        local_gui.make_qr_svg("")
+
+
+def test_local_link_and_qr_endpoints_and_copy_qr_page_controls(monkeypatch):
+    from proxgate import local_probe
+    server = local_gui.LocalServer(
+        ("127.0.0.1", 0), local_gui.LocalHandler,
+        default_server="https://example.test/proxgate", default_client="tester")
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % port
+    old_creds = dict(local_gui.STATE.creds)
+    old_params = dict(local_gui.STATE.params)
+    seen = []
+
+    def fake_api(server_url, path, **kwargs):
+        seen.append((server_url, path))
+        if "tag=missing" in path:
+            raise RuntimeError("HTTP 404: config not found")
+        return {"ok": True, "tag": "tag-ok", "raw": "vless://uuid@1.2.3.4:443?security=tls#ok"}
+
+    monkeypatch.setattr(local_probe, "api_request", fake_api)
+    try:
+        with httpx.Client(base_url=base) as client:
+            page = client.get("/").text
+            for needle in ("btnCopyAll", "qrOverlay", "copySingleConfig",
+                           "openQrModal", "copyAllConfigs", "api/qr", "btnQrCopy"):
+                assert needle in page
+            local_gui.STATE.update(creds={}, params={})
+            assert client.get("/api/link?tag=tag-ok").status_code == 400  # no run yet
+            local_gui.STATE.update(
+                creds={"server": "https://example.test/proxgate", "token": "t",
+                       "user": "admin", "password": ""},
+                params={"server": "https://example.test/proxgate", "client": "tester",
+                        "network": "wifi"})
+            link = client.get("/api/link?tag=tag-ok")
+            assert link.status_code == 200
+            assert link.json()["raw"] == "vless://uuid@1.2.3.4:443?security=tls#ok"
+            qr = client.get("/api/qr?tag=tag-ok")
+            assert qr.status_code == 200
+            assert qr.headers["Content-Type"].startswith("image/svg+xml")
+            assert qr.content.startswith(b"<svg") and b"<path" in qr.content
+            missing = client.get("/api/link?tag=missing")
+            assert missing.status_code == 404
+            assert "کانفیگ در سرور پیدا نشد" in missing.json()["error"]
+            assert client.get("/api/link").status_code == 400
+            assert client.get("/api/qr").status_code == 400
+            blocked = client.get("/api/link?tag=tag-ok", headers={"Host": "evil.example"})
+            assert blocked.status_code == 403
+    finally:
+        local_gui.STATE.update(creds=old_creds, params=old_params)
+        server.shutdown()
+        server.server_close()
