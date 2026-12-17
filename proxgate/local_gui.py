@@ -36,9 +36,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import local_probe
 
-# The panel URL is entered by the user on first run (or supplied with
-# --server / the public download page); no deployment-specific URL is baked in.
-DEFAULT_SERVER = ""
+# Public hosted panel baked in as the default for the distributed Windows
+# builds; other deployments can override it with PROXGATE_DEFAULT_SERVER or
+# --server. The probe token is fetched automatically from the same server.
+PUBLIC_PANEL_URL = "https://dev.starsub1.xyz/proxgate"
+DEFAULT_SERVER = (os.environ.get("PROXGATE_DEFAULT_SERVER") or PUBLIC_PANEL_URL).strip().rstrip("/")
 _PLACEHOLDER_SERVER = "https://your-panel.example/proxgate"
 DEFAULT_SPEED_URL = local_probe.DEFAULT_SPEED_URL
 CATEGORIES = local_probe.CATEGORIES
@@ -223,6 +225,51 @@ def _is_secure_update_url(url: str) -> bool:
     if parsed.scheme == "https":
         return True
     return _is_loopback_host(parsed.hostname)
+
+
+def fetch_public_client_config(server: str, timeout: float = 8.0) -> dict:
+    """Fetch the public panel connection config (panel URL + shared probe token).
+
+    The server exposes this at ``/local-client/config.json`` (the same token is
+    shown on the public download page; it only grants the /api/local/* probe
+    endpoints). Apps get it automatically so normal users never have to copy
+    the panel URL or X-Probe-Token by hand.
+    """
+    server = (server or "").strip().rstrip("/")
+    if not server or not _is_secure_update_url(server):
+        raise ValueError("آدرس پنل معتبر نیست")
+    url = server + "/local-client/config.json"
+    req = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "application/json",
+                      "Cache-Control": "no-cache"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                raise RuntimeError("HTTP %s" % getattr(resp, "status", "?"))
+            raw = resp.read(64 * 1024)
+    except Exception as exc:                   # noqa: BLE001
+        raise RuntimeError("دریافت تنظیمات پنل از سرور ناموفق بود: %s" % str(exc)[:120]) from None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise RuntimeError("پاسخ تنظیمات پنل معتبر نیست") from None
+    if not isinstance(data, dict) or not data.get("ok"):
+        detail = str(data.get("error") or "")[:120] if isinstance(data, dict) else ""
+        raise RuntimeError(detail or "پاسخ تنظیمات پنل معتبر نیست")
+    token = str(data.get("probe_token") or "").strip()
+    if not token:
+        raise RuntimeError("سرور کد دسترسی تست را برنگرداند")
+    panel_url = str(data.get("panel_url") or server).strip().rstrip("/") or server
+    return {
+        "token": token,
+        "probe_token": token,
+        "panel_url": panel_url,
+        "version": str(data.get("version") or ""),
+    }
+
+
+def fetch_public_probe_token(server: str) -> str:
+    return fetch_public_client_config(server)["token"]
 
 def parse_version(value) -> tuple:
     parts = []
@@ -656,6 +703,11 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
     token = str(body.get("token") or "").strip()
     user = str(body.get("user") or "admin").strip()[:64]
     password = str(body.get("password") or "")
+    if not token and not password and body.get("auto_token"):
+        try:
+            token = fetch_public_probe_token(server)
+        except Exception as exc:               # noqa: BLE001
+            raise ValueError("دریافت خودکار کد دسترسی تست ناموفق بود: %s" % str(exc)[:140]) from None
     if not token and not password:
         raise ValueError("کد دسترسی تست (توکن) یا نام کاربری/رمز پنل را وارد کنید")
     client = str(body.get("client") or "local").strip()[:64] or "local"
@@ -1179,17 +1231,21 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         </div>
 
         <div class="section-label">اتصال به سرور</div>
+        <div style="font-size:11.5px;color:var(--dim);line-height:1.8;margin:-2px 0 10px">
+          آدرس پنل عمومی از قبل تنظیم شده و کد دسترسی تست به‌صورت خودکار از سرور دریافت می‌شود؛ نیازی به وارد کردن دستی نیست.
+        </div>
         <div class="form-grid">
           <label class="field span2">
-            <span>آدرس پنل <small class="opt">Panel URL</small></span>
+            <span>آدرس سرور <small class="opt">Panel URL — به‌صورت پیش‌فرض تنظیم شده</small></span>
             <input type="text" id="server" dir="ltr" value="__DEFAULT_SERVER__" placeholder="https://your-panel.example/proxgate" autocomplete="off" spellcheck="false">
           </label>
           <label class="field">
-            <span>کد دسترسی تست <small class="opt">X-Probe-Token</small></span>
+            <span>کد دسترسی تست <small class="opt">خودکار از سرور — اختیاری</small></span>
             <span class="input-wrap">
-              <input type="password" id="token" dir="ltr" placeholder="probe token" autocomplete="off" spellcheck="false">
+              <input type="password" id="token" dir="ltr" placeholder="خودکار از سرور" autocomplete="off" spellcheck="false">
               <button type="button" class="input-action" id="toggleToken" title="نمایش / پنهان کردن توکن" aria-label="نمایش توکن"></button>
             </span>
+            <div id="tokenHint" style="font-size:10.5px;color:var(--dim);line-height:1.6;font-weight:500"></div>
           </label>
           <label class="field">
             <span>نام این سیستم <small class="opt">برای نمایش در پنل</small></span>
@@ -1825,26 +1881,64 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 
   function markInvalid(el, on){ if (el) el.classList.toggle('invalid', !!on); }
 
+  let autoTokenServer = '';
+
+  async function autoFetchToken(force){
+    const server = $('server').value.trim();
+    const tokenEl = $('token');
+    const hint = $('tokenHint');
+    if (!hint) return false;
+    if (!/^https?:\/\//i.test(server)) { hint.textContent = ''; return false; }
+    if (!force && tokenEl.value.trim() && autoTokenServer !== server) return true;
+    hint.textContent = 'در حال دریافت خودکار کد دسترسی تست از سرور…';
+    try {
+      const res = await fetch('/api/panel-config?server=' + encodeURIComponent(server), {cache:'no-store'});
+      const data = await res.json();
+      if (res.ok && data.ok && data.probe_token) {
+        tokenEl.value = data.probe_token;
+        autoTokenServer = server;
+        markInvalid(tokenEl, false);
+        hint.textContent = '✅ کد دسترسی تست به‌صورت خودکار از سرور دریافت شد؛ نیازی به وارد کردن دستی نیست.';
+        return true;
+      }
+      hint.textContent = 'دریافت خودکار کد دسترسی ممکن نشد' + (data && data.error ? ' (' + data.error + ')' : '') + '؛ در صورت نیاز آن را دستی وارد کنید.';
+    } catch (e) {
+      hint.textContent = 'دریافت خودکار کد دسترسی ممکن نشد؛ در صورت نیاز آن را دستی وارد کنید.';
+    }
+    return false;
+  }
+
   async function startTest(){
     const errBox = $('errorBox');
     errBox.classList.add('hidden');
     const server = $('server').value.trim();
-    const token = $('token').value.trim();
+    let token = $('token').value.trim();
     const password = $('password').value;
     const network = $('network').value;
-    let bad = null;
-    markInvalid($('server'), !/^https?:\/\//i.test(server)); if (!/^https?:\/\//i.test(server)) bad = bad || $('server');
-    markInvalid($('network'), !network); if (!network) bad = bad || $('network');
-    if (!token && !password) { bad = bad || $('token'); markInvalid($('token'), true); }
-    if (bad) {
+    const serverOk = /^https?:\/\//i.test(server);
+    markInvalid($('server'), !serverOk);
+    markInvalid($('network'), !network);
+    if (!serverOk || !network) {
+      const bad = !serverOk ? $('server') : $('network');
       bad.focus();
       bad.scrollIntoView({behavior:'smooth', block:'center'});
-      const msg = !network ? 'لطفاً شبکه / اپراتور فعلی را انتخاب کنید.' : (!/^https?:\/\//i.test(server) ? 'آدرس پنل باید با http:// یا https:// شروع شود.' : 'کد دسترسی تست (توکن) یا رمز پنل را وارد کنید.');
-      toast(msg, 'bad');
+      toast(!network ? 'لطفاً شبکه / اپراتور فعلی را انتخاب کنید.' : 'آدرس پنل باید با http:// یا https:// شروع شود.', 'bad');
+      return;
+    }
+    if (!token && !password) {
+      await autoFetchToken(true);
+      token = $('token').value.trim();
+    }
+    if (!token && !password) {
+      $('token').focus();
+      $('token').scrollIntoView({behavior:'smooth', block:'center'});
+      markInvalid($('token'), true);
+      toast('کد دسترسی تست به‌صورت خودکار از سرور دریافت نشد؛ اتصال اینترنت را بررسی کنید یا آن را دستی وارد کنید.', 'bad');
       return;
     }
     const payload = {
       server: server, token: token, user: $('user').value.trim(), password: password,
+      auto_token: true,
       client: $('client').value.trim(), network: network,
       limit: $('limit').value, offset: $('offset').value, concurrency: $('concurrency').value,
       min_speed: $('min_speed').value, fast_mbps: $('fast_mbps').value, timeout: $('timeout').value,
@@ -1950,8 +2044,16 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       $('quitActions').innerHTML = '';
     });
     $('network').addEventListener('change', () => markInvalid($('network'), !$('network').value));
-    $('token').addEventListener('input', () => markInvalid($('token'), false));
+    $('token').addEventListener('input', () => { autoTokenServer = ''; markInvalid($('token'), false); });
     $('password').addEventListener('input', () => markInvalid($('token'), false));
+    $('server').addEventListener('change', () => {
+      const server = $('server').value.trim();
+      if (autoTokenServer && autoTokenServer !== server) {
+        $('token').value = '';
+        autoTokenServer = '';
+      }
+      autoFetchToken(false);
+    });
     document.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') $('quitOverlay').classList.add('hidden');
       if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !(state.data && state.data.running)) { ev.preventDefault(); startTest(); }
@@ -1965,6 +2067,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       const data = await res.json();
       const s = data.settings || {};
       for (const k of ['server','client','network','limit','offset','concurrency','min_speed','fast_mbps','timeout','speed_bytes','speed_timeout']) {
+        if (k === 'server' && !String(s[k] || '').trim()) continue;
         if ($(k) && s[k] !== undefined && s[k] !== null) $(k).value = s[k];
       }
       if (s.limit || s.concurrency || s.timeout) {
@@ -1980,7 +2083,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   setupPresets();
   setupResultsTools();
   setupEvents();
-  loadSavedSettings();
+  loadSavedSettings().then(() => { autoFetchToken(false); });
   render();
   poll();
   setInterval(poll, 700);
@@ -2148,6 +2251,22 @@ class LocalHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if parsed.path == "/api/panel-config":
+            qs = urllib.parse.parse_qs(parsed.query)
+            server = str((qs.get("server") or [""])[0] or "").strip().rstrip("/")
+            if not server:
+                server = str(getattr(self.server, "default_server", "") or DEFAULT_SERVER).strip().rstrip("/")
+            try:
+                info = fetch_public_client_config(server, timeout=8.0)
+                return self._send_json(200, {
+                    "ok": True,
+                    "panel_url": info["panel_url"],
+                    "probe_token": info["token"],
+                    "version": info["version"],
+                })
+            except Exception as exc:               # noqa: BLE001
+                return self._send_json(200, {
+                    "ok": False, "error": str(exc)[:200], "panel_url": server})
         if parsed.path == "/api/state":
             with GEMINI_LOCK:
                 gem = dict(GEMINI_INFO)

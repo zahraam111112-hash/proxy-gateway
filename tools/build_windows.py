@@ -156,8 +156,8 @@ def main() -> int:
         "version": app_ver,
         "sha256": sha256(exe),
         "size": exe.stat().st_size,
-        "notes": ("بررسی جمینای بدون نیاز به ورود گوگل (تشخیص صفحهٔ چت vs خطای Forbidden "
-                  "یا عدم دسترسی لوکیشن) + سخت‌سازی امنیتی نسخهٔ محلی"),
+        "notes": ("اتصال خودکار به پنل عمومی (آدرس پنل و کد دسترسی تست بدون تنظیم دستی) + "
+                  "بررسی جمینای بدون نیاز به ورود گوگل + سخت‌سازی امنیتی نسخهٔ محلی"),
         "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
     (DIST / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

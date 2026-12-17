@@ -258,6 +258,15 @@ without a terminal or SSH tunnel:
    All are built from `proxgate/local_gui.py` + `proxgate/win_setup.py` with
    PyInstaller (`python tools/build_windows.py`, outputs in `dist/` plus
    `dist/SHA256SUMS.txt`); no Python install is needed on the target PC.
+   **Zero-config onboarding:** the Windows build has the public panel URL
+   baked in as its default (`PUBLIC_PANEL_URL`, override with
+   `PROXGATE_DEFAULT_SERVER` or `--server`) and automatically fetches the
+   shared probe token from `<panel>/local-client/config.json` when the app
+   opens (and again at start if needed). Normal users only choose their
+   network/operator and press «شروع تست»; they never need to copy the Panel
+   URL or X-Probe-Token. Both values are still shown on the public download
+   page for manual/CLI use, and the CLI equivalent works as
+   `python local_probe.py --server <panel> --token <token> --network wifi`.
    **Auto-update:** on startup (and periodically every 6 hours) ProxGateLocal
    checks the public manifest at `<panel>/local-client/update.json` (HTTPS
    required; plain HTTP is accepted only for loopback development). When a
@@ -447,7 +456,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-256 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
+262 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,
 Xray transports/ciphers, Cloudflare clean-IP rescue and SNI diagnosis,

@@ -1208,6 +1208,7 @@ section.card::before{content:"";position:absolute;inset:0 0 auto 0;height:1px;ba
 .secondary{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;padding-top:12px;border-top:1px dashed var(--line);align-items:center}
 .secondary .lbl{font-size:11.5px;color:var(--dim)}
 .panel-addr{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px;padding:10px 12px;border-radius:12px;border:1px dashed rgba(45,212,191,.32);background:rgba(45,212,191,.05);font-size:12px;color:var(--muted)}
+.panel-addr .sep{color:var(--dim)}
 .panel-addr code{font-size:11.5px;user-select:all}
 .upd-box{display:flex;gap:12px;align-items:flex-start;border-radius:14px;border:1px solid rgba(56,189,248,.26);background:linear-gradient(135deg,rgba(56,189,248,.08),rgba(45,212,191,.04));padding:13px 14px}
 .upd-box .u-ico{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;flex:none;background:rgba(56,189,248,.14);color:var(--accent2);border:1px solid rgba(56,189,248,.25)}
@@ -1258,7 +1259,7 @@ code{
         <span class="badge ok"><span class="dot"></span>بدون نیاز به ترمینال یا پایتون</span>
         <span class="badge info"><span class="dot"></span>نصب‌شدنی و پرتابل</span>
         <span class="badge violet"><span class="dot"></span>به‌روزرسانی خودکار</span>
-        <span class="badge"><span class="dot"></span>فونت وزیرمتن</span>
+        <span class="badge"><span class="dot"></span>اتصال خودکار — بدون تنظیم</span>
       </div>
     </div>
   </header>
@@ -1316,9 +1317,17 @@ code{
       <a class="btn small" href="__PREFIX__/">ورود مدیر به پنل</a>
     </div>
     <div class="panel-addr">
-      <span>آدرس پنل برای وارد کردن در برنامه:</span>
+      <span>آدرس پنل:</span>
       <code dir="ltr">__PANEL_URL__</code>
+      <span class="sep">•</span>
+      <span>کد دسترسی تست (X-Probe-Token):</span>
+      <code dir="ltr" class="probe-token">__PROBE_TOKEN__</code>
     </div>
+    <p class="note" style="margin-top:8px">
+      برنامهٔ <b>ProxGate Local</b> آدرس پنل را از قبل دارد و کد دسترسی تست را خودش از همین سرور می‌گیرد؛
+      برای استفادهٔ عادی نیازی به کپی‌کردن این دو مقدار نیست. اگر می‌خواهید اسکریپت خط فرمان را دستی اجرا کنید:
+      <code dir="ltr">python local_probe.py --server __PANEL_URL__ --token __PROBE_TOKEN__ --network wifi</code>
+    </p>
     __ASSET_NOTE__
   </section>
 
@@ -1347,7 +1356,7 @@ code{
     <ol class="steps">
       <li><span><b>نصب:</b> فایل نصب‌کننده را اجرا کنید و «نصب روی این سیستم» را بزنید؛ میان‌بر دسکتاپ و منوی استارت ساخته می‌شود و برای حذف از بخش برنامه‌های تنظیمات ویندوز استفاده می‌کنید.</span></li>
       <li><span><b>پرتابل:</b> فایل ZIP را در یک پوشه باز کنید و فایل اجرایی را دابل‌کلیک کنید؛ داده‌ها در پوشهٔ <code>ProxGateLocal-data</code> کنار فایل اجرایی ذخیره می‌شود.</span></li>
-      <li><span><b>اجرای تست:</b> در صفحهٔ برنامه، آدرس پنلی که در بخش دانلود همین صفحه نمایش داده شده و کد دسترسی را وارد کنید، شبکه یا اپراتور فعلی را انتخاب کنید و روی «شروع تست» بزنید.</span></li>
+      <li><span><b>اجرای تست:</b> برنامه را اجرا کنید؛ آدرس پنل از قبل تنظیم شده و کد دسترسی تست به‌صورت خودکار از سرور دریافت می‌شود. فقط شبکه یا اپراتور فعلی را انتخاب کنید و روی «شروع تست» بزنید. برای اتصال دستی یا اسکریپت CLI، آدرس پنل و کد دسترسی در بالای همین صفحه آمده است.</span></li>
       <li><span><b>خروجی v2rayN:</b> خروجی‌های دسته‌بندی‌شده را دانلود کنید؛ فایل <code>.txt</code> را در v2rayN با گزینهٔ ورود از کلیپ‌بورد بارگذاری کنید و فایل <code>-sub.txt</code> را به‌عنوان سابسکریپشن base64 اضافه کنید.</span></li>
     </ol>
     <p class="note">

@@ -612,9 +612,20 @@ def test_public_local_client_page_branding_assets_and_head(panel_env):
         assert page.status_code == 200
         for token in ("__PREFIX__", "__VERSION__", "__SETUP_SIZE__", "__PORTABLE_SIZE__",
                       "__EXE_SIZE__", "__SETUP_CLASS__", "__PORTABLE_CLASS__",
-                      "__EXE_CLASS__", "__ASSET_NOTE__", "__PANEL_URL__"):
+                      "__EXE_CLASS__", "__ASSET_NOTE__", "__PANEL_URL__", "__PROBE_TOKEN__"):
             assert token not in page.text
         assert "https://example.test/proxgate" in page.text
+        assert "tok-test-123" in page.text
+        assert "کد دسترسی تست" in page.text
+        assert "خودکار" in page.text
+        cfg = client.get("/local-client/config.json")
+        assert cfg.status_code == 200
+        assert cfg.json() == {
+            "ok": True, "panel_url": "https://example.test/proxgate",
+            "probe_token": "tok-test-123", "version": panel._version(),
+        }
+        cfg_head = client.head("/local-client/config.json")
+        assert cfg_head.status_code == 200
         assert "Vazirmatn" in page.text
         assert "/proxgate/local-client/logo.png" in page.text
         assert "/proxgate/local-client/favicon.ico" in page.text

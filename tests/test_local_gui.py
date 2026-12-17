@@ -16,7 +16,8 @@ def test_parse_start_request_defaults_and_token():
     assert params["min_speed_mbps"] == 0.5 and params["fast_mbps"] == 2.0
     assert params["network"] == "wifi"
     assert creds["token"] == "abc"
-    assert local_gui.DEFAULT_SERVER == ""
+    assert local_gui.DEFAULT_SERVER == local_gui.PUBLIC_PANEL_URL
+    assert local_gui.DEFAULT_SERVER.startswith("https://")
 
 
 def test_parse_start_request_accepts_admin_password_and_clamps():
@@ -34,7 +35,6 @@ def test_parse_start_request_accepts_admin_password_and_clamps():
 
 
 @pytest.mark.parametrize("body", [
-    {"token": "a", "network": "wifi"},
     {"server": "ftp://x", "token": "a", "network": "wifi"},
     {"server": "https://x", "token": "", "password": "", "network": "wifi"},
     {"server": "https://x", "token": "a", "limit": 0, "network": "wifi"},
@@ -48,12 +48,127 @@ def test_parse_start_request_rejects_bad_input(body):
         local_gui.parse_start_request(body)
 
 
+def test_parse_start_request_uses_public_default_server_when_missing():
+    params, creds = local_gui.parse_start_request({"token": "a", "network": "wifi"})
+    assert params["server"] == local_gui.DEFAULT_SERVER
+    assert creds["token"] == "a"
+
+
 def test_build_page_escapes_placeholders():
     page = local_gui.build_page("https://x.test/a", "<script>")
     assert "https://x.test/a" in page
     assert "&lt;script&gt;" in page
     assert "__DEFAULT_SERVER__" not in page
     assert 'id="network"' in page
+    assert "autoFetchToken" in page
+    assert "خودکار از سرور" in page
+
+
+def test_fetch_public_client_config_and_auto_token(monkeypatch):
+    requested = []
+
+    class Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, limit=-1):
+            return local_gui.json.dumps({
+                "ok": True, "panel_url": "https://panel.test/proxgate",
+                "probe_token": "tok-auto", "version": "0.4.3",
+            }).encode()
+
+    def fake_urlopen(req, timeout=8.0):
+        requested.append((req.full_url, timeout))
+        return Resp()
+
+    monkeypatch.setattr(local_gui.urllib.request, "urlopen", fake_urlopen)
+    info = local_gui.fetch_public_client_config("https://panel.test/proxgate/")
+    assert info["token"] == "tok-auto"
+    assert info["panel_url"] == "https://panel.test/proxgate"
+    assert info["version"] == "0.4.3"
+    assert requested == [("https://panel.test/proxgate/local-client/config.json", 8.0)]
+
+    monkeypatch.setattr(local_gui, "fetch_public_probe_token", lambda server: "tok-auto")
+    params, creds = local_gui.parse_start_request({
+        "server": "https://panel.test/proxgate", "auto_token": True, "network": "wifi"})
+    assert creds["token"] == "tok-auto"
+    assert params["server"] == "https://panel.test/proxgate"
+
+
+def test_fetch_public_client_config_rejects_bad_server_and_empty_token(monkeypatch):
+    with pytest.raises(ValueError):
+        local_gui.fetch_public_client_config("http://evil.test/proxgate")
+
+    class Resp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self, limit=-1):
+            return b'{"ok": true, "panel_url": "https://x", "probe_token": ""}'
+
+    monkeypatch.setattr(local_gui.urllib.request, "urlopen", lambda *a, **k: Resp())
+    with pytest.raises(RuntimeError):
+        local_gui.fetch_public_client_config("https://panel.test/proxgate")
+
+
+def test_parse_start_request_auto_token_failure_is_clear(monkeypatch):
+    def boom(server):
+        raise RuntimeError("offline")
+
+    monkeypatch.setattr(local_gui, "fetch_public_probe_token", boom)
+    with pytest.raises(ValueError, match="دریافت خودکار"):
+        local_gui.parse_start_request({
+            "server": "https://panel.test/proxgate", "auto_token": True, "network": "wifi"})
+
+
+def test_local_panel_config_endpoint(monkeypatch):
+    calls = []
+
+    def fake_config(server, timeout=8.0):
+        calls.append(server)
+        return {"token": "tok-1", "probe_token": "tok-1",
+                "panel_url": server, "version": "0.4.3"}
+
+    monkeypatch.setattr(local_gui, "fetch_public_client_config", fake_config)
+    server = local_gui.LocalServer(
+        ("127.0.0.1", 0), local_gui.LocalHandler,
+        default_server="https://example.test/proxgate", default_client="tester")
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(base_url="http://127.0.0.1:%d" % port) as client:
+            res = client.get("/api/panel-config?server=https://example.test/proxgate")
+            assert res.status_code == 200
+            assert res.json() == {
+                "ok": True, "panel_url": "https://example.test/proxgate",
+                "probe_token": "tok-1", "version": "0.4.3",
+            }
+            res2 = client.get("/api/panel-config")
+            assert res2.json()["ok"] is True
+            assert calls == ["https://example.test/proxgate", "https://example.test/proxgate"]
+
+        def boom(server, timeout=8.0):
+            raise RuntimeError("offline")
+
+        monkeypatch.setattr(local_gui, "fetch_public_client_config", boom)
+        with httpx.Client(base_url="http://127.0.0.1:%d" % port) as client:
+            res = client.get("/api/panel-config")
+            assert res.status_code == 200
+            assert res.json()["ok"] is False and "offline" in res.json()["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_local_gui_server_serves_page_state_and_validates_start():

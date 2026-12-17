@@ -1007,6 +1007,17 @@ class PanelHandler(BaseHTTPRequestHandler):
     def _handle_public_local_client(self, parsed) -> None:
         controller: PanelController = self.server.controller
         prefix = self._public_base()
+        panel_url = str(getattr(controller, "public_url", "") or "").strip().rstrip("/")
+        if not panel_url.startswith(("http://", "https://")):
+            host = (self.headers.get("Host") or "").strip()
+            proto = (self.headers.get("X-Forwarded-Proto") or "http").strip().lower()
+            if proto not in ("http", "https"):
+                proto = "http"
+            if re.fullmatch(r"[A-Za-z0-9.\-:\[\]]{1,255}", host or ""):
+                panel_url = "%s://%s%s" % (proto, host, prefix)
+            else:
+                panel_url = ""
+        probe_token = str(getattr(controller, "probe_token", "") or "").strip()
         if parsed.path in ("/local-client", "/local-client/"):
             avail = controller.local_gui_availability()
             sizes = {}
@@ -1024,19 +1035,10 @@ class PanelHandler(BaseHTTPRequestHandler):
             if not avail.get("ProxGateLocal.exe"):
                 notes.append("تک‌فایل اجرایی هنوز روی سرور بارگذاری نشده است")
             note_html = ('<div class="error-box">%s.</div>' % "؛ ".join(notes)) if notes else ""
-            panel_url = str(getattr(controller, "public_url", "") or "").strip().rstrip("/")
-            if not panel_url.startswith(("http://", "https://")):
-                host = (self.headers.get("Host") or "").strip()
-                proto = (self.headers.get("X-Forwarded-Proto") or "http").strip().lower()
-                if proto not in ("http", "https"):
-                    proto = "http"
-                if re.fullmatch(r"[A-Za-z0-9.\-:\[\]]{1,255}", host or ""):
-                    panel_url = "%s://%s%s" % (proto, host, prefix)
-                else:
-                    panel_url = ""
             html = (LOCAL_CLIENT_PAGE
                     .replace("__PREFIX__", html_escape(prefix, quote=True))
                     .replace("__PANEL_URL__", html_escape(panel_url) if panel_url else "آدرس همین صفحه")
+                    .replace("__PROBE_TOKEN__", html_escape(probe_token) if probe_token else "—")
                     .replace("__VERSION__", html_escape(_version()))
                     .replace("__SETUP_SIZE__", _fmt_size(sizes.get("ProxGateLocal-Setup.exe")))
                     .replace("__PORTABLE_SIZE__", _fmt_size(sizes.get("ProxGateLocal-Portable.zip")))
@@ -1048,6 +1050,13 @@ class PanelHandler(BaseHTTPRequestHandler):
             return self._send_html(html)
         if parsed.path.startswith("/local-client/"):
             rel = parsed.path[len("/local-client/"):]
+            if rel == "config.json":
+                return self._send_json(200, {
+                    "ok": True,
+                    "panel_url": panel_url,
+                    "probe_token": probe_token,
+                    "version": _version(),
+                })
             if rel in _PUBLIC_ASSETS:
                 path = public_asset_path(rel)
                 if not path:
