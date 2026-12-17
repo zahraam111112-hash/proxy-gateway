@@ -27,8 +27,10 @@ from .binaries import ensure_sing_box
 from . import cloudflare
 from . import geo
 from . import networks
+from . import telegram_proxy
 from .links import blocked_target_reason, parse_link
 from .local_probe import proxy_fetch
+from . import xray as xray_builder
 from .panel_ui import LOCAL_CLIENT_PAGE, PAGE
 from .store import Store, pool_from_config_file
 from .tester import response_ok
@@ -119,7 +121,8 @@ class PanelController:
                  refresh_cb, restart_cb, read_config, write_config,
                  validate_config, health_hint_cb, initial_settings: dict,
                  ring: RingLogHandler | None = None,
-                 probe_token: str = "", public_url: str = ""):
+                 probe_token: str = "", public_url: str = "",
+                 proxy_refresh_cb=None):
         self.config_path = config_path
         self.store = store
         self.singbox = singbox
@@ -128,6 +131,7 @@ class PanelController:
         self.started_at = started_at
         self.probe_token = probe_token or ""
         self.public_url = public_url or ""
+        self._proxy_refresh_cb = proxy_refresh_cb
         self._refresh_cb = refresh_cb
         self._restart_cb = restart_cb
         self._read_config = read_config
@@ -247,8 +251,9 @@ class PanelController:
             "cf_scanned_at": snap.get("cf_scanned_at"),
             "local_summary": local_summary,
             "local_regions": local_regions,
-            "local_last_run": snap.get("local_last_run"),
+            "local_last_run": snap.get("local_last_run") or self.store.last_local_run(),
             "local_clients": local_clients,
+            "proxy_state": self.store.meta_get("proxy_state", {}) or {},
             "server_memory": server_memory,
             "region_summary": _region_counts(singbox_pool),
             "probe_token": self.probe_token,
@@ -354,6 +359,12 @@ class PanelController:
                 except Exception:                  # noqa: BLE001 — xray-only (xhttp etc.)
                     info = {"skip": "xray"}
                 else:
+                    xray_profile = None
+                    if xray_builder.can_render(link):
+                        try:
+                            xray_profile = xray_builder.to_xray(link)
+                        except Exception:          # noqa: BLE001
+                            xray_profile = None
                     info = {
                         "scheme": link.scheme,
                         "server": link.server,
@@ -361,6 +372,7 @@ class PanelController:
                         "transport": link.transport,
                         "tls": bool(link.tls),
                         "profile": outbound,
+                        "xray_profile": xray_profile,
                         "raw": link.raw,
                         "link": link,
                         "sni": link.sni or "",
@@ -463,6 +475,7 @@ class PanelController:
                 "in_server_pool": bool(item.get("in_pool")),
                 "server_latency_ms": meta.get("latency_ms"),
                 "profile": info["profile"],
+                "xray_profile": info.get("xray_profile"),
                 "raw": info["raw"],
                 "sni": info.get("sni") or "",
                 "host": info.get("host") or "",
@@ -489,6 +502,12 @@ class PanelController:
                     profile = variant.to_singbox()
                 except Exception:              # noqa: BLE001
                     continue
+                xray_profile = None
+                if xray_builder.can_render(variant):
+                    try:
+                        xray_profile = xray_builder.to_xray(variant)
+                    except Exception:          # noqa: BLE001
+                        xray_profile = None
                 valid.append({
                     "tag": variant.tag,
                     "scheme": variant.scheme,
@@ -499,6 +518,7 @@ class PanelController:
                     "in_server_pool": False,
                     "server_latency_ms": None,
                     "profile": profile,
+                    "xray_profile": xray_profile,
                     "raw": variant.raw,
                     "sni": variant.sni or "",
                     "host": variant.host or "",
@@ -940,8 +960,419 @@ class PanelController:
         with open(path, encoding="utf-8") as handle:
             return handle.read()
 
+    # -- Telegram MTProto proxies --------------------------------------
+
+    def _resolve_proxy_profile(self, profile: str | None = None,
+                               client: str | None = None,
+                               network: str | None = None):
+        clients = self.store.proxy_local_clients()
+        by_key = {row["key"]: row for row in clients}
+        if profile and profile in by_key:
+            return profile, by_key[profile]
+        if client:
+            key = networks.profile_key(client, network)
+            if key in by_key:
+                return key, by_key[key]
+            if network in (None, ""):
+                matches = [row for row in clients if row.get("client") == client]
+                if matches:
+                    return matches[0]["key"], matches[0]
+            return key, None
+        if clients:
+            return clients[0]["key"], clients[0]
+        return "", None
+
+    def _proxy_catalog_items(self, client: str | None = None,
+                             network: str | None = None,
+                             profile: str | None = None):
+        chosen, chosen_row = self._resolve_proxy_profile(profile, client, network)
+        local_map = self.store.proxy_local_results(profile=chosen) if chosen else {}
+        items = []
+        for rec in self.store.proxies():
+            item = copy.deepcopy(rec)
+            item["region"] = geo.region_for(item.get("country") or "")
+            item["local"] = local_map.get(item.get("id"))
+            items.append(item)
+        return items, chosen, chosen_row, local_map
+
+    @staticmethod
+    def _proxy_sort_key(sort: str):
+        def latency(it: dict) -> float:
+            value = (it.get("server_test") or {}).get("latency_ms")
+            try:
+                return float(value) if value is not None else 1e9
+            except (TypeError, ValueError):
+                return 1e9
+
+        def local_latency(it: dict) -> float:
+            value = (it.get("local") or {}).get("latency_ms")
+            try:
+                return float(value) if value is not None else 1e9
+            except (TypeError, ValueError):
+                return 1e9
+
+        if sort == "local_latency":
+            return lambda it: (
+                not bool((it.get("local") or {}).get("ok")), local_latency(it),
+                latency(it), str(it.get("server") or ""))
+        if sort == "server":
+            return lambda it: (str(it.get("server") or ""), int(it.get("port") or 0))
+        if sort == "port":
+            return lambda it: (int(it.get("port") or 0), str(it.get("server") or ""))
+        if sort == "country":
+            return lambda it: (str(it.get("country") or "ZZ"), latency(it),
+                               str(it.get("server") or ""))
+        if sort == "recent":
+            return lambda it: -float(it.get("last_seen") or 0)
+        if sort == "verified":
+            return lambda it: (not bool(it.get("source_verified")),
+                               not bool((it.get("server_test") or {}).get("ok")),
+                               latency(it), str(it.get("server") or ""))
+        return lambda it: (
+            not bool((it.get("server_test") or {}).get("ok")), latency(it),
+            not bool(it.get("source_verified")),
+            str(it.get("server") or ""), int(it.get("port") or 0))
+
+    def proxies_view(self, search: str = "", kind: str = "", status: str = "",
+                     source: str = "", verified: bool | None = None,
+                     client: str | None = None, network: str | None = None,
+                     profile: str | None = None, sort: str = "latency",
+                     secret_type: str = "", limit: int | None = None,
+                     offset: int = 0) -> dict:
+        items, chosen, chosen_row, local_map = self._proxy_catalog_items(
+            client, network, profile)
+        by_kind: dict[str, int] = {}
+        by_source: dict[str, int] = {}
+        summary = {
+            "total": len(items), "reachable": 0, "tls_ok": 0, "tls_fail": 0,
+            "unreachable": 0, "untested": 0, "source_verified": 0,
+            "local_ok": 0, "local_tested": 0,
+        }
+        for it in items:
+            k = str(it.get("kind") or "mtproto")
+            by_kind[k] = by_kind.get(k, 0) + 1
+            for name in it.get("source_names") or []:
+                by_source[name] = by_source.get(name, 0) + 1
+            st = it.get("server_test") or {}
+            if not st:
+                summary["untested"] += 1
+            elif st.get("ok"):
+                summary["reachable"] += 1
+                if st.get("tls_ok") is True:
+                    summary["tls_ok"] += 1
+                elif st.get("tls_ok") is False:
+                    summary["tls_fail"] += 1
+            else:
+                summary["unreachable"] += 1
+            if it.get("source_verified"):
+                summary["source_verified"] += 1
+            if it.get("local"):
+                summary["local_tested"] += 1
+                if it["local"].get("ok"):
+                    summary["local_ok"] += 1
+
+        q = str(search or "").strip().lower()
+        kind_f = str(kind or "").strip().lower()
+        status_f = str(status or "all").strip().lower()
+        source_f = str(source or "").strip()
+        type_f = str(secret_type or "").strip().lower()
+        if status_f == "healthy":
+            status_f = "reachable"
+        selected = []
+        for it in items:
+            st = it.get("server_test") or {}
+            local = it.get("local") or {}
+            if kind_f and str(it.get("kind") or "mtproto").lower() != kind_f:
+                continue
+            if type_f and str(it.get("secret_type") or "").lower() != type_f:
+                continue
+            if status_f == "reachable" and not st.get("ok"):
+                continue
+            if status_f == "tls" and st.get("tls_ok") is not True:
+                continue
+            if status_f == "tls_fail" and st.get("tls_ok") is not False:
+                continue
+            if status_f == "unreachable" and st.get("ok"):
+                continue
+            if status_f == "verified" and not it.get("source_verified"):
+                continue
+            if status_f == "local_ok" and not local.get("ok"):
+                continue
+            if status_f == "local_failed" and (not local or local.get("ok")):
+                continue
+            if status_f == "local_tested" and not it.get("local"):
+                continue
+            if status_f == "local_untested" and it.get("local"):
+                continue
+            if verified is not None and bool(it.get("source_verified")) != bool(verified):
+                continue
+            if source_f and source_f not in (it.get("source_names") or []) \
+                    and source_f not in (it.get("origin_sources") or []):
+                continue
+            if q:
+                hay = " ".join([
+                    str(it.get("server") or ""), str(it.get("port") or ""),
+                    str(it.get("country") or ""), str(it.get("secret_type") or ""),
+                    str(it.get("sni") or ""), str(it.get("tier") or ""),
+                    str(it.get("ip") or ""), str(it.get("asn_org") or ""),
+                    " ".join(it.get("source_names") or []),
+                    " ".join(it.get("origin_sources") or []),
+                    str(it.get("link") or ""),
+                ]).lower()
+                if q not in hay:
+                    continue
+            selected.append(it)
+        selected.sort(key=self._proxy_sort_key(str(sort or "latency").lower()))
+        filtered_count = len(selected)
+        try:
+            off = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            off = 0
+        if limit is not None and int(limit) > 0:
+            selected = selected[off:off + int(limit)]
+        else:
+            selected = selected[off:]
+
+        state = self.store.meta_get("proxy_state", {}) or {}
+        clients = self.store.proxy_local_clients()
+        device = chosen_row.get("client") if chosen_row else (client or "")
+        net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
+        return {
+            "ok": True,
+            "items": selected,
+            "filtered": filtered_count,
+            "total": len(items),
+            "summary": summary,
+            "by_kind": by_kind,
+            "by_source": dict(sorted(by_source.items(), key=lambda kv: -kv[1])),
+            "kinds": sorted(by_kind),
+            "profile": chosen,
+            "client": device or chosen,
+            "network": net or "unknown",
+            "profile_clients": clients,
+            "state": state,
+            "last_refresh": state.get("last_refresh"),
+            "sources": state.get("sources") or [],
+            "refreshing": bool(state.get("refreshing")),
+        }
+
+    def proxy_local_results_view(self, client: str | None = None,
+                                 network: str | None = None,
+                                 profile: str | None = None) -> dict:
+        items, chosen, chosen_row, _local_map = self._proxy_catalog_items(
+            client, network, profile)
+        tested = [it for it in items if it.get("local")]
+        tested.sort(key=lambda it: (
+            not bool((it.get("local") or {}).get("ok")),
+            float((it.get("local") or {}).get("latency_ms") or 1e9),
+            str(it.get("server") or ""),
+        ))
+        summary = {
+            "tested": len(tested),
+            "ok": sum(1 for it in tested if (it.get("local") or {}).get("ok")),
+            "tls_ok": sum(1 for it in tested if (it.get("local") or {}).get("tls_ok") is True),
+        }
+        device = chosen_row.get("client") if chosen_row else (client or "")
+        net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
+        return {
+            "ok": True,
+            "profile": chosen,
+            "client": device or chosen,
+            "network": net or "unknown",
+            "profile_clients": self.store.proxy_local_clients(),
+            "last_run": chosen_row.get("last_run") if chosen_row else None,
+            "summary": summary,
+            "results": tested,
+        }
+
+    def trigger_proxy_refresh(self) -> dict:
+        if not self._proxy_refresh_cb:
+            return {"ok": False, "error": "به‌روزرسانی خودکار پراکسی‌ها روی این نمونه فعال نیست"}
+        self._proxy_refresh_cb()
+        logger.info("panel requested an immediate telegram-proxy refresh")
+        return {"ok": True, "message": "درخواست به‌روزرسانی لیست پراکسی‌ها ثبت شد"}
+
+    def proxy_export(self, fmt: str = "tg", scope: str = "healthy",
+                     kind: str = "", source: str = "", verified: bool | None = None,
+                     client: str | None = None, network: str | None = None,
+                     profile: str | None = None) -> dict:
+        fmt = (fmt or "tg").lower()
+        scope = (scope or "healthy").lower()
+        if fmt not in ("tg", "tme"):
+            raise ValueError("format must be tg or tme")
+        if scope not in ("healthy", "all", "verified", "tls", "local_ok", "local_tested"):
+            raise ValueError("scope must be healthy, all, verified, tls, local_ok or local_tested")
+        items, chosen, chosen_row, _local_map = self._proxy_catalog_items(
+            client, network, profile)
+        items.sort(key=self._proxy_sort_key("latency"))
+        lines: list[str] = []
+        seen: set[str] = set()
+        for it in items:
+            st = it.get("server_test") or {}
+            local = it.get("local") or {}
+            if scope == "healthy" and not st.get("ok"):
+                continue
+            if scope == "tls" and st.get("tls_ok") is not True:
+                continue
+            if scope == "verified" and not it.get("source_verified"):
+                continue
+            if scope == "local_ok" and not local.get("ok"):
+                continue
+            if scope == "local_tested" and not it.get("local"):
+                continue
+            if kind and str(it.get("kind") or "mtproto").lower() != kind.lower():
+                continue
+            if source and source not in (it.get("source_names") or []) \
+                    and source not in (it.get("origin_sources") or []):
+                continue
+            if verified is not None and bool(it.get("source_verified")) != bool(verified):
+                continue
+            link = it.get("tme_link") if fmt == "tme" else it.get("link")
+            if link and link not in seen:
+                seen.add(link)
+                lines.append(str(link))
+        content = "\n".join(lines) + ("\n" if lines else "")
+        device = chosen_row.get("client") if chosen_row else (client or "")
+        net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
+        return {
+            "ok": True, "format": fmt, "scope": scope, "count": len(lines),
+            "content": content, "profile": chosen, "client": device,
+            "network": net or "unknown",
+        }
+
+    def proxy_local_candidates(self, limit: int = 100, offset: int = 0,
+                               client: str | None = None,
+                               network: str | None = None,
+                               force: bool = False) -> dict:
+        settings = self._settings()
+        retest_minutes = max(1, int(settings.get("retest_ok_minutes", 180)))
+        client_key = str(client or "").strip()[:64]
+        net = networks.normalize_network(network)
+        profile_key = networks.profile_key(client_key, net) if client_key else ""
+        local_map = (self.store.proxy_local_results(client_key, net, strict=True)
+                     if (client_key and not force) else {})
+        now = time.time()
+        dead: set[str] = set()
+        cached: set[str] = set()
+        due: set[str] = set()
+        for pid, entry in local_map.items():
+            if not isinstance(entry, dict):
+                continue
+            if not entry.get("ok"):
+                dead.add(pid)
+            elif now - float(entry.get("tested_epoch") or 0) < retest_minutes * 60:
+                cached.add(pid)
+            else:
+                due.add(pid)
+        items = self.store.proxies()
+        valid = []
+        skipped_dead = skipped_cached = 0
+        for it in items:
+            pid = str(it.get("id") or "")
+            if pid in dead:
+                skipped_dead += 1
+                continue
+            if pid in cached:
+                skipped_cached += 1
+                continue
+            if blocked_target_reason(str(it.get("server") or "")):
+                continue
+            st = it.get("server_test") or {}
+            valid.append({
+                "id": pid,
+                "kind": it.get("kind") or "mtproto",
+                "server": it.get("server") or "",
+                "port": it.get("port") or 0,
+                "secret_type": it.get("secret_type") or "",
+                "sni": it.get("sni") or "",
+                "link": it.get("link") or "",
+                "tme_link": it.get("tme_link") or "",
+                "country": it.get("country") or "",
+                "source_verified": bool(it.get("source_verified")),
+                "origin_sources": it.get("origin_sources") or [],
+                "server_test": st,
+                "local_due": pid in due,
+            })
+
+        def key(it: dict) -> tuple:
+            st = it.get("server_test") or {}
+            lat = st.get("latency_ms")
+            try:
+                lat_v = float(lat) if lat is not None else 1e9
+            except (TypeError, ValueError):
+                lat_v = 1e9
+            return (
+                not bool(st.get("ok")),
+                str(it.get("country") or "").upper() == "IR",
+                not bool(it.get("source_verified")),
+                not (st.get("tls_ok") is True),
+                lat_v,
+                str(it.get("server") or ""),
+                int(it.get("port") or 0),
+            )
+
+        valid.sort(key=key)
+        if client_key and due:
+            valid = [v for v in valid if v["id"] in due] + [v for v in valid if v["id"] not in due]
+        try:
+            off = max(0, int(offset))
+        except (TypeError, ValueError):
+            off = 0
+        lim = max(1, min(500, int(limit)))
+        batch = valid[off:off + lim]
+        return {
+            "ok": True, "client": client_key, "network": net,
+            "network_label": networks.network_label(net),
+            "profile": profile_key, "retest_ok_minutes": retest_minutes,
+            "total": len(valid), "retest_due": len(due),
+            "offset": off, "limit": len(batch),
+            "skipped_local_dead": skipped_dead,
+            "skipped_local_cached": skipped_cached,
+            "candidates": batch,
+        }
+
+    def proxy_local_record_results(self, payload) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("body must be an object")
+        client = str(payload.get("client") or "local")[:64]
+        network = payload.get("network")
+        items = payload.get("results")
+        if not isinstance(items, list):
+            raise ValueError("results must be a list")
+        if len(items) > 1000:
+            raise ValueError("too many results in one request (max 1000)")
+        clean: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("id") or item.get("proxy_id") or "").strip()
+            if not pid:
+                continue
+            clean.append({
+                "id": pid[:80],
+                "ok": bool(item.get("ok")),
+                "latency_ms": item.get("latency_ms"),
+                "tls_ok": item.get("tls_ok"),
+                "tls_latency_ms": item.get("tls_latency_ms"),
+                "error": str(item.get("error") or "")[:160],
+                "tls_error": str(item.get("tls_error") or "")[:160],
+                "server": item.get("server"),
+                "kind": item.get("kind"),
+                "secret_type": item.get("secret_type"),
+                "source_verified": item.get("source_verified"),
+            })
+        summary = self.store.record_proxy_local_results(client, clean, network)
+        logger.info("panel stored %d proxy local results from %s/%s (%d ok)",
+                    summary["stored"], summary["client"], summary["network"], summary["ok"])
+        return {"ok": True, "stored": summary["stored"], "working": summary["ok"],
+                "last_run": summary["last_run"], "client": summary["client"],
+                "network": summary["network"],
+                "network_label": networks.network_label(summary["network"]),
+                "profile": summary["profile"]}
+
     _LOCAL_GUI_ASSETS = ("ProxGateLocal.exe", "ProxGateLocal-Setup.exe",
                          "ProxGateLocal-Portable.zip")
+    _ANDROID_ASSET = "ProxGateAndroid.apk"
 
     def local_gui_asset(self, name: str) -> str | None:
         if name not in self._LOCAL_GUI_ASSETS:
@@ -956,6 +1387,12 @@ class PanelController:
 
     def local_gui_availability(self) -> dict:
         return {name: bool(self.local_gui_asset(name)) for name in self._LOCAL_GUI_ASSETS}
+
+    def local_android_asset(self) -> str | None:
+        path = os.path.join(self._state_dir(), "bin", self._ANDROID_ASSET)
+        if os.path.isfile(path) and os.path.getsize(path) > 256 * 1024:
+            return path
+        return None
 
     def local_update_manifest(self) -> dict | None:
         """Public manifest for ProxGateLocal auto-update."""
@@ -1209,6 +1646,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             if not avail.get("ProxGateLocal.exe"):
                 notes.append("تک‌فایل اجرایی هنوز روی سرور بارگذاری نشده است")
             note_html = ('<div class="error-box">%s.</div>' % "؛ ".join(notes)) if notes else ""
+            android_path = controller.local_android_asset()
+            android_size = _fmt_size(os.path.getsize(android_path)) if android_path else ""
             html = (LOCAL_CLIENT_PAGE
                     .replace("__PREFIX__", html_escape(prefix, quote=True))
                     .replace("__PANEL_URL__", html_escape(panel_url) if panel_url else "آدرس همین صفحه")
@@ -1217,9 +1656,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                     .replace("__SETUP_SIZE__", _fmt_size(sizes.get("ProxGateLocal-Setup.exe")))
                     .replace("__PORTABLE_SIZE__", _fmt_size(sizes.get("ProxGateLocal-Portable.zip")))
                     .replace("__EXE_SIZE__", _fmt_size(sizes.get("ProxGateLocal.exe")))
+                    .replace("__ANDROID_SIZE__", android_size)
                     .replace("__SETUP_CLASS__", "" if avail.get("ProxGateLocal-Setup.exe") else "hidden")
                     .replace("__PORTABLE_CLASS__", "" if avail.get("ProxGateLocal-Portable.zip") else "hidden")
                     .replace("__EXE_CLASS__", "" if avail.get("ProxGateLocal.exe") else "hidden")
+                    .replace("__ANDROID_CLASS__", "" if android_path else "hidden")
                     .replace("__ASSET_NOTE__", note_html))
             return self._send_html(html)
         if parsed.path.startswith("/local-client/"):
@@ -1247,6 +1688,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self._send_download_text(
                     controller.local_agent_script(), "local_probe.py",
                     "text/x-python; charset=utf-8")
+            if name == controller._ANDROID_ASSET:
+                asset = controller.local_android_asset()
+                if not asset:
+                    return self._send_json(404, {"ok": False, "error": "%s not uploaded yet" % name})
+                return self._send_file(asset, name, "application/vnd.android.package-archive")
             if name in controller._LOCAL_GUI_ASSETS:
                 asset = controller.local_gui_asset(name)
                 if not asset:
@@ -1417,6 +1863,101 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, {"ok": True, "lines": controller.logs(lines)})
             if parsed.path == "/api/config":
                 return self._send_json(200, controller.get_config())
+            if parsed.path == "/api/proxies":
+                qs = parse_qs(parsed.query)
+                verified_raw = (qs.get("verified") or [""])[0].lower()
+                verified_val = (True if verified_raw in ("1", "true", "yes") else
+                                (False if verified_raw in ("0", "false", "no") else None))
+                try:
+                    limit_raw = (qs.get("limit") or [None])[0]
+                    offset_val = int((qs.get("offset") or ["0"])[0])
+                    limit_val = int(limit_raw) if limit_raw not in (None, "") else None
+                except ValueError:
+                    raise ValueError("limit and offset must be integers") from None
+                return self._send_json(200, controller.proxies_view(
+                    search=(qs.get("q") or [""])[0],
+                    kind=(qs.get("kind") or [""])[0],
+                    status=(qs.get("status") or ["all"])[0],
+                    source=(qs.get("source") or [""])[0],
+                    verified=verified_val,
+                    client=(qs.get("client") or [None])[0],
+                    network=(qs.get("network") or [None])[0],
+                    profile=(qs.get("profile") or [None])[0],
+                    sort=(qs.get("sort") or ["latency"])[0],
+                    secret_type=(qs.get("type") or [""])[0],
+                    limit=limit_val, offset=offset_val,
+                ))
+            if parsed.path == "/api/proxies/export":
+                qs = parse_qs(parsed.query)
+                verified_raw = (qs.get("verified") or [""])[0].lower()
+                verified_val = (True if verified_raw in ("1", "true", "yes") else
+                                (False if verified_raw in ("0", "false", "no") else None))
+                return self._send_json(200, controller.proxy_export(
+                    fmt=(qs.get("format") or ["tg"])[0],
+                    scope=(qs.get("scope") or ["healthy"])[0],
+                    kind=(qs.get("kind") or [""])[0],
+                    source=(qs.get("source") or [""])[0],
+                    verified=verified_val,
+                    client=(qs.get("client") or [None])[0],
+                    network=(qs.get("network") or [None])[0],
+                    profile=(qs.get("profile") or [None])[0],
+                ))
+            if parsed.path == "/api/local/proxies/candidates":
+                qs = parse_qs(parsed.query)
+                try:
+                    limit = int((qs.get("limit") or ["100"])[0])
+                    offset = int((qs.get("offset") or ["0"])[0])
+                except ValueError:
+                    raise ValueError("limit and offset must be integers") from None
+                force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                return self._send_json(200, controller.proxy_local_candidates(
+                    limit, offset, (qs.get("client") or [None])[0],
+                    (qs.get("network") or [None])[0], force))
+            if parsed.path == "/api/local/proxies/results":
+                qs = parse_qs(parsed.query)
+                return self._send_json(200, controller.proxy_local_results_view(
+                    (qs.get("client") or [None])[0],
+                    (qs.get("network") or [None])[0],
+                    (qs.get("profile") or [None])[0]))
+            if parsed.path == "/api/local/proxies/catalog":
+                qs = parse_qs(parsed.query)
+                verified_raw = (qs.get("verified") or [""])[0].lower()
+                verified_val = (True if verified_raw in ("1", "true", "yes") else
+                                (False if verified_raw in ("0", "false", "no") else None))
+                try:
+                    limit_raw = (qs.get("limit") or [None])[0]
+                    offset_val = int((qs.get("offset") or ["0"])[0])
+                    limit_val = int(limit_raw) if limit_raw not in (None, "") else None
+                except ValueError:
+                    raise ValueError("limit and offset must be integers") from None
+                return self._send_json(200, controller.proxies_view(
+                    search=(qs.get("q") or [""])[0],
+                    kind=(qs.get("kind") or [""])[0],
+                    status=(qs.get("status") or ["all"])[0],
+                    source=(qs.get("source") or [""])[0],
+                    verified=verified_val,
+                    client=(qs.get("client") or [None])[0],
+                    network=(qs.get("network") or [None])[0],
+                    profile=(qs.get("profile") or [None])[0],
+                    sort=(qs.get("sort") or ["latency"])[0],
+                    secret_type=(qs.get("type") or [""])[0],
+                    limit=limit_val, offset=offset_val,
+                ))
+            if parsed.path == "/api/local/proxies/export":
+                qs = parse_qs(parsed.query)
+                verified_raw = (qs.get("verified") or [""])[0].lower()
+                verified_val = (True if verified_raw in ("1", "true", "yes") else
+                                (False if verified_raw in ("0", "false", "no") else None))
+                return self._send_json(200, controller.proxy_export(
+                    fmt=(qs.get("format") or ["tg"])[0],
+                    scope=(qs.get("scope") or ["local_ok"])[0],
+                    kind=(qs.get("kind") or [""])[0],
+                    source=(qs.get("source") or [""])[0],
+                    verified=verified_val,
+                    client=(qs.get("client") or [None])[0],
+                    network=(qs.get("network") or [None])[0],
+                    profile=(qs.get("profile") or [None])[0],
+                ))
             if parsed.path == "/api/local/candidates":
                 qs = parse_qs(parsed.query)
                 try:
@@ -1524,7 +2065,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json() if parsed.path in (
                 "/api/config", "/api/blacklist", "/api/unblacklist",
-                "/api/local/results") else {}
+                "/api/local/results", "/api/local/proxies/results") else {}
             if parsed.path == "/api/refresh":
                 return self._send_json(200, controller.trigger_refresh())
             if parsed.path == "/api/restart":
@@ -1546,6 +2087,10 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, controller.blacklist_remove(tag))
             if parsed.path == "/api/local/results":
                 return self._send_json(200, controller.local_record_results(body))
+            if parsed.path == "/api/local/proxies/results":
+                return self._send_json(200, controller.proxy_local_record_results(body))
+            if parsed.path == "/api/proxies/refresh":
+                return self._send_json(200, controller.trigger_proxy_refresh())
             return self._send_json(404, {"ok": False, "error": "not found"})
         except ValueError as exc:
             return self._send_json(400, {"ok": False, "error": str(exc)})

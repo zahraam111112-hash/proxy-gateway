@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#08111b">
+<title>ProxGate Local — اندروید</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="preload" href="/fonts/Vazirmatn.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"Vazirmatn";src:url("/fonts/Vazirmatn.woff2") format("woff2");font-weight:100 900;font-style:normal;font-display:swap}
+:root{
+  --bg:#070d14;--card:#101a26;--card2:#0b141f;--line:rgba(125,168,200,.16);--line2:rgba(125,168,200,.28);
+  --text:#e9f1fa;--muted:#8ba0b8;--dim:#667c94;--accent:#2dd4bf;--accent2:#38bdf8;
+  --ok:#34d399;--warn:#fbbf24;--bad:#f87171;--violet:#a78bfa;
+  --mono:ui-monospace,"Cascadia Code",Consolas,Menlo,monospace;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0;min-height:100%}
+body{
+  color:var(--text);font-family:"Vazirmatn","Segoe UI",Tahoma,Arial,sans-serif;
+  font-size:14px;line-height:1.75;overflow-x:hidden;
+  background:
+    radial-gradient(900px 420px at 100% -5%,rgba(45,212,191,.16),transparent 60%),
+    radial-gradient(700px 400px at 0% 10%,rgba(56,189,248,.12),transparent 55%),
+    var(--bg);
+  background-attachment:fixed;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.wrap{max-width:680px;margin:0 auto;padding:14px 13px 28px}
+header.top{
+  display:flex;align-items:center;gap:12px;padding:14px;border-radius:20px;
+  border:1px solid var(--line);background:linear-gradient(135deg,rgba(22,37,55,.95),rgba(10,18,28,.95));
+  box-shadow:0 14px 34px rgba(0,0,0,.32);margin-bottom:12px;position:relative;overflow:hidden;
+}
+header.top:before{content:"";position:absolute;inset:0 0 auto 0;height:1px;background:linear-gradient(90deg,transparent,rgba(45,212,191,.7),rgba(56,189,248,.7),transparent)}
+.logo{width:52px;height:52px;border-radius:15px;flex:none;box-shadow:0 8px 22px rgba(45,212,191,.25);background:var(--card2)}
+.brand{flex:1;min-width:0}
+.brand h1{margin:0;font-size:17px;font-weight:800;line-height:1.3}
+.brand .sub{margin-top:2px;color:var(--muted);font-size:11.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ver{font-size:10.5px;color:var(--accent);border:1px solid rgba(45,212,191,.28);background:rgba(45,212,191,.1);padding:1px 7px;border-radius:999px;direction:ltr}
+.card{
+  background:linear-gradient(180deg,rgba(18,30,44,.95),rgba(11,20,30,.95));
+  border:1px solid var(--line);border-radius:18px;padding:14px;margin-bottom:11px;
+  box-shadow:0 10px 26px rgba(0,0,0,.22);
+}
+.card h2{margin:0 0 10px;font-size:14px;display:flex;align-items:center;gap:7px}
+.card h2 .ico{width:28px;height:28px;border-radius:9px;display:grid;place-items:center;background:rgba(45,212,191,.1);color:var(--accent);border:1px solid rgba(45,212,191,.2);font-size:13px}
+.hint{color:var(--muted);font-size:11.5px;line-height:1.8;margin:8px 0 0}
+label.f{display:flex;flex-direction:column;gap:4px;font-size:11.5px;color:var(--muted);margin-bottom:8px}
+input[type=text],input[type=number],input[type=password]{
+  width:100%;font-family:inherit;font-size:13.5px;color:var(--text);background:var(--bg);
+  border:1px solid var(--line);border-radius:11px;padding:9px 11px;outline:none;
+}
+input:focus{border-color:var(--accent);box-shadow:0 0 0 2px rgba(45,212,191,.12)}
+input.ltr{direction:ltr;text-align:left;font-family:var(--mono);font-size:12.5px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.row>.grow{flex:1;min-width:0}
+.field-row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.field-row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.net-grid{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:4px}
+.net{
+  border:1px solid var(--line);background:var(--bg);color:var(--text);border-radius:12px;
+  padding:9px 8px;font-family:inherit;font-size:12.5px;font-weight:600;cursor:pointer;
+  display:flex;align-items:center;justify-content:center;gap:6px;
+}
+.net.active{border-color:var(--accent);background:rgba(45,212,191,.12);color:#a7f3d0}
+.net .n-ico{font-size:13px}
+.status-line{font-size:11.5px;display:flex;align-items:center;gap:6px;margin-top:6px;color:var(--muted);min-height:19px}
+.status-line.ok{color:#a7f3d0}.status-line.bad{color:#fecaca}.status-line.warn{color:#fde68a}
+details.adv{margin-top:6px;border-top:1px dashed var(--line);padding-top:9px}
+details.adv summary{cursor:pointer;color:var(--muted);font-size:12px;user-select:none;margin-bottom:7px}
+.check{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--muted);margin-bottom:8px}
+.check input{width:17px;height:17px;accent-color:var(--accent)}
+.btn{
+  font-family:inherit;font-size:13px;font-weight:600;border-radius:12px;border:1px solid var(--line);
+  background:var(--card2);color:var(--text);padding:10px 13px;cursor:pointer;
+  transition:.15s border-color,.15s background,.15s transform;
+}
+.btn:active{transform:scale(.985)}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#03222b;border:none;box-shadow:0 8px 20px rgba(45,212,191,.22)}
+.btn.danger{border-color:rgba(248,113,113,.45);color:#fecaca;background:rgba(248,113,113,.08)}
+.btn.small{padding:6px 10px;font-size:11.5px;border-radius:10px}
+.btn:disabled{opacity:.55;cursor:not-allowed}
+.big-btn{width:100%;padding:13px;font-size:14.5px;font-weight:800;border-radius:14px}
+.pill{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2px 8px;font-size:10.5px;font-weight:600;border:1px solid var(--line);background:rgba(8,14,22,.5);color:var(--muted);white-space:nowrap}
+.pill .dot{width:6px;height:6px;border-radius:50%;background:var(--muted)}
+.pill.ok{color:#a7f3d0;border-color:rgba(52,211,153,.3);background:rgba(52,211,153,.08)}
+.pill.ok .dot{background:var(--ok);box-shadow:0 0 6px var(--ok)}
+.pill.bad{color:#fecaca;border-color:rgba(248,113,113,.3);background:rgba(248,113,113,.08)}
+.pill.bad .dot{background:var(--bad)}
+.pill.warn{color:#fde68a;border-color:rgba(251,191,36,.3);background:rgba(251,191,36,.08)}
+.pill.warn .dot{background:var(--warn)}
+.pill.info{color:#bae6fd;border-color:rgba(56,189,248,.3);background:rgba(56,189,248,.08)}
+.pill.info .dot{background:var(--accent2)}
+.progress{height:8px;border-radius:999px;background:rgba(8,14,22,.8);border:1px solid var(--line);overflow:hidden;margin:9px 0 7px}
+.progress>div{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),var(--accent2));transition:width .3s;border-radius:999px}
+.progress.indet>div{width:35%!important;animation:slide 1.1s infinite ease-in-out}
+@keyframes slide{0%{margin-inline-start:-35%}100%{margin-inline-start:100%}}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin-top:9px}
+.stat{border:1px solid var(--line);border-radius:12px;background:rgba(8,14,22,.45);padding:8px 7px;text-align:center}
+.stat .v{font-size:17px;font-weight:800;line-height:1.2}
+.stat .k{font-size:10.5px;color:var(--muted);margin-top:1px}
+.stat.ok .v{color:var(--ok)}.stat.sky .v{color:var(--accent2)}.stat.warn .v{color:var(--warn)}.stat.violet .v{color:var(--violet)}
+.filters{display:flex;gap:6px;overflow-x:auto;padding-bottom:4px;margin:2px 0 9px;scrollbar-width:none}
+.filters::-webkit-scrollbar{display:none}
+.filter{flex:none;border:1px solid var(--line);background:var(--bg);color:var(--muted);border-radius:999px;padding:5px 11px;font-family:inherit;font-size:11.5px;font-weight:600;cursor:pointer}
+.filter.active{border-color:var(--accent);color:#a7f3d0;background:rgba(45,212,191,.1)}
+.res{border:1px solid var(--line);background:rgba(8,14,22,.42);border-radius:13px;padding:9px 10px;margin-bottom:7px}
+.res-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.res-tag{font-family:var(--mono);font-size:11.5px;color:#cfe0f1;direction:ltr}
+.res-srv{font-family:var(--mono);font-size:10.8px;color:var(--muted);direction:ltr;margin-inline-start:auto}
+.res-meta{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;font-size:11px;color:var(--muted)}
+.res-meta b{color:var(--text);font-weight:600}
+.res-err{color:#fca5a5;font-size:10.8px;margin-top:5px;word-break:break-word}
+.empty{text-align:center;color:var(--dim);font-size:12px;padding:20px 8px}
+.export-grid{display:grid;grid-template-columns:1fr;gap:8px}
+.exp{border:1px solid var(--line);border-radius:13px;background:rgba(8,14,22,.42);padding:9px 10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.exp .t{flex:1;min-width:110px;font-size:12.5px;font-weight:600}
+.exp .t small{display:block;color:var(--muted);font-weight:400;font-size:10.5px}
+.exp .cnt{font-family:var(--mono);font-size:10.5px;color:var(--accent);border:1px solid rgba(45,212,191,.25);background:rgba(45,212,191,.08);padding:1px 7px;border-radius:999px}
+.note{border:1px solid rgba(251,191,36,.25);background:rgba(251,191,36,.06);color:#fde68a;border-radius:11px;padding:8px 10px;font-size:11px;line-height:1.8;margin-top:8px}
+.foot{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--dim);font-size:10.5px;padding:6px 4px}
+#toast{position:fixed;left:12px;right:12px;bottom:calc(14px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:6px;z-index:99;pointer-events:none}
+#toast .item{background:#172334;border:1px solid var(--line2);border-radius:12px;padding:9px 12px;font-size:12px;box-shadow:0 10px 26px rgba(0,0,0,.45)}
+#toast .item.ok{border-color:rgba(52,211,153,.45)}
+#toast .item.bad{border-color:rgba(248,113,113,.45)}
+.mono{font-family:var(--mono);direction:ltr;display:inline-block}
+@media(min-width:520px){.export-grid{grid-template-columns:1fr 1fr}.stats{grid-template-columns:repeat(6,1fr)}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <img class="logo" src="/logo.png" alt="ProxGate">
+    <div class="brand">
+      <h1>ProxGate Local</h1>
+      <div class="sub">
+        <span>تست کانفیگ از اینترنت واقعی گوشی</span>
+        <span class="ver" id="verBadge">اندروید</span>
+      </div>
+    </div>
+    <span class="pill" id="runPill"><span class="dot"></span><span id="runPillText">آماده</span></span>
+  </header>
+
+  <section class="card">
+    <h2><span class="ico">◎</span> اتصال به پنل و شبکه</h2>
+    <label class="f">آدرس پنل
+      <input id="server" class="ltr" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://dev.starsub1.xyz/proxgate">
+    </label>
+    <div class="status-line" id="tokenStatus">کد دسترسی تست به‌صورت خودکار از پنل دریافت می‌شود.</div>
+    <label class="f" style="margin-top:8px">نام دستگاه / کاربر
+      <input id="client" type="text" autocomplete="off" placeholder="مثلاً Galaxy-A54">
+    </label>
+    <div class="f" style="margin-bottom:0">شبکه / اپراتور فعلی <span style="color:var(--bad)">*</span>
+      <div class="net-grid" id="netGrid">
+        <button type="button" class="net" data-net="wifi"><span class="n-ico">📶</span> وای‌فای</button>
+        <button type="button" class="net" data-net="irancell"><span class="n-ico">📱</span> ایرانسل</button>
+        <button type="button" class="net" data-net="mci"><span class="n-ico">📡</span> همراه اول</button>
+        <button type="button" class="net" data-net="other"><span class="n-ico">🌐</span> سایر</button>
+      </div>
+    </div>
+    <details class="adv">
+      <summary>تنظیمات پیشرفته</summary>
+      <div class="field-row">
+        <label class="f">تعداد کانفیگ (limit)
+          <input id="limit" type="number" min="1" max="200" inputmode="numeric">
+        </label>
+        <label class="f">شروع از شماره (offset)
+          <input id="offset" type="number" min="0" inputmode="numeric">
+        </label>
+      </div>
+      <div class="field-row3">
+        <label class="f">هم‌زمانی
+          <input id="concurrency" type="number" min="1" max="16" inputmode="numeric">
+        </label>
+        <label class="f">حداقل سرعت (Mbps)
+          <input id="minSpeed" type="number" min="0.05" step="0.1" inputmode="decimal">
+        </label>
+        <label class="f">آستانهٔ سریع
+          <input id="fastMbps" type="number" min="0.1" step="0.1" inputmode="decimal">
+        </label>
+      </div>
+      <div class="field-row">
+        <label class="f">تایم‌اوت (ثانیه)
+          <input id="timeout" type="number" min="1" max="60" step="0.5" inputmode="decimal">
+        </label>
+        <label class="f">کد دسترسی تست (اختیاری)
+          <input id="token" class="ltr" type="password" autocomplete="off" placeholder="خودکار">
+        </label>
+      </div>
+      <label class="check"><input id="force" type="checkbox"> نادیده‌گرفتن حافظهٔ قبلی این پروفایل (force)</label>
+    </details>
+  </section>
+
+  <section class="card">
+    <div class="row" style="margin-bottom:9px">
+      <button id="btnStart" class="btn primary big-btn">▶ شروع تست</button>
+      <button id="btnStop" class="btn danger" style="display:none;flex:none">■ توقف</button>
+    </div>
+    <div class="row" style="justify-content:space-between;font-size:11.5px;color:var(--muted)">
+      <span id="phaseText">آماده برای شروع</span>
+      <span class="mono" id="elapsedText">۰s</span>
+    </div>
+    <div class="progress" id="progressBar"><div id="progressFill"></div></div>
+    <div class="row" style="justify-content:space-between;font-size:11px;color:var(--muted)">
+      <span id="progressCount">۰ از ۰</span>
+      <span id="progressPct">۰٪</span>
+    </div>
+    <div class="stats" id="statsGrid">
+      <div class="stat"><div class="v" id="stTested">۰</div><div class="k">تست‌شده</div></div>
+      <div class="stat ok"><div class="v" id="stConnected">۰</div><div class="k">متصل با اسپید</div></div>
+      <div class="stat sky"><div class="v" id="stFast">۰</div><div class="k">سریع</div></div>
+      <div class="stat sky"><div class="v" id="stGoogle">۰</div><div class="k">گوگل</div></div>
+      <div class="stat violet"><div class="v" id="stGemini">۰</div><div class="k">جمینای</div></div>
+      <div class="stat warn"><div class="v" id="stClean">۰</div><div class="k">IP تمیز</div></div>
+    </div>
+    <div class="note" id="runNote">تست از شبکهٔ واقعی همین گوشی انجام می‌شود. کانفیگ‌هایی که فقط با sing-box اجرا می‌شوند روی اندروید کنار گذاشته می‌شوند. بررسی جمینای به‌صورت تقریبی (HTTP) است و جای مرورگر لاگین‌شده را نمی‌گیرد.</div>
+  </section>
+
+  <section class="card">
+    <h2><span class="ico">≡</span> نتایج <span class="pill info" id="resCountPill" style="margin-inline-start:auto"><span class="dot"></span><span>۰</span></span></h2>
+    <div class="filters" id="filters">
+      <button type="button" class="filter active" data-f="all">همه</button>
+      <button type="button" class="filter" data-f="connected">متصل</button>
+      <button type="button" class="filter" data-f="fast">سریع</button>
+      <button type="button" class="filter" data-f="google">گوگل</button>
+      <button type="button" class="filter" data-f="gemini">جمینای</button>
+      <button type="button" class="filter" data-f="failed">ناموفق</button>
+    </div>
+    <div id="resultsBox"></div>
+  </section>
+
+  <section class="card">
+    <h2><span class="ico">⬇</span> خروجی‌ها برای v2rayN</h2>
+    <div class="export-grid" id="exportGrid"></div>
+    <p class="hint">فایل <span class="mono">.txt</span> برای Import from clipboard و فایل <span class="mono">-sub.txt</span> به‌عنوان سابسکریپشن base64 در v2rayN قابل استفاده است. خروجی‌ها از نتایج ذخیره‌شدهٔ همین پروفایل (دستگاه + شبکه) در پنل ساخته می‌شوند.</p>
+  </section>
+
+  <div class="foot">
+    <span id="footInfo">ProxGate Local for Android</span>
+    <button id="btnClose" class="btn small">بستن برنامه</button>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+(function(){
+  'use strict';
+  var $ = function(id){ return document.getElementById(id); };
+  var STORAGE_KEY = 'proxgate_android_settings_v1';
+  var app = {
+    info: null, server: '', token: '', client: '', network: '',
+    tokenTimer: null, pollTimer: null, lastState: null, filter: 'all',
+    loadSeq: 0, running: false, phase: 'idle'
+  };
+  function faDigits(n){
+    try { return Number(n).toLocaleString('fa-IR'); } catch(e) { return String(n); }
+  }
+  function esc(v){
+    return String(v === null || v === undefined ? '' : v)
+      .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+      .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  }
+  function toast(msg, kind){
+    var box = $('toast');
+    var item = document.createElement('div');
+    item.className = 'item ' + (kind || '');
+    item.textContent = msg;
+    box.appendChild(item);
+    setTimeout(function(){ item.remove(); }, 3600);
+  }
+  function api(path, opts){
+    opts = opts || {};
+    var headers = {};
+    if (opts.method === 'POST') headers['Content-Type'] = 'application/json';
+    return fetch(path, {method: opts.method || 'GET', headers: headers, body: opts.body, cache: 'no-store'})
+      .then(function(res){
+        return res.text().then(function(text){
+          var data = null;
+          try { data = JSON.parse(text); } catch(e) {}
+          if (!res.ok) {
+            var msg = (data && data.error) ? data.error : ('HTTP ' + res.status);
+            throw new Error(msg);
+          }
+          return data;
+        });
+      });
+  }
+  function saveSettings(){
+    try {
+      var s = collectSettings();
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+    } catch(e) {}
+  }
+  function loadSaved(){
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch(e) { return {}; }
+  }
+  function collectSettings(){
+    return {
+      server: $('server').value.trim(),
+      client: $('client').value.trim(),
+      network: app.network,
+      limit: Number($('limit').value || 50),
+      offset: Number($('offset').value || 0),
+      concurrency: Number($('concurrency').value || 3),
+      min_speed: Number($('minSpeed').value || 0.5),
+      fast_mbps: Number($('fastMbps').value || 2),
+      timeout: Number($('timeout').value || 8),
+      force: !!$('force').checked
+    };
+  }
+  function applySettings(s){
+    $('server').value = s.server || (app.info && app.info.default_server) || 'https://dev.starsub1.xyz/proxgate';
+    $('client').value = s.client || (app.info && app.info.default_client) || 'Android';
+    $('limit').value = s.limit || 50;
+    $('offset').value = s.offset || 0;
+    $('concurrency').value = s.concurrency || 3;
+    $('minSpeed').value = s.min_speed || 0.5;
+    $('fastMbps').value = s.fast_mbps || 2;
+    $('timeout').value = s.timeout || 8;
+    $('force').checked = !!s.force;
+    app.network = s.network || '';
+    syncNetworkButtons();
+  }
+  function syncNetworkButtons(){
+    var btns = document.querySelectorAll('#netGrid .net');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle('active', btns[i].dataset.net === app.network);
+    }
+  }
+  function setTokenStatus(text, cls){
+    var el = $('tokenStatus');
+    el.textContent = text;
+    el.className = 'status-line' + (cls ? ' ' + cls : '');
+  }
+  function loadPanelConfig(showError){
+    var server = $('server').value.trim().replace(/\/+$/, '');
+    if (!server) { setTokenStatus('آدرس پنل را وارد کنید.', 'bad'); return Promise.resolve(); }
+    var seq = ++app.loadSeq;
+    setTokenStatus('در حال دریافت کد دسترسی تست از پنل…', 'warn');
+    return api('/api/panel-config?server=' + encodeURIComponent(server)).then(function(data){
+      if (seq !== app.loadSeq) return;
+      if (data && data.ok) {
+        app.token = data.probe_token || '';
+        $('token').value = app.token;
+        setTokenStatus('کد دسترسی تست به‌صورت خودکار دریافت شد ✓', 'ok');
+      } else {
+        var manual = app.token || $('token').value.trim();
+        if (manual) {
+          setTokenStatus('دریافت خودکار ناموفق بود؛ از کد دسترسی دستی استفاده می‌شود.', 'warn');
+        } else {
+          setTokenStatus('دریافت کد دسترسی ناموفق بود: ' + ((data && data.error) || 'خطا') + ' — کد را در تنظیمات پیشرفته وارد کنید.', 'bad');
+        }
+      }
+    }).catch(function(err){
+      if (seq !== app.loadSeq) return;
+      if (showError) toast(err.message || 'خطا در دریافت تنظیمات پنل', 'bad');
+      setTokenStatus('خطا در ارتباط با پنل: ' + (err.message || ''), 'bad');
+    });
+  }
+  function schedulePanelConfig(){
+    clearTimeout(app.tokenTimer);
+    app.tokenTimer = setTimeout(function(){ loadPanelConfig(false); }, 450);
+  }
+  function phaseLabel(phase){
+    var labels = {idle:'آماده', starting:'آماده‌سازی', fetching:'دریافت کاندیداها', testing:'در حال تست',
+                  reporting:'ثبت نتایج', done:'پایان یافته', stopped:'متوقف شده', failed:'خطا'};
+    return labels[phase] || phase || 'آماده';
+  }
+  function renderState(st){
+    if (!st) return;
+    app.lastState = st;
+    app.running = !!st.running;
+    app.phase = st.phase || 'idle';
+    var pill = $('runPill');
+    var cls = 'pill', txt = phaseLabel(app.phase);
+    if (app.phase === 'done') cls += ' ok';
+    else if (app.phase === 'failed') cls += ' bad';
+    else if (app.phase === 'testing' || app.phase === 'fetching' || app.phase === 'reporting' || app.phase === 'starting') cls += ' warn';
+    else if (app.phase === 'stopped') cls += ' warn';
+    else cls += ' info';
+    pill.className = cls;
+    $('runPillText').textContent = txt;
+    $('phaseText').textContent = st.message || txt;
+    $('elapsedText').textContent = faDigits(Math.round(Number(st.elapsed_s || 0))) + 's';
+    var total = Number(st.total || 0), done = Number(st.done || 0);
+    var pct = total > 0 ? Math.min(100, Math.round(done * 100 / total)) : 0;
+    var bar = $('progressBar');
+    var busy = app.running || app.phase === 'starting' || app.phase === 'fetching' || app.phase === 'testing' || app.phase === 'reporting';
+    bar.className = 'progress' + (busy && !total ? ' indet' : '');
+    $('progressFill').style.width = (busy && !total ? 35 : pct) + '%';
+    $('progressCount').textContent = faDigits(done) + ' از ' + faDigits(total);
+    $('progressPct').textContent = faDigits(pct) + '٪';
+    if (st.skipped_singbox_only > 0) {
+      $('runNote').textContent = st.skipped_singbox_only + ' کانفیگ مخصوص sing-box روی اندروید کنار گذاشته شد. ' +
+        'بررسی جمینای تقریبی (HTTP) است.';
+    }
+    $('btnStart').style.display = app.running ? 'none' : '';
+    $('btnStart').disabled = app.running;
+    $('btnStop').style.display = app.running ? '' : 'none';
+    var sum = st.summary || {};
+    $('stTested').textContent = faDigits(sum.tested || 0);
+    $('stConnected').textContent = faDigits(sum.connected || 0);
+    $('stFast').textContent = faDigits(sum.fast || 0);
+    $('stGoogle').textContent = faDigits(sum.google || 0);
+    $('stGemini').textContent = faDigits(sum.gemini || 0);
+    $('stClean').textContent = faDigits(sum.clean_ip || 0);
+    $('resCountPill').lastElementChild.textContent = faDigits((st.results || []).length);
+    if (st.error) {
+      $('runNote').textContent = st.message + ' — ' + st.error;
+    }
+    renderResults(st.results || []);
+    renderExports(st);
+    document.title = app.running ? ('در حال تست… — ProxGate Local') : 'ProxGate Local — اندروید';
+  }
+  function matchFilter(r){
+    var f = app.filter;
+    if (f === 'connected') return !!r.connected;
+    if (f === 'fast') return !!r.fast;
+    if (f === 'google') return !!r.google_ok;
+    if (f === 'gemini') return !!r.gemini_ok;
+    if (f === 'failed') return !r.ok;
+    return true;
+  }
+  function yesNoBadge(v, label){
+    if (v === true) return '<span class="pill ok"><span class="dot"></span>' + label + '</span>';
+    if (v === false) return '<span class="pill bad"><span class="dot"></span>' + label + '</span>';
+    return '';
+  }
+  function renderResults(results){
+    var box = $('resultsBox');
+    var list = results.filter(matchFilter);
+    if (!list.length) {
+      box.innerHTML = '<div class="empty">هنوز نتیجه‌ای برای نمایش نیست.</div>';
+      return;
+    }
+    var html = [];
+    for (var i = 0; i < list.length; i++) {
+      var r = list[i];
+      var pills = '';
+      if (r.connected) pills += '<span class="pill ok"><span class="dot"></span>متصل</span>';
+      else if (r.ok) pills += '<span class="pill warn"><span class="dot"></span>اتصال کند</span>';
+      else pills += '<span class="pill bad"><span class="dot"></span>ناموفق</span>';
+      if (r.fast) pills += '<span class="pill warn"><span class="dot"></span>FAST</span>';
+      if (r.cf_variant || r.clean_ip) pills += '<span class="pill info"><span class="dot"></span>CF-IP</span>';
+      var meta = [];
+      if (r.latency_ms !== null && r.latency_ms !== undefined) meta.push('<span>پینگ <b>' + faDigits(Math.round(r.latency_ms)) + 'ms</b></span>');
+      if (r.speed_mbps !== null && r.speed_mbps !== undefined) meta.push('<span>سرعت <b>' + Number(r.speed_mbps).toFixed(2) + ' Mbps</b></span>');
+      if (r.country) meta.push('<span>کشور <b>' + esc(r.country) + '</b></span>');
+      if (r.google_ok !== null && r.google_ok !== undefined) meta.push(yesNoBadge(r.google_ok, 'گوگل'));
+      if (r.gemini_ok !== null && r.gemini_ok !== undefined) meta.push(yesNoBadge(r.gemini_ok, 'جمینای'));
+      var err = r.error || r.speed_error || r.gemini_error || '';
+      html.push('<div class="res">' +
+        '<div class="res-top"><span class="pill info"><span class="dot"></span>' + esc(r.scheme || '?') + '</span>' +
+        '<span class="res-tag">' + esc(r.tag || '') + '</span>' +
+        '<span class="res-srv">' + esc((r.server || '') + ':' + (r.port || '')) + '</span></div>' +
+        '<div class="row" style="margin-top:6px;gap:5px">' + pills + '</div>' +
+        '<div class="res-meta">' + meta.join('') + '</div>' +
+        (err ? '<div class="res-err">' + esc(err) + '</div>' : '') +
+        '</div>');
+    }
+    box.innerHTML = html.join('');
+  }
+  var EXPORTS = [
+    {key:'connected', title:'کانفیگ‌های متصل', desc:'اتصال 2xx + دانلود موفق با سرعت حد مجاز'},
+    {key:'fast', title:'کانفیگ‌های سریع', desc:'سرعت بالای آستانهٔ fast'},
+    {key:'google', title:'کانفیگ‌های گوگل', desc:'متصل + دسترسی google.com'},
+    {key:'gemini', title:'کانفیگ‌های جمینای', desc:'متصل + بررسی جمینای'},
+    {key:'clean_ip', title:'کانفیگ‌های IP تمیز', desc:'واریانت‌های IP تمیز Cloudflare'}
+  ];
+  function renderExports(st){
+    var sum = st.summary || {};
+    var html = [];
+    for (var i = 0; i < EXPORTS.length; i++) {
+      var e = EXPORTS[i], cnt = Number(sum[e.key] || 0);
+      html.push('<div class="exp"><div class="t">' + e.title + '<small>' + e.desc + '</small></div>' +
+        '<span class="cnt">' + faDigits(cnt) + '</span>' +
+        '<button class="btn small" data-exp-copy="' + e.key + '">کپی لینک‌ها</button>' +
+        '<button class="btn small primary" data-exp-dl="' + e.key + '">⬇ سابسکریپشن</button></div>');
+    }
+    $('exportGrid').innerHTML = html.join('');
+  }
+  function downloadViaBrowser(name, content){
+    var blob = new Blob([content], {type: 'text/plain;charset=utf-8'});
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(url); }, 1500);
+  }
+  function exportAction(category, format, action){
+    api('/api/export?category=' + encodeURIComponent(category) + '&format=' + encodeURIComponent(format))
+      .then(function(res){
+        if (!res || !res.count) { toast('در این دسته هنوز کانفیگ سالمی ثبت نشده است', 'bad'); return; }
+        var content = res.content || '';
+        if (action === 'copy') {
+          if (window.ProxGateAndroid && window.ProxGateAndroid.copyText) {
+            window.ProxGateAndroid.copyText(content);
+          } else if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(content).then(function(){ toast('کپی شد', 'ok'); });
+          } else {
+            toast('کپی در این دستگاه پشتیبانی نمی‌شود', 'bad');
+            return;
+          }
+          toast(res.count + ' لینک کپی شد', 'ok');
+        } else {
+          var name = 'proxgate-' + category + (format === 'base64' ? '-sub' : '') + '.txt';
+          if (window.ProxGateAndroid && window.ProxGateAndroid.saveFile) {
+            window.ProxGateAndroid.saveFile(name, content);
+            toast('ذخیره شد در Downloads: ' + name, 'ok');
+          } else {
+            downloadViaBrowser(name, content);
+            toast('دانلود شد: ' + name, 'ok');
+          }
+        }
+      })
+      .catch(function(err){ toast('خطا در خروجی: ' + (err.message || err), 'bad'); });
+  }
+  function startRun(){
+    var s = collectSettings();
+    if (!/^https?:\/\//i.test(s.server)) { toast('آدرس پنل معتبر نیست', 'bad'); return; }
+    if (!s.network) { toast('شبکه/اپراتور فعلی را انتخاب کنید', 'bad'); $('runNote').textContent = 'قبل از شروع، نوع شبکه یا اپراتور فعلی را انتخاب کنید.'; return; }
+    if (!app.token) {
+      loadPanelConfig(false).then(function(){ if (!app.token) { toast('کد دسترسی تست دریافت نشد؛ در تنظیمات پیشرفته وارد کنید', 'bad'); return; } doStart(s); });
+      return;
+    }
+    doStart(s);
+  }
+  function doStart(s){
+    s.token = app.token || $('token').value.trim();
+    $('btnStart').disabled = true;
+    api('/api/start', {method:'POST', body: JSON.stringify(s)}).then(function(res){
+      if (res && res.ok) {
+        toast('تست شروع شد', 'ok');
+        pollState();
+      } else {
+        toast((res && res.error) || 'شروع تست ناموفق بود', 'bad');
+        $('btnStart').disabled = false;
+      }
+    }).catch(function(err){
+      toast('خطا: ' + (err.message || err), 'bad');
+      $('btnStart').disabled = false;
+    });
+  }
+  function stopRun(){
+    api('/api/stop', {method:'POST', body:'{}'}).catch(function(){});
+    toast('درخواست توقف ارسال شد', 'ok');
+  }
+  function pollState(){
+    api('/api/state').then(function(st){ renderState(st); }).catch(function(){});
+  }
+  function bind(){
+    $('server').addEventListener('input', schedulePanelConfig);
+    $('token').addEventListener('input', function(){
+      app.token = $('token').value.trim();
+    });
+    var inputs = document.querySelectorAll('input');
+    for (var i = 0; i < inputs.length; i++) inputs[i].addEventListener('change', saveSettings);
+    $('netGrid').addEventListener('click', function(ev){
+      var btn = ev.target.closest('.net');
+      if (!btn) return;
+      app.network = btn.dataset.net;
+      syncNetworkButtons();
+      saveSettings();
+    });
+    $('filters').addEventListener('click', function(ev){
+      var btn = ev.target.closest('.filter');
+      if (!btn) return;
+      app.filter = btn.dataset.f;
+      var all = document.querySelectorAll('#filters .filter');
+      for (var i = 0; i < all.length; i++) all[i].classList.toggle('active', all[i] === btn);
+      if (app.lastState) renderResults(app.lastState.results || []);
+    });
+    $('exportGrid').addEventListener('click', function(ev){
+      var cp = ev.target.closest('[data-exp-copy]');
+      if (cp) { exportAction(cp.dataset.expCopy, 'plain', 'copy'); return; }
+      var dl = ev.target.closest('[data-exp-dl]');
+      if (dl) { exportAction(dl.dataset.expDl, 'base64', 'save'); return; }
+    });
+    $('btnStart').addEventListener('click', startRun);
+    $('btnStop').addEventListener('click', stopRun);
+    $('btnClose').addEventListener('click', function(){
+      if (window.ProxGateAndroid && window.ProxGateAndroid.exitApp) {
+        window.ProxGateAndroid.exitApp();
+      } else {
+        window.close();
+      }
+    });
+  }
+  function init(){
+    bind();
+    api('/api/info').then(function(info){
+      app.info = info;
+      var saved = loadSaved();
+      applySettings(saved);
+      $('verBadge').textContent = 'اندروید ' + (info.version || '');
+      $('footInfo').textContent = 'ProxGate Local • ' + (info.version || '') + ' • xray-core درون‌برنامه';
+      loadPanelConfig(false);
+    }).catch(function(){
+      $('verBadge').textContent = 'اندروید';
+    });
+    pollState();
+    setInterval(pollState, 900);
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+</script>
+</body>
+</html>

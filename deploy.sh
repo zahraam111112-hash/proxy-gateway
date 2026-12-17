@@ -64,7 +64,7 @@ echo "==> building + recreating (root docker)"
 ssh "$ROOT_ALIAS" "cd $REMOTE_DIR && docker compose -p $PROJECT build && \
     docker compose -p $PROJECT up -d --force-recreate"
 
-for asset in ProxGateLocal.exe ProxGateLocal-Setup.exe ProxGateLocal-Portable.zip latest.json; do
+for asset in ProxGateLocal.exe ProxGateLocal-Setup.exe ProxGateLocal-Portable.zip latest.json ProxGateAndroid.apk; do
     if [ -f "$HERE/dist/$asset" ]; then
         echo "==> uploading $asset into the state volume"
         scp -q "$HERE/dist/$asset" "$ROOT_ALIAS:/tmp/$asset"

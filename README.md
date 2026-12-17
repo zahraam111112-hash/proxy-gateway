@@ -422,6 +422,61 @@ device's cached/dead list, and `--binary /path/to/sing-box` skips the download.
 The agent tests with stock sing-box (no client-side Anti-DPI fragmentation);
 configs needing that would be tested with a DPI-aware client instead.
 
+## Android app (WebView + embedded xray-core)
+
+The public page's Android card serves **`ProxGateAndroid.apk`** (arm64-v8a,
+Android 8+, about 11 MB, signed with the repository's persistent release key
+`android/proxgate-release.jks` so future builds install over each other).
+
+- **Architecture:** a minimal Java Android app (no AndroidX/Compose) running a
+  `WebView` page served from a bundled Go binary `libproxgateapp.so` on
+  `127.0.0.1:18787`. A foreground service starts the Go engine; the Go binary
+  embeds `xray-core` and tests candidates in-process (no sing-box executable
+  needed on the phone).
+- **How it tests:** the app fetches the panel URL + probe token automatically
+  from `<panel>/local-client/config.json`, asks the user for the current
+  network/operator (Wi-Fi / Irancell / MCI / other — required, saved per
+  device+network profile), pulls candidates from `/api/local/candidates`, tests
+  each `xray_profile` in-process, posts results to `/api/local/results`, and
+  loads the server-built exports (`connected`, `fast`, `google`, `gemini`,
+  `clean_ip`) through `/api/local/export`.
+- **Checks per config:** reachability (2xx), adaptive 2-second download speed
+  sample (Mbps), exit country/colo via Cloudflare trace, Google 204, Gemini
+  API + web region-wall text. Android cannot drive a signed-in Chromium
+  browser, so the Gemini result is marked as the approximate `http` method and
+  the UI shows a note saying so.
+- **Supported configs:** all candidates that have an Xray outbound
+  (`xray_profile` in the panel's candidate payload — vless/vmess/trojan/ss,
+  reality, ws/grpc/xhttp/tcp+http, etc.). sing-box-only configs (hysteria2,
+  tuic, plaintext public VLESS, legacy ciphers) are skipped and counted
+  (`skipped_singbox_only`) without marking them dead in the panel memory.
+- **Export & copy:** the WebView talks to the Go server only (same-origin);
+  Android bridge methods copy links to the clipboard and save `.txt` /
+  `-sub.txt` subscription files into `Downloads` via MediaStore (API 29+), with
+  an app-specific Downloads fallback on older Android.
+- **Security:** the Go server binds loopback only and validates `Host`,
+  `Origin`, and JSON POST `Content-Type`; the Android network-security config
+  allows cleartext only for `127.0.0.1`/`localhost`; WebView has file access
+  disabled, JavaScript interface limited to copy/save/exit, and a restrictive
+  CSP. No token/password is persisted by the app.
+
+Build (Go binary + APK):
+
+```bash
+# Go engine for Android (or build via the golang:1.26 Docker image)
+(cd go && CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -trimpath -ldflags="-s -w" \
+  -o ../android/libs/arm64-v8a/libproxgateapp.so ./localapp)
+
+# Package resources + Java + DEX + aligned/signed APK (uses local Android SDK + JDK)
+python tools/build_android.py --go-binary android/libs/arm64-v8a/libproxgateapp.so
+# -> dist/ProxGateAndroid.apk (uploaded by deploy.sh into /var/lib/proxgate/bin/)
+```
+
+Tests: `go test ./...` covers both `proxgate-go` and `localapp` (including a
+full embedded-xray probe against a local test server and concurrent probes);
+Playwright mobile-viewport checks verify the WebView page has no JS errors or
+horizontal overflow.
+
 ## Use it from another container
 
 ```yaml
@@ -493,7 +548,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-284 Python tests (plus 6 Go tests) cover fail-closed configs, link parsing,
+306 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,
 Xray transports/ciphers, Cloudflare clean-IP rescue and SNI diagnosis,
@@ -536,6 +591,9 @@ state, graceful shutdown, and the panel's auth/API/config/blacklist routes.
 | `proxgate/tester.py` | TCP precheck + Go engine + batched core testing, bounded and SSRF-guarded |
 | `proxgate/go_tester.py` | JSON client for the in-process Go/xray-core test engine |
 | `go/` (`main.go`) | `proxgate-go`: static Go binary using embedded `xray-core` |
+| `go/localapp/` | Android/desktop host server: embedded xray-core prober + mobile WebView UI (`ui.html`) |
+| `android/` | Native Android shell (`MainActivity`, foreground `ServerService`, manifest, resources, signing key) |
+| `tools/build_android.py` | Gradle-free APK build/package/sign pipeline using Android SDK build-tools |
 | `proxgate/cloudflare.py` | clean Cloudflare edge IP discovery, Worker rewriting and SNI diagnosis |
 | `proxgate/geo.py` | offline country-code → continent mapping for exit-IP classification |
 | `proxgate/networks.py` | operator/network aliases (Wi-Fi/Irancell/MCI/other) and per-(device, network) profile keys |

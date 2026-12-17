@@ -8,3 +8,7 @@ dist/
 *.log
 .env
 local-output/
+build_android/
+android/libs/
+android/build/
+*.keystore

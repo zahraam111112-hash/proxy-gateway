@@ -107,6 +107,9 @@ class Store:
         self._lock = threading.RLock()
         self._db: sqlite3.Connection | None = None
         self._candidates: list[dict] = []
+        self._meta_cache: dict = {}
+        self._proxies: dict[str, dict] = {}
+        self._proxy_local: dict[str, dict] = {}
         self._open_db()
         self._state = self._load_state()
         self._load_big_state()
@@ -137,6 +140,13 @@ class Store:
                     "CREATE TABLE IF NOT EXISTS local_results ("
                     "profile_key TEXT NOT NULL, tag TEXT NOT NULL, data TEXT NOT NULL, "
                     "epoch REAL, PRIMARY KEY (profile_key, tag))")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS proxies ("
+                    "id TEXT PRIMARY KEY, data TEXT NOT NULL, epoch REAL)")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS proxy_local_results ("
+                    "profile_key TEXT NOT NULL, proxy_id TEXT NOT NULL, data TEXT NOT NULL, "
+                    "epoch REAL, PRIMARY KEY (profile_key, proxy_id))")
             self._db = db
         except sqlite3.Error as exc:
             logger.warning("sqlite open failed (%s); using in-memory state", exc)
@@ -273,6 +283,22 @@ class Store:
 
             rows = self._db.execute("SELECT tag, raw FROM candidates ORDER BY ord ASC").fetchall()
             self._candidates = [{"tag": tag, "raw": raw} for tag, raw in rows]
+
+            for key, value in self._db.execute("SELECT key, value FROM meta WHERE key != 'core'"):
+                self._meta_cache[key] = _loads(value, None)
+            proxies: dict[str, dict] = {}
+            for pid, data in self._db.execute("SELECT id, data FROM proxies"):
+                obj = _loads(data, None)
+                if isinstance(obj, dict):
+                    proxies[pid] = obj
+            self._proxies = proxies
+            proxy_local: dict[str, dict] = {}
+            for profile_key, pid, data in self._db.execute(
+                    "SELECT profile_key, proxy_id, data FROM proxy_local_results"):
+                obj = _loads(data, None)
+                if isinstance(obj, dict):
+                    proxy_local.setdefault(profile_key, {})[pid] = obj
+            self._proxy_local = proxy_local
         except sqlite3.Error as exc:
             logger.warning("sqlite load failed: %s", exc)
 
@@ -878,6 +904,266 @@ class Store:
         with self._lock:
             self._save_locked()
 
+
+    # -- meta / telegram proxy catalog ---------------------------------
+
+    def _persist_meta_key_locked(self, key: str, value) -> None:
+        if self._db is None:
+            return
+        try:
+            with self._db:
+                self._db.execute(
+                    "INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                    (str(key), _dumps(value)),
+                )
+        except sqlite3.Error as exc:
+            logger.warning("meta save (%s) failed: %s", key, exc)
+
+    def meta_get(self, key: str, default=None):
+        with self._lock:
+            if key in self._meta_cache:
+                return copy.deepcopy(self._meta_cache[key])
+            return copy.deepcopy(default)
+
+    def meta_set(self, key: str, value) -> None:
+        with self._lock:
+            self._meta_cache[str(key)] = copy.deepcopy(value)
+            self._persist_meta_key_locked(key, value)
+
+    def proxies(self) -> list[dict]:
+        with self._lock:
+            return [copy.deepcopy(rec) for rec in self._proxies.values()]
+
+    def replace_proxy_catalog(self, records) -> int:
+        if isinstance(records, dict):
+            catalog = {str(rid): copy.deepcopy(rec) for rid, rec in records.items()
+                       if isinstance(rec, dict)}
+        else:
+            catalog = {}
+            for rec in records or []:
+                if isinstance(rec, dict) and rec.get("id"):
+                    catalog[str(rec["id"])] = copy.deepcopy(rec)
+        with self._lock:
+            self._proxies = catalog
+            if self._db is not None:
+                try:
+                    with self._db:
+                        self._db.execute("DELETE FROM proxies")
+                        self._db.executemany(
+                            "INSERT INTO proxies(id, data, epoch) VALUES(?, ?, ?)",
+                            [
+                                (rid, _dumps(rec),
+                                 float((rec.get("server_test") or {}).get("at")
+                                       or rec.get("last_seen") or 0))
+                                for rid, rec in catalog.items()
+                            ],
+                        )
+                except sqlite3.Error as exc:
+                    logger.warning("proxy catalog save failed: %s", exc)
+        return len(catalog)
+
+    @staticmethod
+    def _proxy_counts(results: dict) -> dict:
+        entries = [v for v in results.values() if isinstance(v, dict)]
+        return {
+            "tested": len(entries),
+            "ok": sum(1 for e in entries if e.get("ok")),
+            "tls_ok": sum(1 for e in entries if e.get("tls_ok") is True),
+        }
+
+    def _latest_proxy_client_locked(self):
+        clients = self._meta_cache.get("proxy_clients") or {}
+        if not isinstance(clients, dict) or not clients:
+            return None, None
+        key = max(
+            clients,
+            key=lambda k: float(((clients.get(k) or {}).get("last_run") or {}).get("epoch") or 0),
+        )
+        return key, clients.get(key) or {}
+
+    def proxy_local_results(self, client: str | None = None,
+                            network: str | None = None,
+                            profile: str | None = None, *,
+                            strict: bool = False) -> dict:
+        with self._lock:
+            if profile:
+                return copy.deepcopy(self._proxy_local.get(profile) or {})
+            clients = self._meta_cache.get("proxy_clients") or {}
+            if client:
+                device = str(client)[:64].strip() or "local"
+                key = networks.profile_key(device, network)
+                if key in clients:
+                    return copy.deepcopy(self._proxy_local.get(key) or {})
+                if not strict and network in (None, ""):
+                    matches = [
+                        (k, v) for k, v in clients.items()
+                        if isinstance(v, dict)
+                        and (v.get("client") == device or k == device)
+                    ]
+                    if matches:
+                        matches.sort(
+                            key=lambda kv: float(((kv[1].get("last_run") or {}).get("epoch")) or 0),
+                            reverse=True,
+                        )
+                        return copy.deepcopy(self._proxy_local.get(matches[0][0]) or {})
+                return {}
+            key, _latest = self._latest_proxy_client_locked()
+            return copy.deepcopy(self._proxy_local.get(key) or {}) if key else {}
+
+    def proxy_local_clients(self) -> list[dict]:
+        with self._lock:
+            clients = self._meta_cache.get("proxy_clients") or {}
+            rows = []
+            for key, client in clients.items():
+                if not isinstance(client, dict):
+                    continue
+                results = self._proxy_local.get(key) or {}
+                device = str(client.get("client") or key)
+                net = networks.normalize_network(client.get("network"))
+                rows.append({
+                    "key": key,
+                    "client": device,
+                    "network": net,
+                    "network_label": networks.network_label(net),
+                    "updated_at": client.get("updated_at"),
+                    "last_run": client.get("last_run"),
+                    "counts": self._proxy_counts(results),
+                })
+            rows.sort(
+                key=lambda r: float((r.get("last_run") or {}).get("epoch") or 0),
+                reverse=True,
+            )
+            return rows
+
+    def record_proxy_local_results(self, client: str, results: list[dict],
+                                   network: str | None = None) -> dict:
+        now = _now_iso()
+        client_key = str(client or "local")[:64].strip() or "local"
+        net = networks.normalize_network(network)
+        profile_key = networks.profile_key(client_key, None if net == "unknown" else net)
+        ok_count = 0
+        with self._lock:
+            clients = self._meta_cache.setdefault("proxy_clients", {})
+            if not isinstance(clients, dict):
+                clients = {}
+                self._meta_cache["proxy_clients"] = clients
+            existing = dict(clients.get(profile_key) or {})
+            max_epoch = max(
+                (float(((c or {}).get("last_run") or {}).get("epoch") or 0)
+                 for c in clients.values()),
+                default=0.0,
+            )
+            now_epoch = max(time.time(), max_epoch + 0.001)
+            stored = dict(self._proxy_local.get(profile_key) or {})
+            changed: dict[str, dict] = {}
+            for item in results:
+                pid = str(item.get("id") or item.get("proxy_id") or "")[:80].strip()
+                if not pid:
+                    continue
+                latency = item.get("latency_ms")
+                try:
+                    latency = round(float(latency), 1) if latency is not None else None
+                except (TypeError, ValueError):
+                    latency = None
+                tls_value = item.get("tls_ok")
+                entry = {
+                    "id": pid,
+                    "ok": bool(item.get("ok")),
+                    "latency_ms": latency,
+                    "tls_ok": tls_value if isinstance(tls_value, bool) else None,
+                    "tls_latency_ms": item.get("tls_latency_ms"),
+                    "error": str(item.get("error") or "")[:160],
+                    "tls_error": str(item.get("tls_error") or "")[:160],
+                    "at": now,
+                    "client": client_key,
+                    "network": net,
+                    "profile": profile_key,
+                    "tested_epoch": now_epoch,
+                }
+                for key in ("server", "kind", "secret_type", "source_verified"):
+                    if item.get(key) is not None:
+                        entry[key] = item.get(key)
+                stored[pid] = entry
+                changed[pid] = entry
+                if entry["ok"]:
+                    ok_count += 1
+            replace_all = False
+            if len(stored) > 2000:
+                stored = dict(sorted(
+                    stored.items(),
+                    key=lambda kv: float(kv[1].get("tested_epoch", 0) or 0),
+                    reverse=True,
+                )[:2000])
+                changed = stored
+                replace_all = True
+            last = {
+                "at": now,
+                "client": client_key,
+                "network": net,
+                "profile": profile_key,
+                "tested": len(results),
+                "ok": ok_count,
+                "epoch": now_epoch,
+            }
+            clients[profile_key] = {
+                "client": client_key,
+                "network": net,
+                "profile": profile_key,
+                "updated_at": now,
+                "last_run": last,
+            }
+            pruned: list[str] = []
+            if len(clients) > 200:
+                newest = sorted(
+                    clients.items(),
+                    key=lambda kv: float(((kv[1] or {}).get("last_run") or {}).get("epoch") or 0),
+                    reverse=True,
+                )[:200]
+                kept_keys = {k for k, _ in newest}
+                pruned = [k for k in list(clients) if k not in kept_keys]
+                for key in pruned:
+                    self._proxy_local.pop(key, None)
+                self._meta_cache["proxy_clients"] = dict(newest)
+            self._proxy_local[profile_key] = stored
+            self._meta_cache["proxy_last_run"] = last
+            self._persist_meta_key_locked("proxy_clients", self._meta_cache["proxy_clients"])
+            self._persist_meta_key_locked("proxy_last_run", last)
+            if self._db is not None:
+                try:
+                    with self._db:
+                        if replace_all:
+                            self._db.execute(
+                                "DELETE FROM proxy_local_results WHERE profile_key = ?",
+                                (profile_key,))
+                            self._db.executemany(
+                                "INSERT INTO proxy_local_results(profile_key, proxy_id, data, epoch) "
+                                "VALUES(?, ?, ?, ?)",
+                                [
+                                    (profile_key, pid, _dumps(e),
+                                     float(e.get("tested_epoch") or 0))
+                                    for pid, e in stored.items()
+                                ],
+                            )
+                        else:
+                            rows = [
+                                (profile_key, pid, _dumps(e),
+                                 float(e.get("tested_epoch") or 0))
+                                for pid, e in changed.items()
+                            ]
+                            if rows:
+                                self._db.executemany(
+                                    "INSERT OR REPLACE INTO proxy_local_results"
+                                    "(profile_key, proxy_id, data, epoch) VALUES(?, ?, ?, ?)",
+                                    rows,
+                                )
+                        for key in pruned:
+                            self._db.execute(
+                                "DELETE FROM proxy_local_results WHERE profile_key = ?",
+                                (key,))
+                except sqlite3.Error as exc:
+                    logger.warning("proxy local results save failed: %s", exc)
+        return {"stored": len(results), "ok": ok_count, "last_run": last,
+                "client": client_key, "network": net, "profile": profile_key}
 
 def pool_from_config_file(path: str, kind: str) -> list[dict]:
     """Backfill pool metadata from an existing core config (no status.json yet).

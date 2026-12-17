@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import gc
 import logging
 import math
@@ -28,6 +29,7 @@ import yaml
 
 from . import config as config_builder
 from .collector import run_cycle
+from .telegram_proxy import DEFAULT_PROXY_SOURCES, refresh_proxies as refresh_proxy_catalog
 from .store import Store, atomic_write_json, atomic_write_text
 
 logger = logging.getLogger("proxgate")
@@ -50,6 +52,13 @@ DEFAULTS = {
     "cf_probe_count": 48,
     "cf_keep": 6,
     "max_rescue": 40,
+    "proxy_enabled": True,
+    "proxy_refresh_minutes": 60,
+    "proxy_timeout_s": 2.0,
+    "proxy_concurrency": 128,
+    "proxy_tls_probe": True,
+    "proxy_max_candidates": 3000,
+    "proxy_retain_healthy_hours": 24,
 }
 
 
@@ -131,6 +140,44 @@ def validate_config(data) -> dict:
     clean["cf_probe_count"] = _as_int(merged["cf_probe_count"], "cf_probe_count", 1, 200)
     clean["cf_keep"] = _as_int(merged["cf_keep"], "cf_keep", 1, 20)
     clean["max_rescue"] = _as_int(merged["max_rescue"], "max_rescue", 1, 200)
+    clean["proxy_enabled"] = _as_bool(merged["proxy_enabled"], "proxy_enabled")
+    clean["proxy_refresh_minutes"] = _as_int(
+        merged["proxy_refresh_minutes"], "proxy_refresh_minutes", 1, 1440)
+    clean["proxy_timeout_s"] = _as_float(
+        merged["proxy_timeout_s"], "proxy_timeout_s", 0.5, 30.0)
+    clean["proxy_concurrency"] = _as_int(
+        merged["proxy_concurrency"], "proxy_concurrency", 1, 512)
+    clean["proxy_tls_probe"] = _as_bool(merged["proxy_tls_probe"], "proxy_tls_probe")
+    clean["proxy_max_candidates"] = _as_int(
+        merged["proxy_max_candidates"], "proxy_max_candidates", 1, 10000)
+    clean["proxy_retain_healthy_hours"] = _as_int(
+        merged["proxy_retain_healthy_hours"], "proxy_retain_healthy_hours", 1, 168)
+
+    # Proxy source list: defaults live in telegram_proxy.DEFAULT_PROXY_SOURCES,
+    # but a sources.yaml may override them without a code change.
+    raw_proxy_sources = data.get("proxy_sources", merged.get("proxy_sources"))
+    if raw_proxy_sources is None:
+        raw_proxy_sources = copy.deepcopy(DEFAULT_PROXY_SOURCES)
+    if not isinstance(raw_proxy_sources, list):
+        raise ValueError("proxy_sources must be a list")
+    proxy_sources = []
+    for index, item in enumerate(raw_proxy_sources, start=1):
+        if not isinstance(item, dict):
+            raise ValueError("proxy source #%d must be a mapping" % index)
+        url = str(item.get("url") or "").strip()
+        if not url.startswith(("http://", "https://")):
+            raise ValueError("proxy source #%d needs an http(s) url" % index)
+        name = str(item.get("name") or "").strip() or url
+        fmt = str(item.get("format") or "text").strip().lower()
+        if fmt not in ("text", "0xradikal-json"):
+            raise ValueError("proxy source #%d has unknown format %r" % (index, fmt))
+        proxy_sources.append({
+            "name": name,
+            "url": url,
+            "format": fmt,
+            "verified": bool(item.get("verified")),
+        })
+    clean["proxy_sources"] = proxy_sources
 
     for key in DEFAULTS:
         if key not in clean:
@@ -379,10 +426,12 @@ async def _guarded_cycle(settings: dict, singbox: Core, xray: Core | None,
 
 
 async def serve(settings: dict, singbox: Core, xray: Core | None, *,
-                config_path: str | None = None, store: Store | None = None) -> None:
+                config_path: str | None = None, store: Store | None = None,
+                proxy_refresh: bool = False) -> None:
     loop = asyncio.get_running_loop()
     stopping = asyncio.Event()
     wake = asyncio.Event()
+    proxy_wake = asyncio.Event()
     core_lock = asyncio.Lock()
 
     def on_signal(*_):
@@ -444,6 +493,8 @@ async def serve(settings: dict, singbox: Core, xray: Core | None, *,
                     initial_settings=settings,
                     probe_token=os.environ.get("PROXGATE_PROBE_TOKEN", ""),
                     public_url=os.environ.get("PROXGATE_PUBLIC_URL", ""),
+                    proxy_refresh_cb=(lambda: loop.call_soon_threadsafe(proxy_wake.set))
+                    if proxy_refresh else None,
                 )
                 panel_host = os.environ.get("PROXGATE_PANEL_HOST", "0.0.0.0")
                 panel_port = int(os.environ.get("PROXGATE_PANEL_PORT", "8787"))
@@ -460,6 +511,57 @@ async def serve(settings: dict, singbox: Core, xray: Core | None, *,
                 logger.exception("panel failed to start; gateway continues without it")
     else:
         logger.warning("panel disabled: set PROXGATE_PANEL_PASSWORD to enable it")
+
+    async def _proxy_loop() -> None:
+        """Periodic Telegram MTProto proxy catalog refresh (independent of the
+        fail-closed VPN pool; never touches sing-box/Xray cores)."""
+        while not stopping.is_set():
+            cfg = settings
+            if cfg.get("proxy_enabled", True):
+                state = store.meta_get("proxy_state", {}) or {}
+                last = float(state.get("last_refresh_epoch") or 0)
+                interval = max(60, int(cfg.get("proxy_refresh_minutes", 60)) * 60)
+                due = proxy_wake.is_set() or not state.get("last_refresh_epoch") or (time.time() - last >= interval)
+                if due:
+                    proxy_wake.clear()
+                    try:
+                        await refresh_proxy_catalog(
+                            store,
+                            cfg.get("proxy_sources") or DEFAULT_PROXY_SOURCES,
+                            timeout_s=float(cfg.get("proxy_timeout_s", 2.0)),
+                            concurrency=int(cfg.get("proxy_concurrency", 128)),
+                            tls_probe=bool(cfg.get("proxy_tls_probe", True)),
+                            max_candidates=int(cfg.get("proxy_max_candidates", 3000)),
+                            retain_healthy_hours=int(cfg.get("proxy_retain_healthy_hours", 24)),
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:          # noqa: BLE001 — keep gateway alive
+                        logger.exception("proxy catalog refresh failed; will retry")
+                state = store.meta_get("proxy_state", {}) or {}
+                fresh = float(state.get("last_refresh_epoch") or 0)
+                if fresh:
+                    wait_s = max(30.0, interval - (time.time() - fresh))
+                else:
+                    wait_s = 300.0
+            else:
+                wait_s = 300.0
+
+            stop_wait = asyncio.create_task(stopping.wait())
+            wake_wait = asyncio.create_task(proxy_wake.wait())
+            try:
+                await asyncio.wait(
+                    {stop_wait, wake_wait}, timeout=wait_s,
+                    return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in (stop_wait, wake_wait):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
+
+    proxy_task = None
+    if proxy_refresh and store is not None:
+        proxy_task = asyncio.create_task(_proxy_loop())
 
     try:
         while not stopping.is_set():
@@ -512,6 +614,12 @@ async def serve(settings: dict, singbox: Core, xray: Core | None, *,
             if wake.is_set():
                 wake.clear()
     finally:
+        if proxy_task is not None and not proxy_task.done():
+            proxy_task.cancel()
+            try:
+                await proxy_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
         if panel_server is not None:
             try:
                 panel_server.shutdown()
@@ -568,7 +676,8 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(cycle(settings, singbox, xray, store=store))
         return 0
 
-    asyncio.run(serve(settings, singbox, xray, config_path=config_path, store=store))
+    asyncio.run(serve(settings, singbox, xray, config_path=config_path, store=store,
+                      proxy_refresh=bool(settings.get("proxy_enabled", True))))
     return 0
 
 

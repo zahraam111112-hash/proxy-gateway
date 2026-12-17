@@ -119,6 +119,19 @@ input[dir=ltr]{direction:ltr;text-align:left;font-family:var(--mono);font-size:1
 .kv dd{margin:0}
 .error-box{background:rgba(248,113,113,.08);border:1px solid rgba(248,113,113,.3);border-radius:10px;padding:10px 12px;font-size:12.5px;color:#fecaca;margin-top:10px}
 .ok-box{background:rgba(52,211,153,.08);border:1px solid rgba(52,211,153,.3);border-radius:10px;padding:10px 12px;font-size:12.5px;color:#bbf7d0;margin-top:10px}
+
+/* mode switch + telegram proxy tab */
+.mode-bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.mode-switch{display:inline-flex;gap:4px;padding:4px;border-radius:999px;background:var(--bg2);border:1px solid var(--line)}
+.mode-switch button{border:none;background:transparent;color:var(--muted);border-radius:999px;padding:7px 15px;font-weight:600}
+.mode-switch button.active{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#03222b}
+body.proxy-mode nav.tabs{display:none}
+select{font-family:inherit;font-size:12.5px;background:var(--bg2);border:1px solid var(--line);color:var(--text);border-radius:9px;padding:7px 9px;outline:none;max-width:100%}
+select:focus{border-color:var(--accent)}
+.proxy-filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+.proxy-filters input[type=text]{flex:1;min-width:210px}
+.chk-label{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);white-space:nowrap}
+.proxy-card-big{font-size:20px}
 </style>
 </head>
 <body>
@@ -141,6 +154,14 @@ input[dir=ltr]{direction:ltr;text-align:left;font-family:var(--mono);font-size:1
       <button id="btnEgress">⇄ تست خروجی</button>
     </div>
   </header>
+
+  <div class="mode-bar">
+    <div class="mode-switch" id="modeSwitch">
+      <button data-mode="vpn" class="active">🔐 جستجوی VPN / کانفیگ‌ها</button>
+      <button data-mode="proxy">✈️ جستجوی پراکسی تلگرام</button>
+    </div>
+    <span id="modeHint" class="muted" style="font-size:12px">کانفیگ‌های Xray/V2Ray • استخر و تست لوکال</span>
+  </div>
 
   <nav class="tabs" id="tabs">
     <button data-tab="overview" class="active">نمای کلی</button>
@@ -292,6 +313,65 @@ input[dir=ltr]{direction:ltr;text-align:left;font-family:var(--mono);font-size:1
     </div>
   </div>
 
+  <div id="tab-proxy" class="hidden">
+    <div class="panel">
+      <div class="row" style="justify-content:space-between;align-items:flex-start">
+        <div>
+          <h2 style="margin:0">پراکسی‌های تلگرام (MTProto) <span class="count" id="proxyCount"></span></h2>
+          <div class="sub" style="margin-top:4px">لیست‌های عمومی خودبه‌روز • تست TCP و FakeTLS • خروجی آمادهٔ <span class="mono">tg://proxy</span></div>
+        </div>
+        <div class="row">
+          <button id="btnProxyRefresh" class="primary">⟳ به‌روزرسانی لیست پراکسی‌ها</button>
+          <select id="proxyExportFormat" title="فرمت خروجی">
+            <option value="tg">tg://proxy</option>
+            <option value="tme">t.me/proxy</option>
+          </select>
+          <button id="btnProxyCopyHealthy">کپی لینک‌های سالم</button>
+          <button id="btnProxyDownload">⬇ دانلود لیست سالم</button>
+        </div>
+      </div>
+      <div class="grid cards" id="proxyCards" style="margin-top:12px"></div>
+      <div id="proxySources" style="margin-top:10px;font-size:12px;color:var(--muted)"></div>
+      <div class="proxy-filters">
+        <input type="text" id="proxySearch" placeholder="جستجو: سرور، پورت، کشور، منبع، SNI…">
+        <select id="proxyStatus">
+          <option value="all">همه وضعیت‌ها</option>
+          <option value="reachable">TCP سالم</option>
+          <option value="tls">FakeTLS سالم</option>
+          <option value="verified">منبع تأییدشده</option>
+          <option value="local_ok">لوکال سالم</option>
+          <option value="local_tested">تست‌شده لوکال</option>
+          <option value="unreachable">ناموفق</option>
+        </select>
+        <select id="proxyKind"><option value="">همه پروتکل‌ها</option><option value="mtproto">MTProto</option></select>
+        <select id="proxyType">
+          <option value="">همه انواع</option>
+          <option value="fake_tls">FakeTLS (ee)</option>
+          <option value="secure">Secure (dd)</option>
+          <option value="plain">ساده (Plain)</option>
+        </select>
+        <select id="proxySource"><option value="">همه منابع</option></select>
+        <select id="proxySort">
+          <option value="latency">کمترین تاخیر سرور</option>
+          <option value="local_latency">سریع‌ترین از نظر لوکال</option>
+          <option value="verified">تأییدشده‌ها اول</option>
+          <option value="country">کشور</option>
+          <option value="server">سرور</option>
+          <option value="port">پورت</option>
+          <option value="recent">جدیدترین</option>
+        </select>
+        <select id="proxyLocalProfile"><option value="">آخرین دستگاه تست‌کننده (خودکار)</option></select>
+        <label class="chk-label"><input type="checkbox" id="proxyVerified"> فقط تأییدشده</label>
+      </div>
+      <div class="tablewrap" style="margin-top:10px"><table id="proxyTable"></table></div>
+      <div class="row" style="margin-top:8px">
+        <span id="proxyPageInfo" class="muted" style="font-size:12px"></span>
+        <span class="spacer"></span>
+        <button id="btnProxyMore" class="small hidden">نمایش بیشتر</button>
+      </div>
+    </div>
+  </div>
+
   <div id="tab-logs" class="hidden">
     <div class="panel">
       <div class="row" style="margin-bottom:10px">
@@ -310,7 +390,7 @@ input[dir=ltr]{direction:ltr;text-align:left;font-family:var(--mono);font-size:1
   'use strict';
   const $ = (id) => document.getElementById(id);
   const BASE = location.pathname.replace(/\/+$/, '');
-  const state = {status:null, config:null, tab:'overview', fetchedAt:0, nextIn:null, loadingConfig:false, localResults:{}, localData:null, localClient:''};
+  const state = {status:null, config:null, tab:'overview', fetchedAt:0, nextIn:null, loadingConfig:false, localResults:{}, localData:null, localClient:'', mode:'vpn', vpnTab:'overview', proxy:null, proxyFilters:{q:'',status:'all',kind:'',type:'',source:'',sort:'latency',verified:false,profile:''}, proxyLimit:200, proxyPollTimer:null};
   const esc = (v) => String(v === null || v === undefined ? '' : v);
 
   function el(tag, attrs, children){
@@ -934,6 +1014,7 @@ input[dir=ltr]{direction:ltr;text-align:left;font-family:var(--mono);font-size:1
       renderCards(st);
       renderPool(st);
       renderHistory(st);
+      if (state.mode === 'proxy' && state.tab === 'proxy') loadProxies(false);
     } catch (e) {
       $('svcPill').className = 'pill bad';
       $('svcText').textContent = 'قطع ارتباط با پنل';
@@ -976,6 +1057,11 @@ input[dir=ltr]{direction:ltr;text-align:left;font-family:var(--mono);font-size:1
 
   function showTab(name){
     state.tab = name;
+    if (name !== 'proxy') {
+      state.vpnTab = name;
+      const pt = document.getElementById('tab-proxy');
+      if (pt) pt.classList.add('hidden');
+    }
     document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
     for (const t of ['overview','pool','config','history','local','logs']) {
       document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
@@ -1095,6 +1181,273 @@ input[dir=ltr]{direction:ltr;text-align:left;font-family:var(--mono);font-size:1
       toast('خطای اعتبارسنجی/ذخیره: ' + e.message, 'bad');
     } finally { btn.disabled = false; }
   });
+
+  // -- Telegram MTProto proxy mode -----------------------------------
+  function proxyTypeLabel(t){
+    if (t === 'fake_tls') return 'FakeTLS';
+    if (t === 'secure') return 'Secure';
+    if (t === 'plain') return 'Plain';
+    return t || '—';
+  }
+  function clearProxyPoll(){
+    if (state.proxyPollTimer) { clearTimeout(state.proxyPollTimer); state.proxyPollTimer = null; }
+  }
+  function scheduleProxyPoll(){
+    clearProxyPoll();
+    state.proxyPollTimer = setTimeout(() => { loadProxies(false); }, 2500);
+  }
+  function proxyQueryParams(){
+    const f = state.proxyFilters, p = new URLSearchParams();
+    if (f.q) p.set('q', f.q);
+    if (f.status && f.status !== 'all') p.set('status', f.status);
+    if (f.kind) p.set('kind', f.kind);
+    if (f.type) p.set('type', f.type);
+    if (f.source) p.set('source', f.source);
+    if (f.sort) p.set('sort', f.sort);
+    if (f.verified) p.set('verified', '1');
+    if (f.profile) p.set('profile', f.profile);
+    p.set('limit', String(state.proxyLimit));
+    p.set('offset', '0');
+    return p.toString();
+  }
+  function renderProxies(data){
+    state.proxy = data;
+    const s = data.summary || {};
+    const stObj = data.state || {};
+    const cards = $('proxyCards');
+    cards.innerHTML = '';
+    function pcard(title, big, sub){
+      return el('div', {cls:'card'}, [
+        el('h3', {text:title}),
+        el('div', {cls:'big proxy-card-big', text:String(big)}),
+        el('div', {cls:'sub', text:sub || ''})
+      ]);
+    }
+    cards.appendChild(pcard('کل پراکسی‌ها', s.total || 0, (data.kinds || []).join(' / ') || 'MTProto'));
+    cards.appendChild(pcard('TCP سالم', (s.reachable || 0) + ' / ' + (s.total || 0), 'قابل اتصال از سرور'));
+    cards.appendChild(pcard('FakeTLS سالم', s.tls_ok || 0, 'عبور موفق TLS'));
+    cards.appendChild(pcard('منبع تأییدشده', s.source_verified || 0, 'تأیید فید معتبر'));
+    cards.appendChild(pcard('لوکال سالم', (s.local_ok || 0) + ' / ' + (s.local_tested || 0), 'تست‌شده از دستگاه شما'));
+    cards.appendChild(pcard('رفرش', stObj.refreshing ? 'در حال اجرا…' : (data.last_refresh ? 'آماده' : 'اجرا نشده'),
+      stObj.refreshing ? ((stObj.progress || 0) + ' از ' + (stObj.total || 0)) :
+      (data.last_refresh ? ('آخرین: ' + fmtTime(data.last_refresh) + ' • ' + (stObj.duration_s || 0) + 's') : 'دکمهٔ به‌روزرسانی را بزنید')));
+
+    const srcLine = $('proxySources');
+    srcLine.innerHTML = '';
+    const srcs = data.sources || [];
+    if (srcs.length) {
+      srcLine.appendChild(el('span', {text:'منابع: '}));
+      for (const src of srcs) {
+        srcLine.appendChild(el('span', {
+          cls: 'badge ' + (src.ok ? 'ok' : 'bad'),
+          style: 'margin-inline-start:6px',
+          text: (src.name || '?') + ' • ' + (src.ok ? ((src.records || 0) + ' لینک') : String(src.error || 'خطا').slice(0, 35))
+        }));
+      }
+    }
+    if (stObj.last_error) {
+      srcLine.appendChild(el('span', {cls:'error-box', style:'margin-inline-start:8px', text:'آخرین خطا: ' + stObj.last_error}));
+    }
+    if (stObj.cap_skipped) {
+      srcLine.appendChild(el('span', {cls:'muted', style:'margin-inline-start:8px', text:'(' + stObj.cap_skipped + ' مورد به‌خاطر سقف نوبت تست حذف شد)'}));
+    }
+
+    const profileSel = $('proxyLocalProfile');
+    if (profileSel) {
+      const current = state.proxyFilters.profile || '';
+      profileSel.innerHTML = '';
+      profileSel.appendChild(el('option', {value:'', text:'آخرین دستگاه تست‌کننده (خودکار)'}));
+      for (const c of (data.profile_clients || [])) {
+        profileSel.appendChild(el('option', {
+          value: c.key,
+          text: (c.client || c.key) + ' • ' + (c.network_label || c.network || '?') +
+                ' (' + ((c.counts || {}).ok || 0) + '/' + ((c.counts || {}).tested || 0) + ')'
+        }));
+      }
+      if (current && !Array.from(profileSel.options).some(o => o.value === current)) {
+        profileSel.appendChild(el('option', {value:current, text:current}));
+      }
+      profileSel.value = current;
+    }
+    const sourceSel = $('proxySource');
+    if (sourceSel) {
+      const current = state.proxyFilters.source || '';
+      sourceSel.innerHTML = '';
+      sourceSel.appendChild(el('option', {value:'', text:'همه منابع'}));
+      for (const name of Object.keys(data.by_source || {})) {
+        sourceSel.appendChild(el('option', {value:name, text:name + ' (' + data.by_source[name] + ')'}));
+      }
+      if (current && !Array.from(sourceSel.options).some(o => o.value === current)) {
+        sourceSel.appendChild(el('option', {value:current, text:current}));
+      }
+      sourceSel.value = current;
+    }
+
+    const table = $('proxyTable');
+    table.innerHTML = '';
+    table.appendChild(el('thead', {}, [el('tr', {}, [
+      el('th', {text:'وضعیت سرور'}), el('th', {text:'وضعیت لوکال'}), el('th', {text:'نوع'}),
+      el('th', {text:'آدرس'}), el('th', {text:'کشور / شبکه'}), el('th', {text:'منبع و تأیید'}),
+      el('th', {text:'عملیات'})
+    ])]));
+    const tbody = el('tbody');
+    const items = data.items || [];
+    if (!items.length) {
+      tbody.appendChild(el('tr', {}, [el('td', {
+        colspan:'7', cls:'empty',
+        text: data.total ? 'موردی با این فیلترها پیدا نشد.' : 'لیست پراکسی هنوز دریافت نشده؛ دکمهٔ «به‌روزرسانی لیست پراکسی‌ها» را بزنید.'
+      })]));
+    }
+    for (const it of items) {
+      const st = it.server_test || {};
+      const local = it.local || {};
+      const serverCell = el('td', {});
+      if (st && st.ok) {
+        serverCell.appendChild(badge('TCP ' + (st.latency_ms !== null && st.latency_ms !== undefined ? Math.round(st.latency_ms) + 'ms' : 'سالم'), 'ok'));
+        if (st.tls_ok === true) serverCell.appendChild(el('span', {cls:'badge ok', style:'margin-inline-start:5px', text:'FakeTLS'}));
+        else if (st.tls_ok === false) serverCell.appendChild(el('span', {cls:'badge warn', style:'margin-inline-start:5px', text:'TLS ناموفق'}));
+      } else if (st && Object.keys(st).length) {
+        serverCell.appendChild(badge('ناموفق', 'bad'));
+        if (st.error) serverCell.title = st.error;
+      } else {
+        serverCell.appendChild(badge('تست‌نشده', 'muted'));
+      }
+      const localCell = el('td', {});
+      if (local && Object.keys(local).length) {
+        localCell.appendChild(badge(local.ok ? 'سالم' : 'ناموفق', local.ok ? 'ok' : 'bad'));
+        if (local.ok && local.latency_ms !== null && local.latency_ms !== undefined) {
+          localCell.appendChild(el('span', {cls:'sub', style:'margin-inline-start:5px', text:Math.round(local.latency_ms) + 'ms'}));
+        }
+        if (local.tls_ok === true) localCell.appendChild(el('span', {cls:'badge ok', style:'margin-inline-start:5px', text:'TLS'}));
+        if (local.error) localCell.title = local.error;
+      } else {
+        localCell.appendChild(badge('—', 'muted'));
+      }
+      const typeCell = el('td', {}, [badge(proxyTypeLabel(it.secret_type), it.secret_type === 'fake_tls' ? 'ok' : (it.secret_type === 'secure' ? 'info' : 'muted'))]);
+      const addrCell = el('td', {}, [el('div', {}, [el('span', {cls:'mono', text:esc((it.server || '') + ':' + (it.port || ''))})])]);
+      if (it.sni) addrCell.appendChild(el('div', {cls:'sub mono', style:'font-size:10.5px', text:'SNI: ' + it.sni}));
+      if (it.id) addrCell.appendChild(el('div', {cls:'sub mono', style:'font-size:10px', text:'#' + it.id}));
+      const geoCell = el('td', {}, [el('div', {text:(it.country || '—') + (it.region ? ' • ' + it.region : '')})]);
+      if (it.asn_org) geoCell.appendChild(el('div', {cls:'sub', style:'font-size:11px', text:it.asn_org + (it.site_rtt_ms !== null && it.site_rtt_ms !== undefined ? ' • rtt ' + Math.round(it.site_rtt_ms) + 'ms' : '')}));
+      const srcCell = el('td', {});
+      const names = [...(it.source_names || []), ...((it.origin_sources || []).slice(0, 2).map(x => '↳' + x))];
+      srcCell.appendChild(el('div', {cls:'mono', style:'font-size:10.5px', text:names.join(', ') || '—'}));
+      if (it.source_verified) srcCell.appendChild(el('span', {cls:'badge ok', style:'margin-inline-start:4px', text:'تأییدشده'}));
+      const actCell = el('td', {}, [el('button', {cls:'small', text:'کپی', onclick:() => copyText(it.link || '', 'لینک MTProto کپی شد')})]);
+      if (it.tme_link) {
+        actCell.appendChild(el('button', {cls:'small', style:'margin-inline-start:5px', text:'باز کردن', onclick:() => window.open(it.tme_link, '_blank', 'noopener')}));
+        actCell.appendChild(el('button', {cls:'small', style:'margin-inline-start:5px', text:'کپی t.me', onclick:() => copyText(it.tme_link, 'لینک t.me کپی شد')}));
+      }
+      tbody.appendChild(el('tr', {}, [serverCell, localCell, typeCell, addrCell, geoCell, srcCell, actCell]));
+    }
+    table.appendChild(tbody);
+    $('proxyCount').textContent = (data.filtered || 0) + ' از ' + (data.total || 0) + ' پراکسی';
+    $('proxyPageInfo').textContent = items.length ? ('نمایش ' + items.length + ' مورد از ' + (data.filtered || 0)) : '';
+    const more = $('btnProxyMore');
+    if (more) more.classList.toggle('hidden', items.length >= (data.filtered || 0));
+    if (stObj.refreshing) scheduleProxyPoll(); else clearProxyPoll();
+  }
+
+  async function loadProxies(showToast){
+    try {
+      const data = await api('/api/proxies?' + proxyQueryParams());
+      renderProxies(data);
+      if (showToast) toast('لیست پراکسی‌ها به‌روز شد', 'ok');
+    } catch (e) {
+      if (showToast) toast('خطا در دریافت پراکسی‌ها: ' + e.message, 'bad');
+    }
+  }
+
+  function downloadTextFile(name, content){
+    const blob = new Blob([content], {type:'text/plain;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  async function proxyExport(action){
+    const fmt = ($('proxyExportFormat') && $('proxyExportFormat').value) || 'tg';
+    const f = state.proxyFilters;
+    const p = new URLSearchParams({format:fmt, scope:'healthy'});
+    if (f.kind) p.set('kind', f.kind);
+    if (f.source) p.set('source', f.source);
+    if (f.verified) p.set('verified', '1');
+    if (f.profile) p.set('profile', f.profile);
+    try {
+      const res = await api('/api/proxies/export?' + p.toString());
+      if (!res.count) { toast('لینک سالمی برای خروجی پیدا نشد', 'bad'); return; }
+      if (action === 'copy') copyText(res.content, res.count + ' لینک پراکسی کپی شد');
+      else { downloadTextFile('proxgate-telegram-proxies-' + fmt + '.txt', res.content); toast(res.count + ' لینک دانلود شد', 'ok'); }
+    } catch (e) { toast('خطا در خروجی: ' + e.message, 'bad'); }
+  }
+
+  function switchMode(mode){
+    state.mode = mode;
+    document.body.classList.toggle('proxy-mode', mode === 'proxy');
+    document.querySelectorAll('#modeSwitch button').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+    const hint = $('modeHint');
+    if (hint) hint.textContent = mode === 'proxy'
+      ? 'جستجوی پراکسی‌های MTProto تلگرام • تست TCP و FakeTLS • خروجی tg://'
+      : 'جستجوی کانفیگ‌های Xray/V2Ray • استخر و تست لوکال';
+    if (mode === 'proxy') {
+      state.tab = 'proxy';
+      for (const t of ['overview','pool','config','history','local','logs']) {
+        const node = document.getElementById('tab-' + t);
+        if (node) node.classList.add('hidden');
+      }
+      $('tab-proxy').classList.remove('hidden');
+      loadProxies(false);
+    } else {
+      $('tab-proxy').classList.add('hidden');
+      showTab(state.vpnTab || 'overview');
+    }
+  }
+
+  let proxySearchTimer = null;
+  if ($('modeSwitch')) {
+    $('modeSwitch').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-mode]');
+      if (btn) switchMode(btn.dataset.mode);
+    });
+    $('btnProxyRefresh').addEventListener('click', async () => {
+      const btn = $('btnProxyRefresh');
+      btn.disabled = true; const old = btn.textContent; btn.textContent = 'در حال ثبت درخواست…';
+      try {
+        const res = await api('/api/proxies/refresh', {method:'POST'});
+        if (res.ok) {
+          toast(res.message || 'درخواست ثبت شد', 'ok');
+          setTimeout(() => loadProxies(false), 1200);
+        } else toast(res.error || 'به‌روزرسانی فعال نیست', 'bad');
+      } catch (e) { toast('خطا: ' + e.message, 'bad'); }
+      finally { btn.disabled = false; btn.textContent = old; }
+    });
+    $('btnProxyCopyHealthy').addEventListener('click', () => proxyExport('copy'));
+    $('btnProxyDownload').addEventListener('click', () => proxyExport('download'));
+    const setFilterAndLoad = (key, value) => {
+      state.proxyFilters[key] = value;
+      state.proxyLimit = 200;
+      loadProxies(false);
+    };
+    $('proxySearch').addEventListener('input', (ev) => {
+      const val = ev.target.value || '';
+      clearTimeout(proxySearchTimer);
+      proxySearchTimer = setTimeout(() => setFilterAndLoad('q', val.trim()), 350);
+    });
+    for (const id of ['proxyStatus','proxySort']) {
+      $(id).addEventListener('change', (ev) => setFilterAndLoad(id === 'proxyStatus' ? 'status' : 'sort', ev.target.value));
+    }
+    $('proxyKind').addEventListener('change', (ev) => setFilterAndLoad('kind', ev.target.value));
+    $('proxyType').addEventListener('change', (ev) => setFilterAndLoad('type', ev.target.value));
+    $('proxySource').addEventListener('change', (ev) => setFilterAndLoad('source', ev.target.value));
+    $('proxyLocalProfile').addEventListener('change', (ev) => setFilterAndLoad('profile', ev.target.value));
+    $('proxyVerified').addEventListener('change', (ev) => setFilterAndLoad('verified', !!ev.target.checked));
+    $('btnProxyMore').addEventListener('click', () => {
+      state.proxyLimit += 200;
+      loadProxies(false);
+    });
+  }
 
   let statusTimer = null;
   let logTimer = null;
@@ -1329,6 +1682,29 @@ code{
       <code dir="ltr">python local_probe.py --server __PANEL_URL__ --token __PROBE_TOKEN__ --network wifi</code>
     </p>
     __ASSET_NOTE__
+  </section>
+
+  <section class="card __ANDROID_CLASS__">
+    <div class="head">
+      <div class="ico"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10 18h4"/></svg></div>
+      <h2>دانلود برنامه برای اندروید</h2>
+      <span class="hint">APK نصبی — اندروید ۸ به بالا (arm64)</span>
+    </div>
+    <div class="downloads">
+      <div class="dl recommended" style="grid-column:1/-1">
+        <div class="dl-top">
+          <div class="dl-ico"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10 18h4"/></svg></div>
+          <div style="min-width:0">
+            <div class="dl-title">نسخهٔ اندروید <span class="badge ok" style="font-size:10px;padding:1px 7px"><span class="dot"></span>جدید</span></div>
+            <div class="dl-file">ProxGateAndroid.apk</div>
+          </div>
+        </div>
+        <p>برنامهٔ نصبی اندروید با رابط WebView فارسی و هستهٔ xray-core درون‌برنامه؛ تست کانفیگ‌ها از اینترنت واقعی گوشی، اندازه‌گیری سرعت دانلود، بررسی گوگل و جمینای و ساخت خروجی‌های v2rayN. بدون نیاز به نصب پایتون یا ترمینال.</p>
+        <div class="dl-meta"><span>__ANDROID_SIZE__</span><span>•</span><span>اندروید ۸+ (arm64)</span></div>
+        <a class="btn primary" href="__PREFIX__/local-client/ProxGateAndroid.apk">دانلود ProxGateAndroid.apk</a>
+      </div>
+    </div>
+    <p class="note" style="margin-top:8px">پس از نصب، برنامه آدرس پنل و کد دسترسی تست را خودکار می‌گیرد؛ فقط شبکه/اپراتور فعلی (وای‌فای، ایرانسل، همراه اول یا سایر) را انتخاب کنید و «شروع تست» را بزنید.</p>
   </section>
 
   <section class="card">

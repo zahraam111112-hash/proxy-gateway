@@ -210,6 +210,8 @@ def test_local_candidates_results_and_export(panel_env):
         assert ss_cand["in_server_pool"] is True
         assert isinstance(ss_cand["profile"], dict)
         assert ss_cand["profile"]["type"] == "shadowsocks"
+        assert isinstance(ss_cand.get("xray_profile"), dict)
+        assert ss_cand["xray_profile"]["protocol"] == "shadowsocks"
 
         report = {
             "client": "test-laptop",
@@ -477,6 +479,31 @@ def test_public_local_client_page_and_gui_download(panel_env):
         assert gui_token.status_code == 200
         assert "X-Forwarded-Prefix" not in res.headers
 
+
+
+def test_public_local_client_page_lists_android_apk_and_serves_it(panel_env):
+    import os
+    controller, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        page = client.get("/local-client/")
+        assert page.status_code == 200
+        assert "ProxGateAndroid.apk" in page.text
+        assert "/local-client/ProxGateAndroid.apk" in page.text
+        assert client.get("/local-client/ProxGateAndroid.apk").status_code == 404
+        bin_dir = os.path.join(os.path.dirname(controller.store.path), "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        apk = os.path.join(bin_dir, "ProxGateAndroid.apk")
+        with open(apk, "wb") as handle:
+            handle.write(b"PK" + b"\0" * (512 * 1024 + 1))
+        res = client.get("/local-client/ProxGateAndroid.apk")
+        assert res.status_code == 200
+        assert res.headers["Content-Type"] == "application/vnd.android.package-archive"
+        assert "ProxGateAndroid.apk" in res.headers.get("Content-Disposition", "")
+        assert len(res.content) > 512 * 1024
+        # the card becomes visible once the asset exists
+        page2 = client.get("/local-client/")
+        assert "ProxGateAndroid.apk" in page2.text
+        assert "__ANDROID_CLASS__" not in page2.text
 
 
 def test_local_link_endpoint_returns_single_raw_config(panel_env):
