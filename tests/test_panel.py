@@ -927,3 +927,46 @@ def test_management_panel_uses_bundled_font_logo_and_public_panel_assets(panel_e
         assert "immutable" in font.headers.get("Cache-Control", "")
         assert client.get("/assets/not-allowed.txt").status_code == 404
         assert client.get("/assets/%2e%2e/panel.py").status_code == 404
+
+
+def test_panel_ui_preserves_selected_profile_and_guards_stale_polls():
+    """Regression: local device/user select must not jump back after polling."""
+    from proxgate.panel_ui import PAGE
+
+    assert "state.localClient = data.client" not in PAGE
+    assert "const responseProfile = (data && data.profile) || '';" in PAGE
+    assert "if (responseProfile) state.localClient = responseProfile;" in PAGE
+    assert "let localResultsSeq = 0;" in PAGE
+    assert "if (seq !== localResultsSeq) return;" in PAGE
+    assert "let proxySeq = 0;" in PAGE
+    assert "if (seq !== proxySeq) return;" in PAGE
+    assert "let proxyLocalSeq = 0;" in PAGE
+    assert "if (seq !== proxyLocalSeq) return;" in PAGE
+    assert "await loadLocalResults(false, state.localClient);" in PAGE
+    assert "const wanted = state.localClient || responseProfile || '';" in PAGE
+
+
+def test_local_results_profile_key_selects_exact_device_network_profile(panel_env):
+    rollout = panel_env[0]
+    _, base, *_ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "phone-X", "network": "wifi",
+            "results": [{"tag": "ss-1", "ok": True, "connected": True}]}))
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "phone-X", "network": "irancell",
+            "results": [{"tag": "vless-2", "ok": False, "connected": False}]}))
+        # Querying by the profile key (device::network) must keep that exact
+        # profile and return its profile key back to the UI.
+        res = client.get("/api/local/results?profile=phone-X::wifi", headers=_auth()).json()
+        assert res["profile"] == "phone-X::wifi"
+        assert res["client"] == "phone-X"
+        assert res["network"] == "wifi"
+        assert [r["tag"] for r in res["results"]] == ["ss-1"]
+        # A bare device name is resolved deterministically to one profile; the
+        # UI must therefore store/query the returned profile key, not client.
+        res2 = client.get("/api/local/results?profile=phone-X::irancell", headers=_auth()).json()
+        assert res2["profile"] == "phone-X::irancell"
+        assert res2["network"] == "irancell"
+        assert [r["tag"] for r in res2["results"]] == ["vless-2"]

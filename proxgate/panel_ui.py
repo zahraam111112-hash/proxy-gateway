@@ -1256,10 +1256,14 @@ pre.logs{font-size:12px;line-height:1.7}
 
   function renderLocalResults(data){
     state.localData = data;
-    if (data && data.client && !state.localClient) state.localClient = data.client;
-    if (data && data.client) state.localClient = data.client;
+    // The profile key (device::network) is the selection identity -- never
+    // overwrite it with the bare device name: data.client is the device label,
+    // while every query/export uses data.profile. Overwriting it made the
+    // select jump back to the first/latest profile on the next 8s poll.
     const clients = (data && data.clients) || [];
     const sel = $('localClientSelect');
+    const responseProfile = (data && data.profile) || '';
+    if (responseProfile) state.localClient = responseProfile;
     if (sel) {
       sel.innerHTML = '';
       if (!clients.length) {
@@ -1271,9 +1275,16 @@ pre.logs{font-size:12px;line-height:1.7}
         const label = c.client + ' • ' + (c.network_label || networkLabel(c.network)) + ' • ' + (counts.connected || 0) + ' متصل / ' + (counts.tested || 0);
         sel.appendChild(el('option', {value:prof, text:label}));
       }
-      sel.value = (data && (data.profile || data.client)) || '';
+      const wanted = state.localClient || responseProfile || '';
+      sel.value = wanted;
+      if (sel.value !== wanted) {
+        // Selection no longer exists (e.g. deleted profile): fall back to the
+        // server-resolved profile instead of silently showing the wrong one.
+        state.localClient = responseProfile || '';
+        sel.value = state.localClient;
+      }
       sel.onchange = () => {
-        state.localClient = sel.value;
+        state.localClient = sel.value || '';
         loadLocalResults(false, state.localClient);
       };
     }
@@ -1342,12 +1353,20 @@ pre.logs{font-size:12px;line-height:1.7}
     table.appendChild(tbody);
   }
 
+  let localResultsSeq = 0;
   async function loadLocalResults(showToast, client){
+    const requested = (client === undefined || client === null)
+      ? (state.localClient || '') : String(client || '');
+    const seq = ++localResultsSeq;
     try {
-      const q = client ? ('?profile=' + encodeURIComponent(client)) : '';
+      const q = requested ? ('?profile=' + encodeURIComponent(requested)) : '';
       const data = await api('/api/local/results' + q);
+      // A slower response for a previous profile must never overwrite the
+      // profile the user has just selected.
+      if (seq !== localResultsSeq) return;
       state.localResults = {};
       for (const r of (data.results || [])) state.localResults[r.tag] = r;
+      if (data && data.profile) state.localClient = data.profile;
       renderLocalResults(data);
       if (showToast) toast('نتایج لوکال بارگذاری شد', 'ok');
       if (state.status) renderPool(state.status);
@@ -1365,14 +1384,9 @@ pre.logs{font-size:12px;line-height:1.7}
       state.nextIn = st.next_refresh_in_s;
       updateShareBox(st);
       if (state.tab === 'pool' || state.tab === 'local') {
-        try {
-          const q = state.localClient ? ('?profile=' + encodeURIComponent(state.localClient)) : '';
-          const lr = await api('/api/local/results' + q);
-          state.localData = lr;
-          state.localResults = {};
-          for (const r of (lr.results || [])) state.localResults[r.tag] = r;
-          if (state.tab === 'local') renderLocalResults(lr);
-        } catch (e) { /* local results are optional */ }
+        // Always go through the sequence-guarded loader so polling and a
+        // user's manual profile change cannot race each other.
+        await loadLocalResults(false, state.localClient);
       }
       renderCards(st);
       renderPool(st);
@@ -1887,9 +1901,12 @@ pre.logs{font-size:12px;line-height:1.7}
     if (refreshing || speedtesting) scheduleProxyPoll(); else clearProxyPoll();
   }
 
+  let proxySeq = 0;
   async function loadProxies(showToast){
+    const seq = ++proxySeq;
     try {
       const data = await api('/api/proxies?' + proxyQueryParams());
+      if (seq !== proxySeq) return;
       renderProxies(data);
       if (state.proxyPane === 'local') loadProxyLocalResults(false);
       if (showToast) toast('لیست پراکسی‌ها به‌روز شد', 'ok');
@@ -1974,11 +1991,18 @@ pre.logs{font-size:12px;line-height:1.7}
     renderProxyExportCards();
   }
 
+  let proxyLocalSeq = 0;
   async function loadProxyLocalResults(showToast){
+    const seq = ++proxyLocalSeq;
+    const profile = state.proxyFilters.profile || '';
     try {
-      const f = state.proxyFilters;
-      const q = f.profile ? ('?profile=' + encodeURIComponent(f.profile)) : '';
+      const q = profile ? ('?profile=' + encodeURIComponent(profile)) : '';
       const data = await api('/api/local/proxies/results' + q);
+      if (seq !== proxyLocalSeq) return;
+      // Ignore a response that resolved to a different profile than the one
+      // currently selected (e.g. invalid key fallback race).
+      const current = state.proxyFilters.profile || '';
+      if (profile && data && data.profile && data.profile !== profile && data.profile !== current) return;
       renderProxyLocalResults(data);
       if (showToast) toast('نتایج تست لوکال بارگذاری شد', 'ok');
     } catch (e) {
