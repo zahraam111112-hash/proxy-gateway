@@ -108,6 +108,9 @@ def test_panel_html_is_served_with_security_headers(panel_env):
     assert "پنل مدیریت Proxy Gateway" in res.text
     assert "X-Frame-Options" in res.headers
     assert res.headers["X-Content-Type-Options"] == "nosniff"
+    for needle in ("textOverlay", "openTextModal", "btnTextCopyAll",
+                   "local/export-items", "همهٔ کانفیگ‌های موفق تست‌شده"):
+        assert needle in res.text, needle
 
 
 def test_status_exposes_pool_sources_and_cores(panel_env):
@@ -232,6 +235,7 @@ def test_local_candidates_results_and_export(panel_env):
         view = client.get("/api/local/results", headers=_auth()).json()
         assert view["summary"] == {"tested": 2, "ok": 1, "failed": 1,
                                    "connected": 1, "fast": 1, "google": 1, "gemini": 0,
+                                   "success": 1,
                                    "clean_ip": 0, "sni_blocked": 0, "sni_ok": 0,
                                    "cf_variant": 0,
                                    "regions": {"north-america": 1},
@@ -260,6 +264,21 @@ def test_local_candidates_results_and_export(panel_env):
         assert bad.status_code == 400
         bad_cat = client.get("/api/local/export?format=plain&category=nope", headers=_auth())
         assert bad_cat.status_code == 400
+
+        items = client.get("/api/local/export-items?category=success", headers=_auth())
+        assert items.status_code == 200
+        data_items = items.json()
+        assert data_items["ok"] is True and data_items["count"] == 1
+        assert data_items["category"] == "success"
+        item = data_items["items"][0]
+        assert item["tag"] == "ss-1"
+        assert "YWVzLTI1Ni1nY206cGFzcw==" in item["raw"]
+        assert item["scheme"] == "ss" and item["server"] == "5.6.7.8"
+        assert item["speed_mbps"] == 2.5 and item["connected"] is True
+        prev_alias = client.get("/api/local/export-items?category=previous", headers=_auth()).json()
+        assert prev_alias["count"] == 1 and prev_alias["category"] == "success"
+        bad_items = client.get("/api/local/export-items?category=nope", headers=_auth())
+        assert bad_items.status_code == 400
 
         agent = client.get("/api/local/agent", headers=_auth())
         assert agent.status_code == 200

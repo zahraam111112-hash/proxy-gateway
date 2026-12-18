@@ -29,7 +29,8 @@ import yaml
 
 from . import config as config_builder
 from .collector import run_cycle
-from .telegram_proxy import DEFAULT_PROXY_SOURCES, refresh_proxies as refresh_proxy_catalog
+from .telegram_proxy import (DEFAULT_PROXY_SOURCES, refresh_proxies as refresh_proxy_catalog,
+                              speedtest_proxies)
 from .store import Store, atomic_write_json, atomic_write_text
 
 logger = logging.getLogger("proxgate")
@@ -54,9 +55,10 @@ DEFAULTS = {
     "max_rescue": 40,
     "proxy_enabled": True,
     "proxy_refresh_minutes": 60,
-    "proxy_timeout_s": 2.0,
+    "proxy_timeout_s": 4.0,
     "proxy_concurrency": 128,
     "proxy_tls_probe": True,
+    "proxy_full_probe": True,
     "proxy_max_candidates": 3000,
     "proxy_retain_healthy_hours": 24,
 }
@@ -148,6 +150,7 @@ def validate_config(data) -> dict:
     clean["proxy_concurrency"] = _as_int(
         merged["proxy_concurrency"], "proxy_concurrency", 1, 512)
     clean["proxy_tls_probe"] = _as_bool(merged["proxy_tls_probe"], "proxy_tls_probe")
+    clean["proxy_full_probe"] = _as_bool(merged["proxy_full_probe"], "proxy_full_probe")
     clean["proxy_max_candidates"] = _as_int(
         merged["proxy_max_candidates"], "proxy_max_candidates", 1, 10000)
     clean["proxy_retain_healthy_hours"] = _as_int(
@@ -432,6 +435,8 @@ async def serve(settings: dict, singbox: Core, xray: Core | None, *,
     stopping = asyncio.Event()
     wake = asyncio.Event()
     proxy_wake = asyncio.Event()
+    proxy_speed_wake = asyncio.Event()
+    proxy_lock = asyncio.Lock()
     core_lock = asyncio.Lock()
 
     def on_signal(*_):
@@ -495,6 +500,8 @@ async def serve(settings: dict, singbox: Core, xray: Core | None, *,
                     public_url=os.environ.get("PROXGATE_PUBLIC_URL", ""),
                     proxy_refresh_cb=(lambda: loop.call_soon_threadsafe(proxy_wake.set))
                     if proxy_refresh else None,
+                    proxy_speed_cb=(lambda: loop.call_soon_threadsafe(proxy_speed_wake.set))
+                    if proxy_refresh else None,
                 )
                 panel_host = os.environ.get("PROXGATE_PANEL_HOST", "0.0.0.0")
                 panel_port = int(os.environ.get("PROXGATE_PANEL_PORT", "8787"))
@@ -524,20 +531,23 @@ async def serve(settings: dict, singbox: Core, xray: Core | None, *,
                 due = proxy_wake.is_set() or not state.get("last_refresh_epoch") or (time.time() - last >= interval)
                 if due:
                     proxy_wake.clear()
-                    try:
-                        await refresh_proxy_catalog(
-                            store,
-                            cfg.get("proxy_sources") or DEFAULT_PROXY_SOURCES,
-                            timeout_s=float(cfg.get("proxy_timeout_s", 2.0)),
-                            concurrency=int(cfg.get("proxy_concurrency", 128)),
-                            tls_probe=bool(cfg.get("proxy_tls_probe", True)),
-                            max_candidates=int(cfg.get("proxy_max_candidates", 3000)),
-                            retain_healthy_hours=int(cfg.get("proxy_retain_healthy_hours", 24)),
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:          # noqa: BLE001 — keep gateway alive
-                        logger.exception("proxy catalog refresh failed; will retry")
+                    async with proxy_lock:
+                        cfg_now = settings
+                        try:
+                            await refresh_proxy_catalog(
+                                store,
+                                cfg_now.get("proxy_sources") or DEFAULT_PROXY_SOURCES,
+                                timeout_s=float(cfg_now.get("proxy_timeout_s", 4.0)),
+                                concurrency=int(cfg_now.get("proxy_concurrency", 128)),
+                                tls_probe=bool(cfg_now.get("proxy_tls_probe", True)),
+                                full_probe=bool(cfg_now.get("proxy_full_probe", True)),
+                                max_candidates=int(cfg_now.get("proxy_max_candidates", 3000)),
+                                retain_healthy_hours=int(cfg_now.get("proxy_retain_healthy_hours", 24)),
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:      # noqa: BLE001 — keep gateway alive
+                            logger.exception("proxy catalog refresh failed; will retry")
                 state = store.meta_get("proxy_state", {}) or {}
                 fresh = float(state.get("last_refresh_epoch") or 0)
                 if fresh:
@@ -559,9 +569,46 @@ async def serve(settings: dict, singbox: Core, xray: Core | None, *,
                         task.cancel()
                 await asyncio.gather(stop_wait, wake_wait, return_exceptions=True)
 
+    async def _proxy_speed_loop() -> None:
+        """On-demand SPEED TEST over the existing proxy catalog (no feed fetch)."""
+        while not stopping.is_set():
+            stop_wait = asyncio.create_task(stopping.wait())
+            speed_wait = asyncio.create_task(proxy_speed_wake.wait())
+            try:
+                await asyncio.wait(
+                    {stop_wait, speed_wait},
+                    return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in (stop_wait, speed_wait):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(stop_wait, speed_wait, return_exceptions=True)
+            if stopping.is_set():
+                break
+            if not proxy_speed_wake.is_set():
+                continue
+            proxy_speed_wake.clear()
+            async with proxy_lock:
+                cfg_now = settings
+                try:
+                    await speedtest_proxies(
+                        store,
+                        timeout_s=float(cfg_now.get("proxy_timeout_s", 4.0)),
+                        concurrency=int(cfg_now.get("proxy_concurrency", 128)),
+                        tls_probe=bool(cfg_now.get("proxy_tls_probe", True)),
+                        full_probe=bool(cfg_now.get("proxy_full_probe", True)),
+                        max_candidates=int(cfg_now.get("proxy_max_candidates", 3000)),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:              # noqa: BLE001 — keep gateway alive
+                    logger.exception("proxy speedtest failed; will retry on demand")
+
     proxy_task = None
+    proxy_speed_task = None
     if proxy_refresh and store is not None:
         proxy_task = asyncio.create_task(_proxy_loop())
+        proxy_speed_task = asyncio.create_task(_proxy_speed_loop())
 
     try:
         while not stopping.is_set():
@@ -614,12 +661,13 @@ async def serve(settings: dict, singbox: Core, xray: Core | None, *,
             if wake.is_set():
                 wake.clear()
     finally:
-        if proxy_task is not None and not proxy_task.done():
-            proxy_task.cancel()
-            try:
-                await proxy_task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
+        for task in (proxy_task, proxy_speed_task):
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
         if panel_server is not None:
             try:
                 panel_server.shutdown()

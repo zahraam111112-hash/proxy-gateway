@@ -13,20 +13,21 @@ def test_parse_proxy_start_request_defaults_and_validation():
     params, auth = local_gui.parse_proxy_start_request({
         "server": "https://panel.test/proxgate/", "client": "laptop1",
         "network": "ایرانسل", "limit": "40", "concurrency": "4", "timeout": "1.5",
-        "force": True,
+        "force": True, "full_probe": False,
     })
     assert params["server"] == "https://panel.test/proxgate"
     assert params["client"] == "laptop1"
     assert params["network"] == "irancell"
     assert params["limit"] == 40 and params["concurrency"] == 4
     assert params["timeout_s"] == 1.5 and params["tls_probe"] is True
-    assert params["force"] is True
+    assert params["force"] is True and params["full_probe"] is False
     assert auth["server"] == params["server"]
 
     defaults, _ = local_gui.parse_proxy_start_request({
         "server": "https://panel.test/proxgate", "network": "wifi"})
     assert defaults["client"] == "local" and defaults["limit"] == 100
-    assert defaults["concurrency"] == 8 and defaults["timeout_s"] == 2.5
+    assert defaults["concurrency"] == 8 and defaults["timeout_s"] == 4.0
+    assert defaults["full_probe"] is True
     assert defaults["force"] is False
 
     for bad in (
@@ -93,6 +94,7 @@ def test_local_probe_proxy_endpoint_tcp_and_faketls(monkeypatch):
 
         tls = local_probe.probe_proxy_endpoint(
             {"server": "127.0.0.1", "port": port, "secret_type": "fake_tls",
+             "secret": "ee" + "aa" * 16 + b"example.com".hex(),
              "sni": "example.com"}, timeout_s=0.4)
         assert tls["ok"] is True
         assert tls["tls_ok"] is False and tls["tls_error"]
@@ -105,6 +107,9 @@ def test_proxy_gui_page_has_vpn_proxy_switch_and_controls():
     for needle in ("modeSwitch", 'data-mode="vpn"', 'data-mode="proxy"',
                    "id=\"vpnMode\"", "id=\"proxyMode\"", "btnPxTest", "btnPxStop",
                    "pxStatusFilter", "btnPxCopyLocal", "btnPxDownloadLocal",
+                   "pxSubtabs", "pxPaneTest", "pxPaneCatalog", "pxPaneExports",
+                   "pxFullProbe", "btnPxExportCopy", "btnPxExportDownload",
+                   "pxExportScope", "pxExportFormat", "SPEED TEST",
                    "switchMode", "loadProxyCatalog", "proxyRow",
                    "جستجوی پراکسی تلگرام", "جستجوی VPN"):
         assert needle in page, needle
@@ -139,26 +144,29 @@ def test_proxy_gui_endpoints_and_local_test_flow(monkeypatch):
 
     def fake_probe(candidates, **kwargs):
         assert len(candidates) == 1 and kwargs["stop_event"] is local_gui.PROXY_STOP_EVENT
-        kwargs["progress_cb"]({"ok": True, "tls_ok": None}, 1, 1)
+        assert kwargs["full_probe"] is True
+        kwargs["progress_cb"]({"ok": True, "telegram_ok": True, "tls_ok": None}, 1, 1)
         return [{"id": "p1", "server": "proxy.example", "kind": "mtproto",
                  "secret_type": "plain", "source_verified": True,
                  "ok": True, "latency_ms": 42.0, "tls_ok": None,
-                 "tls_latency_ms": None, "error": "", "tls_error": "", "at": 1.0}]
+                 "tls_latency_ms": None, "telegram_ok": True, "rtt_ms": 30.0,
+                 "speed_ms": 72.0, "level": "dc", "telegram_error": "",
+                 "error": "", "tls_error": "", "at": 1.0}]
 
     monkeypatch.setattr(local_probe, "api_request", fake_api)
     monkeypatch.setattr(local_probe, "probe_proxy_candidates", fake_probe)
     monkeypatch.setattr(local_gui, "fetch_public_probe_token", lambda server: "tok-auto")
     old_state = {k: local_gui.PROXY_STATE.get(k) for k in
                  ("running", "phase", "message", "error", "total", "done", "ok",
-                  "tls_ok", "results", "params", "last_run")}
+                  "tls_ok", "telegram_ok", "results", "params", "last_run")}
     old_creds = dict(local_gui.STATE.creds)
     local_gui.STATE.update(creds={})
     local_gui.PROXY_STOP_EVENT.clear()
     with local_gui.PROXY_LOCK:
         local_gui.PROXY_STATE.update({
             "running": False, "phase": "idle", "message": "آماده", "error": "",
-            "total": 0, "done": 0, "ok": 0, "tls_ok": 0, "results": [],
-            "params": {}, "last_run": None})
+            "total": 0, "done": 0, "ok": 0, "tls_ok": 0, "telegram_ok": 0,
+            "results": [], "params": {}, "last_run": None})
     server = local_gui.LocalServer(
         ("127.0.0.1", 0), local_gui.LocalHandler,
         default_server="https://example.test/proxgate", default_client="tester")
@@ -211,6 +219,8 @@ def test_proxy_gui_endpoints_and_local_test_flow(monkeypatch):
                 time.sleep(0.03)
             assert snap["running"] is False and snap["phase"] == "done", snap
             assert snap["ok"] == 1 and snap["done"] == 1 and snap["total"] == 1
+            assert snap["telegram_ok"] == 1
+            assert snap["fastest_ms"] == 72.0 and snap["avg_speed_ms"] == 72.0
             assert snap["last_run"] == "2026-12-17T00:00:00Z"
             assert snap["results"][0]["id"] == "p1"
             cand_call = next(c for c in calls if "/api/local/proxies/candidates" in c[1])
@@ -230,3 +240,155 @@ def test_proxy_gui_endpoints_and_local_test_flow(monkeypatch):
         local_gui.PROXY_STOP_EVENT.clear()
         server.shutdown()
         server.server_close()
+
+
+def test_local_probe_protocol_matches_telegram_proxy_and_wire_vectors():
+    from proxgate import telegram_proxy as tp
+    key = bytes.fromhex("603deb1015ca71be2b73aef0857d7781"
+                        "1f352c073b6108d72d9810a30914dff4")
+    iv = bytes.fromhex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
+    plain = bytes.fromhex("6bc1bee22e409f96e93d7e117393172a")
+    assert local_probe._AesCtr(key, iv).process(plain).hex() == "601ec313775789a5b7a7f504bbf3d228"
+    rnd_hello = lambda n: bytes((i * 7 + 3) % 256 for i in range(n))
+    h1, d1 = local_probe.build_faketls_client_hello(
+        key[:16], b"example.com", now=1700000000, rnd=rnd_hello)
+    h2, d2 = tp.build_faketls_client_hello(
+        key[:16], b"example.com", now=1700000000, rnd=rnd_hello)
+    assert h1 == h2 and d1 == d2 and len(h1) == 517
+    rnd_head = lambda n: bytes((i * 11 + 1) % 256 for i in range(n))
+    a = local_probe.build_obfuscated_header(key[:16], True, 2, rnd=rnd_head)
+    b = tp.build_obfuscated_header(key[:16], True, 2, rnd=rnd_head)
+    assert a[0] == b[0] and a[1].process(b"hello") == b[1].process(b"hello")
+    assert local_probe.build_req_pq_multi(b"\x01" * 16) == tp.build_req_pq_multi(b"\x01" * 16)
+
+
+def _start_fake_sync_proxy(secret_hex):
+    import hashlib
+    import hmac
+    import struct
+    from proxgate import telegram_proxy as tp
+    parts = tp._secret_protocol_parts(secret_hex)
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(4)
+    port = srv.getsockname()[1]
+    stop = threading.Event()
+
+    def recv_exact(conn, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def read_rec(conn):
+        hdr = recv_exact(conn, 5)
+        ln = struct.unpack(">H", hdr[3:5])[0]
+        return hdr, recv_exact(conn, ln)
+
+    def serve_conn(conn):
+        conn.settimeout(2.0)
+        try:
+            if parts["tls"]:
+                _h, hello = read_rec(conn)
+                cdigest = hello[6:38]
+                h2 = b"\x14\x03\x03\x00\x01\x01"
+                p1_zero = bytes(64)
+                h1_hdr = b"\x16\x03\x03" + struct.pack(">H", 64)
+                h3_hdr = b"\x17\x03\x03" + struct.pack(">H", 16)
+                resp_zero = h1_hdr + p1_zero + h2 + h3_hdr + bytes(16)
+                zeroed = resp_zero[:11] + b"\x00" * 32 + resp_zero[43:]
+                digest = hmac.new(parts["key"], cdigest + zeroed, hashlib.sha256).digest()
+                p1 = bytearray(p1_zero)
+                p1[6:38] = digest
+                conn.sendall(h1_hdr + bytes(p1) + h2 + h3_hdr + bytes(16))
+                rec = read_rec(conn)
+                if rec[0][0] == 0x14:
+                    rec = read_rec(conn)
+                payload = rec[1]
+                h56 = payload[:56]
+                dec = tp._AesCtr(hashlib.sha256(h56[8:40] + parts["key"]).digest(), h56[40:56])
+                dec.process(b"\x00" * 64)
+                frame = dec.process(payload[64:])
+            else:
+                payload = recv_exact(conn, 64)
+                h56 = payload[:56]
+                dec = tp._AesCtr(hashlib.sha256(h56[8:40] + parts["key"]).digest(), h56[40:56])
+                dec.process(b"\x00" * 64)
+                buf = bytearray()
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf.extend(dec.process(chunk))
+                    if len(buf) >= 4:
+                        ln_g = struct.unpack("<I", buf[:4])[0]
+                        if len(buf) >= 4 + ln_g:
+                            break
+                frame = struct.pack("<I", ln_g) + bytes(buf[4:4 + ln_g])
+            ln = struct.unpack("<I", frame[:4])[0]
+            body = frame[4:4 + ln]
+            nonce = body[24:40]
+            dec_key = hashlib.sha256(h56[24:56][::-1] + parts["key"]).digest()
+            dec_iv = h56[8:24][::-1]
+            data = (b"\x00" * 8 + b"\x00" * 8 + struct.pack("<i", 36)
+                    + struct.pack("<I", tp._RES_PQ) + nonce + bytes(60))
+            out = struct.pack("<I", len(data)) + data
+            enc = tp._AesCtr(dec_key, dec_iv).process(out)
+            if parts["tls"]:
+                conn.sendall(b"\x17\x03\x03" + struct.pack(">H", len(enc)) + enc)
+            else:
+                conn.sendall(enc)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def loop():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _addr = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            serve_conn(conn)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+    def close():
+        stop.set()
+        try:
+            srv.close()
+        except Exception:
+            pass
+
+    return port, close
+
+
+def test_local_probe_full_mtproto_success_plain_secure_and_faketls(monkeypatch):
+    plain = "104462821249bd7ac519130220c25d09"
+    secure = "dd" + plain
+    fake = "ee" + "aa" * 16 + b"www.example.com".hex()
+    monkeypatch.setattr(local_probe, "proxy_target_block_reason", lambda host: "")
+    for secret, stype in ((plain, "plain"), (secure, "secure"), (fake, "fake_tls")):
+        port, close = _start_fake_sync_proxy(secret)
+        try:
+            cand = {"id": "x", "server": "127.0.0.1", "port": port, "secret": secret,
+                    "secret_type": stype, "sni": "www.example.com" if stype == "fake_tls" else ""}
+            res = local_probe.probe_proxy_endpoint(cand, timeout_s=2.0, full_probe=True)
+            assert res["ok"] is True and res["telegram_ok"] is True and res["level"] == "dc"
+            assert res["speed_ms"] is not None and res["rtt_ms"] is not None
+            if stype == "fake_tls":
+                assert res["tls_ok"] is True and res["tls_latency_ms"] is not None
+            else:
+                assert res["tls_ok"] is None
+        finally:
+            close()

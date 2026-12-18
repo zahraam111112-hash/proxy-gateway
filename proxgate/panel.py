@@ -77,6 +77,7 @@ def _local_category_counts(stored: dict) -> dict:
         "fast": sum(1 for e in entries if e.get("fast")),
         "google": sum(1 for e in entries if _local_base_connected(e) and e.get("google_ok")),
         "gemini": sum(1 for e in entries if _local_base_connected(e) and e.get("gemini_ok")),
+        "success": sum(1 for e in entries if e.get("ok")),
         "clean_ip": sum(
             1 for e in entries
             if _local_base_connected(e) and (e.get("cf_variant") or e.get("clean_ip"))
@@ -122,7 +123,7 @@ class PanelController:
                  validate_config, health_hint_cb, initial_settings: dict,
                  ring: RingLogHandler | None = None,
                  probe_token: str = "", public_url: str = "",
-                 proxy_refresh_cb=None):
+                 proxy_refresh_cb=None, proxy_speed_cb=None):
         self.config_path = config_path
         self.store = store
         self.singbox = singbox
@@ -132,6 +133,7 @@ class PanelController:
         self.probe_token = probe_token or ""
         self.public_url = public_url or ""
         self._proxy_refresh_cb = proxy_refresh_cb
+        self._proxy_speed_cb = proxy_speed_cb
         self._refresh_cb = refresh_cb
         self._restart_cb = restart_cb
         self._read_config = read_config
@@ -797,6 +799,7 @@ class PanelController:
             "fast": counts["fast"],
             "google": counts["google"],
             "gemini": counts["gemini"],
+            "success": counts["ok"],
             "clean_ip": counts.get("clean_ip", 0),
             "sni_blocked": counts.get("sni_blocked", 0),
             "sni_ok": counts.get("sni_ok", 0),
@@ -872,16 +875,19 @@ class PanelController:
                 "server": info.get("server", ""),
                 "port": info.get("port", 0)}
 
-    def local_export(self, fmt: str = "base64", category: str = "connected",
-                     client: str | None = None, region: str | None = None,
-                     country: str | None = None, network: str | None = None,
-                     profile: str | None = None) -> dict:
-        fmt = (fmt or "base64").lower()
-        category = (category or "connected").lower()
-        if fmt not in ("plain", "base64"):
-            raise ValueError("format must be plain or base64")
-        if category not in ("all", "connected", "fast", "google", "gemini", "clean_ip"):
-            raise ValueError("category must be all, connected, fast, google, gemini or clean_ip")
+    def _local_export_selection(self, category: str = "connected",
+                                client: str | None = None,
+                                region: str | None = None,
+                                country: str | None = None,
+                                network: str | None = None,
+                                profile: str | None = None) -> dict:
+        raw_category = (category or "connected").lower()
+        if raw_category in ("previous", "successful"):
+            raw_category = "success"
+        if raw_category not in ("all", "success", "connected", "fast",
+                                "google", "gemini", "clean_ip"):
+            raise ValueError(
+                "category must be all, success, connected, fast, google, gemini or clean_ip")
         region_filter = None
         if region:
             region_filter = geo.normalize_region(region)
@@ -903,19 +909,19 @@ class PanelController:
         def matches(entry: dict) -> bool:
             if not isinstance(entry, dict):
                 return False
-            if category == "all":
+            if raw_category in ("all", "success"):
                 base_ok = bool(entry.get("ok"))
             else:
                 base = _local_base_connected(entry)
-                if category == "connected":
+                if raw_category == "connected":
                     base_ok = base
-                elif category == "fast":
+                elif raw_category == "fast":
                     base_ok = base and bool(entry.get("fast"))
-                elif category == "google":
+                elif raw_category == "google":
                     base_ok = bool(base and entry.get("google_ok"))
-                elif category == "gemini":
+                elif raw_category == "gemini":
                     base_ok = bool(base and entry.get("gemini_ok"))
-                elif category == "clean_ip":
+                elif raw_category == "clean_ip":
                     base_ok = bool(base and (entry.get("cf_variant") or entry.get("clean_ip")))
                 else:
                     base_ok = False
@@ -928,31 +934,102 @@ class PanelController:
                 return False
             return True
 
-        selected = [
-            (tag, entry) for tag, entry in stored.items() if matches(entry)
-        ]
-        selected.sort(key=lambda pair: -(
-            float(pair[1].get("speed_mbps"))
-            if pair[1].get("speed_mbps") is not None else -1.0
+        selected = [(tag, entry, _enrich_location(entry))
+                    for tag, entry in stored.items() if matches(entry)]
+        selected.sort(key=lambda pair: (
+            -(float(pair[1].get("speed_mbps"))
+              if pair[1].get("speed_mbps") is not None else -1.0),
+            float(pair[1].get("latency_ms"))
+            if pair[1].get("latency_ms") is not None else 1e9,
+            str(pair[0]),
         ))
-        lines: list[str] = []
-        seen: set[str] = set()
-        for tag, _entry in selected:
+        items: list[dict] = []
+        seen_raw: set[str] = set()
+        skipped_no_raw = 0
+        for tag, entry, located in selected:
             raw = raw_by_tag.get(tag)
-            if raw and raw not in seen:
-                seen.add(raw)
-                lines.append(raw)
+            if not raw:
+                skipped_no_raw += 1
+                continue
+            if raw in seen_raw:
+                continue
+            seen_raw.add(raw)
+            info = self._cached_link_info(raw)
+            items.append({
+                "tag": tag,
+                "scheme": str(entry.get("scheme") or info.get("scheme") or ""),
+                "server": str(entry.get("server") or info.get("server") or ""),
+                "port": entry.get("port") or info.get("port") or 0,
+                "raw": raw,
+                "ok": bool(entry.get("ok")),
+                "connected": bool(entry.get("connected")),
+                "fast": bool(entry.get("fast")),
+                "google_ok": entry.get("google_ok"),
+                "gemini_ok": entry.get("gemini_ok"),
+                "latency_ms": entry.get("latency_ms"),
+                "speed_mbps": entry.get("speed_mbps"),
+                "country": located.get("country") or "",
+                "region": located.get("region") or "",
+                "tested_epoch": entry.get("tested_epoch"),
+                "at": entry.get("at"),
+                "client": entry.get("client") or (chosen_row.get("client") if chosen_row else ""),
+                "network": entry.get("network") or (chosen_row.get("network") if chosen_row else ""),
+            })
+        device = chosen_row.get("client") if chosen_row else (client or "")
+        net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
+        return {
+            "category": raw_category,
+            "region": region_filter or "",
+            "country": country_filter,
+            "profile": chosen,
+            "client": device,
+            "network": net or "unknown",
+            "network_label": networks.network_label(net),
+            "items": items,
+            "skipped_no_raw": skipped_no_raw,
+        }
+
+    def local_export_items(self, category: str = "connected",
+                           client: str | None = None,
+                           region: str | None = None,
+                           country: str | None = None,
+                           network: str | None = None,
+                           profile: str | None = None) -> dict:
+        sel = self._local_export_selection(
+            category, client, region, country, network, profile)
+        return {
+            "ok": True,
+            "format": "items",
+            "category": sel["category"],
+            "region": sel["region"],
+            "country": sel["country"],
+            "profile": sel["profile"],
+            "client": sel["client"],
+            "network": sel["network"],
+            "network_label": sel["network_label"],
+            "count": len(sel["items"]),
+            "skipped_no_raw": sel["skipped_no_raw"],
+            "items": sel["items"],
+        }
+
+    def local_export(self, fmt: str = "base64", category: str = "connected",
+                     client: str | None = None, region: str | None = None,
+                     country: str | None = None, network: str | None = None,
+                     profile: str | None = None) -> dict:
+        fmt = (fmt or "base64").lower()
+        if fmt not in ("plain", "base64"):
+            raise ValueError("format must be plain or base64")
+        sel = self._local_export_selection(
+            category, client, region, country, network, profile)
+        lines = [item["raw"] for item in sel["items"]]
         plain = "\n".join(lines) + ("\n" if lines else "")
         content = plain
         if fmt == "base64":
             content = base64.b64encode(plain.encode("utf-8")).decode("ascii")
-        device = chosen_row.get("client") if chosen_row else (client or "")
-        net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
-        return {"ok": True, "format": fmt, "category": category,
-                "region": region_filter or "", "country": country_filter,
-                "profile": chosen, "client": device,
-                "network": net or "unknown",
-                "network_label": networks.network_label(net),
+        return {"ok": True, "format": fmt, "category": sel["category"],
+                "region": sel["region"], "country": sel["country"],
+                "profile": sel["profile"], "client": sel["client"],
+                "network": sel["network"], "network_label": sel["network_label"],
                 "count": len(lines), "content": content}
 
     def local_agent_script(self) -> str:
@@ -997,23 +1074,46 @@ class PanelController:
 
     @staticmethod
     def _proxy_sort_key(sort: str):
-        def latency(it: dict) -> float:
-            value = (it.get("server_test") or {}).get("latency_ms")
+        def _num(value) -> float:
             try:
                 return float(value) if value is not None else 1e9
             except (TypeError, ValueError):
                 return 1e9
 
+        def latency(it: dict) -> float:
+            return _num((it.get("server_test") or {}).get("latency_ms"))
+
+        def speed(it: dict) -> float:
+            st = it.get("server_test") or {}
+            value = st.get("speed_ms")
+            if value is None:
+                value = st.get("rtt_ms")
+            return _num(value)
+
         def local_latency(it: dict) -> float:
-            value = (it.get("local") or {}).get("latency_ms")
-            try:
-                return float(value) if value is not None else 1e9
-            except (TypeError, ValueError):
-                return 1e9
+            return _num((it.get("local") or {}).get("latency_ms"))
+
+        def local_speed(it: dict) -> float:
+            local = it.get("local") or {}
+            value = local.get("speed_ms")
+            if value is None:
+                value = local.get("rtt_ms")
+            if value is None:
+                value = local.get("latency_ms")
+            return _num(value)
 
         if sort == "local_latency":
             return lambda it: (
-                not bool((it.get("local") or {}).get("ok")), local_latency(it),
+                not telegram_proxy.test_working(it.get("local") or {}),
+                local_latency(it), latency(it), str(it.get("server") or ""))
+        if sort == "local_speed":
+            return lambda it: (
+                not telegram_proxy.test_working(it.get("local") or {}),
+                local_speed(it), latency(it), str(it.get("server") or ""))
+        if sort in ("speed", "telegram", "rtt"):
+            return lambda it: (
+                not telegram_proxy.test_working(it.get("server_test") or {}),
+                speed(it), not bool(it.get("source_verified")),
                 latency(it), str(it.get("server") or ""))
         if sort == "server":
             return lambda it: (str(it.get("server") or ""), int(it.get("port") or 0))
@@ -1026,7 +1126,7 @@ class PanelController:
             return lambda it: -float(it.get("last_seen") or 0)
         if sort == "verified":
             return lambda it: (not bool(it.get("source_verified")),
-                               not bool((it.get("server_test") or {}).get("ok")),
+                               not telegram_proxy.test_working(it.get("server_test") or {}),
                                latency(it), str(it.get("server") or ""))
         return lambda it: (
             not bool((it.get("server_test") or {}).get("ok")), latency(it),
@@ -1043,10 +1143,17 @@ class PanelController:
             client, network, profile)
         by_kind: dict[str, int] = {}
         by_source: dict[str, int] = {}
+        server_speeds: list[float] = []
+        local_speeds: list[float] = []
         summary = {
             "total": len(items), "reachable": 0, "tls_ok": 0, "tls_fail": 0,
             "unreachable": 0, "untested": 0, "source_verified": 0,
-            "local_ok": 0, "local_tested": 0,
+            "telegram_ok": 0, "telegram_fail": 0, "telegram_untested": 0,
+            "working": 0, "speed_tested": 0, "avg_speed_ms": None,
+            "fastest_ms": None, "local_ok": 0, "local_tested": 0,
+            "local_tcp_ok": 0, "local_telegram_ok": 0, "local_tls_ok": 0,
+            "local_speed_tested": 0, "local_avg_speed_ms": None,
+            "local_fastest_ms": None,
         }
         for it in items:
             k = str(it.get("kind") or "mtproto")
@@ -1056,28 +1163,67 @@ class PanelController:
             st = it.get("server_test") or {}
             if not st:
                 summary["untested"] += 1
-            elif st.get("ok"):
-                summary["reachable"] += 1
-                if st.get("tls_ok") is True:
-                    summary["tls_ok"] += 1
-                elif st.get("tls_ok") is False:
-                    summary["tls_fail"] += 1
             else:
-                summary["unreachable"] += 1
+                if st.get("ok"):
+                    summary["reachable"] += 1
+                    if st.get("tls_ok") is True:
+                        summary["tls_ok"] += 1
+                    elif st.get("tls_ok") is False:
+                        summary["tls_fail"] += 1
+                else:
+                    summary["unreachable"] += 1
+                if telegram_proxy.test_working(st):
+                    summary["working"] += 1
+                tg = st.get("telegram_ok")
+                if tg is True:
+                    summary["telegram_ok"] += 1
+                    value = st.get("speed_ms")
+                    if value is None:
+                        value = st.get("rtt_ms")
+                    try:
+                        if value is not None:
+                            server_speeds.append(float(value))
+                            summary["speed_tested"] += 1
+                    except (TypeError, ValueError):
+                        pass
+                elif tg is False:
+                    summary["telegram_fail"] += 1
+                else:
+                    summary["telegram_untested"] += 1
             if it.get("source_verified"):
                 summary["source_verified"] += 1
-            if it.get("local"):
+            local = it.get("local") or {}
+            if local:
                 summary["local_tested"] += 1
-                if it["local"].get("ok"):
+                if local.get("ok"):
+                    summary["local_tcp_ok"] += 1
+                if telegram_proxy.test_working(local):
                     summary["local_ok"] += 1
+                if local.get("telegram_ok") is True:
+                    summary["local_telegram_ok"] += 1
+                if local.get("tls_ok") is True:
+                    summary["local_tls_ok"] += 1
+                lvalue = local.get("speed_ms")
+                if lvalue is None:
+                    lvalue = local.get("rtt_ms")
+                try:
+                    if lvalue is not None:
+                        local_speeds.append(float(lvalue))
+                        summary["local_speed_tested"] += 1
+                except (TypeError, ValueError):
+                    pass
+        if server_speeds:
+            summary["avg_speed_ms"] = round(sum(server_speeds) / len(server_speeds), 1)
+            summary["fastest_ms"] = round(min(server_speeds), 1)
+        if local_speeds:
+            summary["local_avg_speed_ms"] = round(sum(local_speeds) / len(local_speeds), 1)
+            summary["local_fastest_ms"] = round(min(local_speeds), 1)
 
         q = str(search or "").strip().lower()
         kind_f = str(kind or "").strip().lower()
         status_f = str(status or "all").strip().lower()
         source_f = str(source or "").strip()
         type_f = str(secret_type or "").strip().lower()
-        if status_f == "healthy":
-            status_f = "reachable"
         selected = []
         for it in items:
             st = it.get("server_test") or {}
@@ -1085,6 +1231,12 @@ class PanelController:
             if kind_f and str(it.get("kind") or "mtproto").lower() != kind_f:
                 continue
             if type_f and str(it.get("secret_type") or "").lower() != type_f:
+                continue
+            if status_f in ("telegram", "telegram_ok", "dc") and st.get("telegram_ok") is not True:
+                continue
+            if status_f == "telegram_fail" and st.get("telegram_ok") is not False:
+                continue
+            if status_f in ("healthy", "working") and not telegram_proxy.test_working(st):
                 continue
             if status_f == "reachable" and not st.get("ok"):
                 continue
@@ -1096,9 +1248,11 @@ class PanelController:
                 continue
             if status_f == "verified" and not it.get("source_verified"):
                 continue
-            if status_f == "local_ok" and not local.get("ok"):
+            if status_f in ("local_ok", "local_working") and not telegram_proxy.test_working(local):
                 continue
-            if status_f == "local_failed" and (not local or local.get("ok")):
+            if status_f == "local_telegram" and local.get("telegram_ok") is not True:
+                continue
+            if status_f == "local_failed" and (not local or telegram_proxy.test_working(local)):
                 continue
             if status_f == "local_tested" and not it.get("local"):
                 continue
@@ -1118,6 +1272,7 @@ class PanelController:
                     " ".join(it.get("source_names") or []),
                     " ".join(it.get("origin_sources") or []),
                     str(it.get("link") or ""),
+                    str((st) and st.get("level") or ""),
                 ]).lower()
                 if q not in hay:
                     continue
@@ -1154,6 +1309,7 @@ class PanelController:
             "last_refresh": state.get("last_refresh"),
             "sources": state.get("sources") or [],
             "refreshing": bool(state.get("refreshing")),
+            "speedtesting": bool(state.get("speedtesting")),
         }
 
     def proxy_local_results_view(self, client: str | None = None,
@@ -1162,15 +1318,42 @@ class PanelController:
         items, chosen, chosen_row, _local_map = self._proxy_catalog_items(
             client, network, profile)
         tested = [it for it in items if it.get("local")]
-        tested.sort(key=lambda it: (
-            not bool((it.get("local") or {}).get("ok")),
-            float((it.get("local") or {}).get("latency_ms") or 1e9),
-            str(it.get("server") or ""),
-        ))
+        speeds: list[float] = []
+        for it in tested:
+            local = it.get("local") or {}
+            lvalue = local.get("speed_ms")
+            if lvalue is None:
+                lvalue = local.get("rtt_ms")
+            try:
+                if lvalue is not None:
+                    speeds.append(float(lvalue))
+            except (TypeError, ValueError):
+                pass
+
+        def sort_key(it: dict):
+            local = it.get("local") or {}
+            value = local.get("speed_ms")
+            if value is None:
+                value = local.get("rtt_ms")
+            if value is None:
+                value = local.get("latency_ms")
+            try:
+                value_v = float(value) if value is not None else 1e9
+            except (TypeError, ValueError):
+                value_v = 1e9
+            return (not telegram_proxy.test_working(local), value_v,
+                    str(it.get("server") or ""))
+
+        tested.sort(key=sort_key)
         summary = {
             "tested": len(tested),
-            "ok": sum(1 for it in tested if (it.get("local") or {}).get("ok")),
+            "ok": sum(1 for it in tested if telegram_proxy.test_working(it.get("local") or {})),
+            "tcp_ok": sum(1 for it in tested if (it.get("local") or {}).get("ok")),
             "tls_ok": sum(1 for it in tested if (it.get("local") or {}).get("tls_ok") is True),
+            "telegram_ok": sum(1 for it in tested if (it.get("local") or {}).get("telegram_ok") is True),
+            "speed_tested": len(speeds),
+            "avg_speed_ms": round(sum(speeds) / len(speeds), 1) if speeds else None,
+            "fastest_ms": round(min(speeds), 1) if speeds else None,
         }
         device = chosen_row.get("client") if chosen_row else (client or "")
         net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
@@ -1192,6 +1375,13 @@ class PanelController:
         logger.info("panel requested an immediate telegram-proxy refresh")
         return {"ok": True, "message": "درخواست به‌روزرسانی لیست پراکسی‌ها ثبت شد"}
 
+    def trigger_proxy_speedtest(self) -> dict:
+        if not self._proxy_speed_cb:
+            return {"ok": False, "error": "تست سرعت/تأیید تلگرام پراکسی‌ها روی این نمونه فعال نیست"}
+        self._proxy_speed_cb()
+        logger.info("panel requested a telegram-proxy SPEED TEST")
+        return {"ok": True, "message": "درخواست تست سرعت و تأیید تلگرام پراکسی‌ها ثبت شد"}
+
     def proxy_export(self, fmt: str = "tg", scope: str = "healthy",
                      kind: str = "", source: str = "", verified: bool | None = None,
                      client: str | None = None, network: str | None = None,
@@ -1200,23 +1390,34 @@ class PanelController:
         scope = (scope or "healthy").lower()
         if fmt not in ("tg", "tme"):
             raise ValueError("format must be tg or tme")
-        if scope not in ("healthy", "all", "verified", "tls", "local_ok", "local_tested"):
-            raise ValueError("scope must be healthy, all, verified, tls, local_ok or local_tested")
+        valid_scopes = (
+            "healthy", "all", "verified", "tls", "telegram", "reachable",
+            "local_ok", "local_telegram", "local_tested",
+        )
+        if scope not in valid_scopes:
+            raise ValueError("scope must be one of %s" % ", ".join(valid_scopes))
         items, chosen, chosen_row, _local_map = self._proxy_catalog_items(
             client, network, profile)
-        items.sort(key=self._proxy_sort_key("latency"))
+        items.sort(key=self._proxy_sort_key(
+            "local_speed" if scope.startswith("local_") else "speed"))
         lines: list[str] = []
         seen: set[str] = set()
         for it in items:
             st = it.get("server_test") or {}
             local = it.get("local") or {}
-            if scope == "healthy" and not st.get("ok"):
+            if scope == "healthy" and not telegram_proxy.test_working(st):
+                continue
+            if scope == "telegram" and st.get("telegram_ok") is not True:
+                continue
+            if scope == "reachable" and not st.get("ok"):
                 continue
             if scope == "tls" and st.get("tls_ok") is not True:
                 continue
             if scope == "verified" and not it.get("source_verified"):
                 continue
-            if scope == "local_ok" and not local.get("ok"):
+            if scope == "local_ok" and not telegram_proxy.test_working(local):
+                continue
+            if scope == "local_telegram" and local.get("telegram_ok") is not True:
                 continue
             if scope == "local_tested" and not it.get("local"):
                 continue
@@ -1258,7 +1459,7 @@ class PanelController:
         for pid, entry in local_map.items():
             if not isinstance(entry, dict):
                 continue
-            if not entry.get("ok"):
+            if not telegram_proxy.test_working(entry):
                 dead.add(pid)
             elif now - float(entry.get("tested_epoch") or 0) < retest_minutes * 60:
                 cached.add(pid)
@@ -1283,6 +1484,7 @@ class PanelController:
                 "kind": it.get("kind") or "mtproto",
                 "server": it.get("server") or "",
                 "port": it.get("port") or 0,
+                "secret": it.get("secret") or "",
                 "secret_type": it.get("secret_type") or "",
                 "sni": it.get("sni") or "",
                 "link": it.get("link") or "",
@@ -1296,22 +1498,26 @@ class PanelController:
 
         def key(it: dict) -> tuple:
             st = it.get("server_test") or {}
-            lat = st.get("latency_ms")
+            value = st.get("speed_ms")
+            if value is None:
+                value = st.get("rtt_ms")
+            if value is None:
+                value = st.get("latency_ms")
             try:
-                lat_v = float(lat) if lat is not None else 1e9
+                speed_v = float(value) if value is not None else 1e9
             except (TypeError, ValueError):
-                lat_v = 1e9
+                speed_v = 1e9
             return (
-                not bool(st.get("ok")),
+                not telegram_proxy.test_working(st),
                 str(it.get("country") or "").upper() == "IR",
                 not bool(it.get("source_verified")),
                 not (st.get("tls_ok") is True),
-                lat_v,
+                speed_v,
                 str(it.get("server") or ""),
                 int(it.get("port") or 0),
             )
 
-        valid.sort(key=key)
+        valid.sort(key=lambda it: key(it))
         if client_key and due:
             valid = [v for v in valid if v["id"] in due] + [v for v in valid if v["id"] not in due]
         try:
@@ -1348,23 +1554,32 @@ class PanelController:
             pid = str(item.get("id") or item.get("proxy_id") or "").strip()
             if not pid:
                 continue
+            tg_value = item.get("telegram_ok")
             clean.append({
                 "id": pid[:80],
                 "ok": bool(item.get("ok")),
                 "latency_ms": item.get("latency_ms"),
                 "tls_ok": item.get("tls_ok"),
                 "tls_latency_ms": item.get("tls_latency_ms"),
+                "telegram_ok": tg_value if isinstance(tg_value, bool) else None,
+                "rtt_ms": item.get("rtt_ms"),
+                "speed_ms": item.get("speed_ms"),
+                "level": str(item.get("level") or "")[:12],
                 "error": str(item.get("error") or "")[:160],
                 "tls_error": str(item.get("tls_error") or "")[:160],
+                "telegram_error": str(item.get("telegram_error") or "")[:160],
                 "server": item.get("server"),
                 "kind": item.get("kind"),
                 "secret_type": item.get("secret_type"),
                 "source_verified": item.get("source_verified"),
             })
         summary = self.store.record_proxy_local_results(client, clean, network)
-        logger.info("panel stored %d proxy local results from %s/%s (%d ok)",
-                    summary["stored"], summary["client"], summary["network"], summary["ok"])
+        logger.info("panel stored %d proxy local results from %s/%s (%d working, %d tls)",
+                    summary["stored"], summary["client"], summary["network"],
+                    summary["ok"], summary.get("tls_ok", 0))
         return {"ok": True, "stored": summary["stored"], "working": summary["ok"],
+                "telegram_ok": summary.get("telegram_ok", 0),
+                "tls_ok": summary.get("tls_ok", 0),
                 "last_run": summary["last_run"], "client": summary["client"],
                 "network": summary["network"],
                 "network_label": networks.network_label(summary["network"]),
@@ -1991,6 +2206,16 @@ class PanelHandler(BaseHTTPRequestHandler):
                     raise ValueError("limit and offset must be integers") from None
                 return self._send_json(200, controller.local_retest_candidates(
                     client, network, profile, before, limit, offset))
+            if parsed.path == "/api/local/export-items":
+                qs = parse_qs(parsed.query)
+                category = (qs.get("category") or ["connected"])[0]
+                client = (qs.get("client") or [None])[0]
+                network = (qs.get("network") or [None])[0]
+                profile = (qs.get("profile") or [None])[0]
+                region = (qs.get("region") or [None])[0]
+                country = (qs.get("country") or [None])[0]
+                return self._send_json(200, controller.local_export_items(
+                    category, client, region, country, network, profile))
             if parsed.path == "/api/local/export":
                 qs = parse_qs(parsed.query)
                 fmt = (qs.get("format") or ["base64"])[0]
@@ -2091,6 +2316,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, controller.proxy_local_record_results(body))
             if parsed.path == "/api/proxies/refresh":
                 return self._send_json(200, controller.trigger_proxy_refresh())
+            if parsed.path == "/api/proxies/speedtest":
+                return self._send_json(200, controller.trigger_proxy_speedtest())
             return self._send_json(404, {"ok": False, "error": "not found"})
         except ValueError as exc:
             return self._send_json(400, {"ok": False, "error": str(exc)})

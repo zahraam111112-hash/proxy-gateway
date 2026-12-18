@@ -250,7 +250,19 @@ Telegram MTProto proxies. Both the admin panel and ProxGate Local have a top
 segmented switch — **«جستجوی VPN / کانفیگ‌ها» ↔ «جستجوی پراکسی تلگرام»** — so
 the same client can search either mode without mixing VPN and proxy state.
 Proxy refresh runs independently of the fail-closed VPN pool and never touches
-the sing-box/Xray cores.
+the sing-box/Xray cores. Each proxy gets a real end-to-end MTProto test
+(FakeTLS secret HMAC + Telegram `req_pq_multi`/`resPQ` nonce verification) and a
+**SPEED TEST** timing: TCP connect, TLS/obfuscated handshake, Telegram
+round-trip and total time-to-Telegram-reply (`speed_ms`, lower is faster).
+
+The admin proxy workspace is split into four sub-tabs like the VPN side:
+**نمای کلی و منابع** (summary cards, source health table, refresh/speed-test
+status), **لیست پراکسی‌ها** (search, status/secret/source filters, speed sort,
+server + local proof badges), **تست لوکال و خروجی‌ها** (per-profile local
+results, local search/filter, export scope cards) and **تنظیمات و منابع
+پراکسی** (all proxy config keys plus a `proxy_sources` editor saved through
+the validated `/api/config`). «⚡ SPEED TEST» re-probes the existing catalog
+without re-fetching feeds.
 
 ### Sources wired by default
 
@@ -295,28 +307,50 @@ proxy_sources:
 2. **Secret classification**: `ee…` = FakeTLS (with extracted SNI domain when
    valid), `dd…` = secure, other 16-byte hex = plain. The UI shows the type
    and SNI so users know whether a FakeTLS check applies.
-3. **Server probe** (`refresh_proxies`): TCP connect latency plus, for FakeTLS
-   with a domain, a real TLS handshake using that SNI (`tls_ok` true/false;
-   `null` means not applicable for plain/secure). Runs with bounded
-   concurrency (default 128, 2 s timeout), so ~2–3k links finish in tens of
-   seconds. Only records that carried `server_test.ok` are retained when they
-   disappear from all feeds, for `proxy_retain_healthy_hours` (24 h), then
-   re-probed and dropped if stale.
+3. **Server probe + SPEED TEST** (`refresh_proxies` / `speedtest_proxies`):
+   one TCP connection per proxy runs the real protocol (default
+   `proxy_full_probe: true`): for `ee…` FakeTLS secrets it sends a padded
+   ClientHello whose random field is HMAC-SHA256(secret_key, hello) and
+   verifies the server's HMAC reply (proving the server knows the secret, not
+   just that it speaks TLS); then it sends an obfuscated2-wrapped
+   `req_pq_multi` (AES-256-CTR stream derived from the secret) to Telegram DC 2
+   and requires the `resPQ` reply to echo our fresh 128-bit nonce. The probe
+   is dependency-free (pure-Python AES-CTR) so the same logic works in the
+   standalone local agent. Recorded fields: `ok`/`latency_ms` (TCP), `tls_ok` /
+   `tls_latency_ms` (secret-verified FakeTLS; `null` for plain/secure),
+   `telegram_ok` / `rtt_ms` / `speed_ms` (end-to-end proof + timings), `level`
+   (`none`→`tcp`→`tls`→`dc`) and categorized errors. Quick mode
+   (`proxy_full_probe: false`) skips the Telegram step and only checks TCP +
+   plain TLS with the SNI. Runs with bounded concurrency (default 128, 4 s
+   per-proxy deadline with progress updates), so ~2k links finish in under a
+   couple of minutes. Only working records (`telegram_ok`, or TCP `ok` in
+   quick/legacy mode) are retained when they disappear from all feeds, for
+   `proxy_retain_healthy_hours` (24 h), then re-probed and dropped if stale.
 4. **Publish + persist**: the supervisor refreshes on boot, every
    `proxy_refresh_minutes` (60), or immediately via the panel refresh button;
-   the result replaces the catalog in SQLite (`proxies` table) and the state
-   (`proxy_state`) carries per-source reports, totals, timings and last error.
-   Per-device/network local results live in `proxy_local_results` keyed by
-   `profile_key` (e.g. `Laptop::wifi`).
+   «⚡ SPEED TEST» triggers `speedtest_proxies` on the existing catalog without
+   re-fetching feeds. The catalog lives in SQLite (`proxies` table); the state
+   (`proxy_state`) carries source reports, totals (`reachable`, `tls_ok`,
+   `telegram_ok`, `telegram_fail`, …), speed aggregates (`fastest_ms`,
+   `avg_speed_ms`, `speed_tested`), progress and last error. Per-device/network
+   local results (including local Telegram confirmation and local `speed_ms`)
+   live in `proxy_local_results` keyed by `profile_key` (e.g.
+   `Laptop::wifi`).
 5. **Local probe** (`local_probe.py` + `local_gui.py`): switching ProxGate
-   Local to «جستجوی پراکسی تلگرام» shows the catalog for the selected
-   client/network. «شروع تست پراکسی‌ها» asks the server for untested/due
-   candidates, probes TCP (+ FakeTLS when applicable) from the laptop's own
-   network with a thread pool (default concurrency 8), posts results to the
-   profile, and refreshes the table. Locally dead links are skipped for that
+   Local to «جستجوی پراکسی تلگرام» shows three organized views — تست و
+   تنظیمات (config, limit/concurrency/timeout, full-probe + force toggles,
+   progress with live Telegram-confirmed counts, catalog summary cards),
+   لیست پراکسی‌ها (search, status/secret filters, speed sort, server + local
+   badges) and خروجی‌ها (scope/format selectors plus quick export shortcuts).
+   «شروع تست و SPEED TEST» asks the server for untested/due candidates, runs
+   the same full MTProto probe from the laptop's own network with a thread
+   pool (default limit 100, concurrency 8, timeout 4 s; the «تست کامل MTProto
+   + SPEED TEST» toggle switches to quick TCP/FakeTLS), posts per-profile
+   results, and refreshes the table. Locally dead links are skipped for that
    profile, fresh local passes are cached; «تست مجدد سالم‌های اخیر» forces a
-   retest. Exports: **کپی/دانلود سالم‌های لوکال** (`scope=local_ok`) and
-   **کپی TCP سالم‌های سرور** (`scope=healthy`).
+   retest. Exports support `tg://proxy` or `t.me/proxy` and scopes
+   `local_telegram`, `local_ok`, `telegram`, `healthy`, `tls`, `verified`,
+   `all`.
 6. **Safety**: every probe target is checked before dialing. Literal private,
    loopback, link-local/metadata, multicast and local-hostname targets are
    refused, and hostnames are resolved first so a public-looking name pointing
@@ -331,11 +365,12 @@ Configuration defaults (validated in `proxgate/__main__.py`):
 |---|---|---|
 | `proxy_enabled` | `true` | run the periodic proxy catalog refresh loop |
 | `proxy_refresh_minutes` | `60` | catalog refresh interval (1–1440) |
-| `proxy_timeout_s` | `2.0` | per-proxy TCP/TLS timeout for server probes (0.5–30) |
+| `proxy_timeout_s` | `4.0` | per-proxy overall deadline for full server probes, in seconds (0.5–30) |
 | `proxy_concurrency` | `128` | concurrent server probes (1–512) |
-| `proxy_tls_probe` | `true` | perform FakeTLS handshake for `ee…` secrets with SNI |
+| `proxy_tls_probe` | `true` | perform secret-verified FakeTLS handshake for `ee…` secrets |
+| `proxy_full_probe` | `true` | real MTProto + Telegram `req_pq_multi`/`resPQ` + SPEED TEST; `false` = quick TCP/TLS check only |
 | `proxy_max_candidates` | `3000` | probe cap per refresh; higher-priority links win |
-| `proxy_retain_healthy_hours` | `24` | keep/re-probe healthy links missing from all feeds |
+| `proxy_retain_healthy_hours` | `24` | keep/re-probe working links missing from all feeds |
 
 ### Proxy APIs
 
@@ -343,9 +378,10 @@ Admin (Basic Auth):
 
 | method | path | purpose |
 |---|---|---|
-| GET | `/api/proxies` | catalog: `q`, `kind`, `status`, `source`, `verified`, `type` (secret type), `sort` (`latency`, `local_latency`, `server`, `country`, `verified`, `recent`), `client`, `network`, `profile`, `limit`, `offset` |
-| POST | `/api/proxies/refresh` | request an immediate refresh (if this process owns the proxy loop) |
-| GET | `/api/proxies/export` | export lines: `format=tg|tme`, `scope=healthy|all|verified|tls|local_ok|local_tested`, plus same filters/profile |
+| GET | `/api/proxies` | catalog: `q`, `kind`, `status` (`telegram`, `telegram_fail`, `healthy`, `reachable`, `tls`, `tls_fail`, `unreachable`, `verified`, `local_telegram`, `local_ok`, `local_tested`, `local_untested`, …), `source`, `verified`, `type` (secret type), `sort` (`speed`, `local_speed`, `latency`, `local_latency`, `verified`, `country`, `server`, `port`, `recent`), `client`, `network`, `profile`, `limit`, `offset` |
+| POST | `/api/proxies/refresh` | request an immediate refresh (fetch feeds + full probe + SPEED TEST; if this process owns the proxy loop) |
+| POST | `/api/proxies/speedtest` | request a SPEED TEST + real Telegram verification over the existing catalog without re-fetching feeds |
+| GET | `/api/proxies/export` | export lines: `format=tg|tme`, `scope=healthy|telegram|reachable|tls|verified|local_ok|local_telegram|local_tested|all`, plus same filters/profile |
 
 Local probe token (`X-Probe-Token`) or Basic Auth:
 
@@ -353,8 +389,8 @@ Local probe token (`X-Probe-Token`) or Basic Auth:
 |---|---|---|
 | GET | `/api/local/proxies/catalog` | public-token view of the catalog (same filters as admin) |
 | GET | `/api/local/proxies/candidates` | untested/due candidates for this profile (`client`, `network`, `limit` 1–500, `offset`, `force=1`) |
-| POST | `/api/local/proxies/results` | record local probe results for `client`/`network` (max 1000 per request) |
-| GET | `/api/local/proxies/export` | export healthy (`healthy`) or locally working (`local_ok`, `local_tested`) links |
+| POST | `/api/local/proxies/results` | record local probe results for `client`/`network` (max 1000 per request; accepts `telegram_ok`, `rtt_ms`, `speed_ms`, `level`, `tls_ok`/`latency_ms`, errors) |
+| GET | `/api/local/proxies/export` | export scope lines (`local_telegram`, `local_ok`, `telegram`, `healthy`, `tls`, `verified`, `all`); candidates include the `secret` needed for full probing |
 
 ProxGate Local loopback endpoints (used by its own page): `GET
 /api/proxy/catalog`, `GET /api/proxy/export`, `GET /api/proxy/state`, `POST
@@ -364,18 +400,25 @@ just like the VPN flow, so users do not copy tokens.
 
 ### What a probe proves — and what it does not
 
-This is intentionally honest: without a Telegram client/TDLib session the
-server or laptop cannot prove the secret is accepted by Telegram's proxy
-frontier. `ok` / `latency_ms` prove only that TCP accepts connections;
-`tls_ok` proves a TLS handshake with the embedded SNI succeeds for FakeTLS.
-Plain/sec secrets report `tls_ok: null`. Upstream `source_verified` flags
-(from feeds that did real relay checks) are stored separately and shown as a
-badge, and local per-network results are kept separately, so the UI can rank
-and let the user pick links that look best from both viewpoints. A future
-optional TDLib probe (with a real Telegram login/session) would be the natural
-next step for stronger verification; until then treat proxy links as free
-community infrastructure and avoid sending sensitive traffic through unknown
-operators.
+Full probes are deliberately honest and strong: `ok`/`latency_ms` is TCP
+connect; `tls_ok` means the server passed the FakeTLS HMAC handshake derived
+from our secret (a generic TLS server, wrong secret or masked port fails);
+`telegram_ok` means the proxy relayed our obfuscated2 `req_pq_multi` to
+Telegram DC 2 and returned a `resPQ` echoing our fresh nonce — i.e. the secret
+works end-to-end for Telegram traffic right now. **SPEED TEST** is the timing
+of that real path: `speed_ms` = TCP connect + handshake + Telegram reply
+(lower is faster), `rtt_ms` isolates the Telegram round-trip,
+`tls_latency_ms` the FakeTLS handshake and `latency_ms` TCP connect. Because
+MTProto proxies only relay Telegram (not arbitrary HTTP), this is the
+meaningful speed/latency metric rather than an HTTP Mbps download figure.
+
+It still does not prove long-term stability, capacity under heavy traffic, or
+that the operator is trustworthy (proxies see traffic metadata; the stream to
+Telegram is MTProto-encrypted). Quick mode (`proxy_full_probe: false`)
+reports only TCP/TLS and leaves `telegram_ok: null`. Upstream
+`source_verified` flags stay separate as a feed-level hint. Treat free proxy
+links as community infrastructure and avoid sending sensitive traffic through
+unknown operators.
 
 ## Local probe (Iran / laptop network)
 
@@ -427,6 +470,17 @@ without a terminal or SSH tunnel:
    `tested_epoch` first, stored/current raw fallback), the app tests them in
    batches with the internet safeguards, and posts results; healthy configs
    stay in the success list/export and disconnected ones are removed.
+   **Bulk previous-success export & text popup:** the previous-success card has
+   «نمایش متن» (opens the same ordered popup), «کپی همه», `.txt`, `-sub.txt`
+   and `ZIP` buttons; `GET /api/export-previous-all` returns
+   `proxgate-previous-successful.zip` containing `previous-successful.txt` (raw
+   links) and `previous-successful-sub.txt` (base64 subscription), and
+   `/api/export-all` now includes `success.txt` / `success-sub.txt` too. Every
+   export category (and the panel) has a «متن» button that opens a popup modal
+   listing configs in ranked order (speed desc, latency asc) with per-config
+   copy, copy-all, and plain/base64/ZIP downloads via
+   `GET /api/local/export-items?category=all|success|connected|fast|google|gemini|clean_ip`
+   (`previous`/`successful` are aliases of `success`).
    **Subscription refresh:** the collector already re-fetches all subscription
    sources every `refresh_minutes` (30 by default) and diff-persists the new
    harvest into `store.candidates`; new links get fresh tags so per-profile
@@ -494,13 +548,18 @@ without a terminal or SSH tunnel:
    PC/USB. Installed builds keep data under the install folder (`data/`).
    Token/password are never saved.
    **Telegram proxy mode:** use the top switch **«جستجوی پراکسی تلگرام»** in
-   ProxGate Local to browse the server's MTProto proxy catalog for the same
-   client/network, run local TCP/FakeTLS probes (default limit 100,
-   concurrency 8, timeout 2.5 s), and copy/download locally working or
-   server-healthy `tg://proxy` links. This mode shares the panel URL and
-   client/network fields with VPN mode; the probe token is fetched
-   automatically from the public config endpoint, and results are stored per
-   `(client, network)` profile on the server (see the proxy section above).
+   ProxGate Local. Its sub-tabs organize the flow: **تست و تنظیمات** (full
+   MTProto + SPEED TEST defaults: limit 100, concurrency 8, timeout 4 s; a
+   toggle switches to quick TCP/FakeTLS; live progress shows Telegram-confirmed
+   and TCP-ok counts), **لیست پراکسی‌ها** (search, status/secret filters,
+   fastest-connection sort, server + local proof badges, copy/open) and
+   **خروجی‌ها** (choose scope — local Telegram-confirmed, local healthy, server
+   Telegram-confirmed, server healthy, FakeTLS, source-verified or all — and
+   format `tg://proxy` / `t.me/proxy`, then copy/download; quick shortcuts
+   remain). This mode shares the panel URL and client/network fields with VPN
+   mode; the probe token is fetched automatically from the public config
+   endpoint, and results are stored per `(client, network)` profile on the
+   server (see the proxy section above).
 4. In the local page opened in the browser, enter the panel URL shown on the
    public page (it is not baked into the build) and the **probe token** the
    admin shares from the panel's **تست لوکال (ایران)** tab, then click Start.
@@ -510,9 +569,11 @@ without a terminal or SSH tunnel:
    `--host` values outside loopback.
 5. Results are saved per device/client (`laptop-a`, friends' PCs, ...) and
    the panel has a device selector; each category can be downloaded as `.txt`
-   or `-sub.txt` (base64 subscription) or all at once as a ZIP for v2rayN.
-   The default client label is `local` — the computer hostname is not sent
-   automatically; enter a name in the form if you want one.
+   or `-sub.txt` (base64 subscription) or all at once as a ZIP for v2rayN, or
+   viewed in the «متن» popup (ordered, numbered, per-item copy + download of
+   the full previous-success list as plain, base64, or ZIP). The default client
+   label is `local` — the computer hostname is not sent automatically; enter a
+   name in the form if you want one.
 
 The admin panel tab also shows/copies the public link and probe token, offers
 the Setup exe (`GET /api/local/setup`), portable ZIP (`/api/local/portable`)
@@ -682,8 +743,9 @@ Everything lives in `sources.yaml`:
 | `cf_keep` | fastest working clean edge IPs cached on the volume (default 6) |
 | `max_rescue` | maximum failed Worker configs retried per cycle (default 40) |
 | `proxy_enabled` / `proxy_refresh_minutes` | Telegram proxy refresh loop on/off and interval (default true / 60) |
-| `proxy_timeout_s` / `proxy_concurrency` / `proxy_tls_probe` | server probe timeout, concurrency and FakeTLS handshake toggle |
-| `proxy_max_candidates` / `proxy_retain_healthy_hours` | per-refresh probe cap (3000) and retention of healthy links missing from feeds (24 h) |
+| `proxy_timeout_s` / `proxy_concurrency` / `proxy_tls_probe` | server probe deadline (default 4 s), concurrency (128) and FakeTLS toggle |
+| `proxy_full_probe` | real MTProto + Telegram verification + SPEED TEST (default true; false = quick TCP/TLS only) |
+| `proxy_max_candidates` / `proxy_retain_healthy_hours` | per-refresh probe cap (3000) and retention of working links missing from feeds (24 h) |
 | `proxy_sources` | optional list of `{name, url, format: text|0xradikal-json, verified}` feeds (defaults to the five built-in feeds) |
 
 Adding a source is a YAML line (or an add button in the panel), not a code

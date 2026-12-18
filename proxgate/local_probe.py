@@ -32,6 +32,8 @@ import base64
 import concurrent.futures
 import copy
 import getpass
+import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -1418,6 +1420,341 @@ def test_candidate(candidate: dict, *, binary: str, test_url: str,
 # Telegram MTProto proxy probing (stdlib only; no sing-box/TDLib needed)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Pure-Python AES-256-CTR + the minimal MTProto wire protocol needed for a
+# real end-to-end proxy probe (obfuscated2 / FakeTLS / req_pq_multi).
+#
+# Reference behaviour (protocol specs / TDLib / open-source server code):
+#   * core.telegram.org/mtproto/mtproto-transports (obfuscated2)
+#   * TDLib td/mtproto/TlsInit.cpp (FakeTLS ClientHello padding + HMAC)
+#   * TDLib td/mtproto/TcpTransport.cpp (init header, transport framing)
+# Kept dependency-free so the same logic can live in local_probe.py, which is
+# served as a standalone stdlib-only script.
+# ---------------------------------------------------------------------------
+
+_AES_SBOX = (
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+)
+
+def _xtime(a: int) -> int:
+    return ((a << 1) ^ 0x1b) & 0xff if a & 0x80 else a << 1
+
+def _build_aes_tables():
+    te0 = [0] * 256
+    te1 = [0] * 256
+    te2 = [0] * 256
+    te3 = [0] * 256
+    for i in range(256):
+        sv = _AES_SBOX[i]
+        s2 = _xtime(sv)
+        s3 = s2 ^ sv
+        te0[i] = (s2 << 24) | (sv << 16) | (sv << 8) | s3
+        te1[i] = (s3 << 24) | (s2 << 16) | (sv << 8) | sv
+        te2[i] = (sv << 24) | (s3 << 16) | (s2 << 8) | sv
+        te3[i] = (sv << 24) | (sv << 16) | (s3 << 8) | s2
+    return te0, te1, te2, te3
+
+_AES_TE0, _AES_TE1, _AES_TE2, _AES_TE3 = _build_aes_tables()
+_AES_RCON = (0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36)
+
+def _aes_expand_key(key: bytes):
+    if len(key) not in (16, 24, 32):
+        raise ValueError("AES key must be 16, 24 or 32 bytes")
+    nk = len(key) // 4
+    nr = nk + 6
+    w = [int.from_bytes(key[4 * i:4 * i + 4], "big") for i in range(nk)]
+    sbox = _AES_SBOX
+    for i in range(nk, 4 * (nr + 1)):
+        t = w[i - 1]
+        if i % nk == 0:
+            t = ((sbox[(t >> 16) & 255] << 24) | (sbox[(t >> 8) & 255] << 16)
+                 | (sbox[t & 255] << 8) | sbox[(t >> 24) & 255]) ^ (_AES_RCON[i // nk] << 24)
+        elif nk > 6 and i % nk == 4:
+            t = ((sbox[(t >> 24) & 255] << 24) | (sbox[(t >> 16) & 255] << 16)
+                 | (sbox[(t >> 8) & 255] << 8) | sbox[t & 255])
+        w.append(w[i - nk] ^ t)
+    return w, nr
+
+def _aes_encrypt_block(block: bytes, w, nr: int) -> bytes:
+    te0, te1, te2, te3 = _AES_TE0, _AES_TE1, _AES_TE2, _AES_TE3
+    sbox = _AES_SBOX
+    s0 = int.from_bytes(block[0:4], "big") ^ w[0]
+    s1 = int.from_bytes(block[4:8], "big") ^ w[1]
+    s2 = int.from_bytes(block[8:12], "big") ^ w[2]
+    s3 = int.from_bytes(block[12:16], "big") ^ w[3]
+    for r in range(1, nr):
+        o = 4 * r
+        t0 = te0[(s0 >> 24) & 255] ^ te1[(s1 >> 16) & 255] ^ te2[(s2 >> 8) & 255] ^ te3[s3 & 255] ^ w[o]
+        t1 = te0[(s1 >> 24) & 255] ^ te1[(s2 >> 16) & 255] ^ te2[(s3 >> 8) & 255] ^ te3[s0 & 255] ^ w[o + 1]
+        t2 = te0[(s2 >> 24) & 255] ^ te1[(s3 >> 16) & 255] ^ te2[(s0 >> 8) & 255] ^ te3[s1 & 255] ^ w[o + 2]
+        t3 = te0[(s3 >> 24) & 255] ^ te1[(s0 >> 16) & 255] ^ te2[(s1 >> 8) & 255] ^ te3[s2 & 255] ^ w[o + 3]
+        s0, s1, s2, s3 = t0, t1, t2, t3
+    o = 4 * nr
+    r0 = (sbox[(s0 >> 24) & 255] << 24) | (sbox[(s1 >> 16) & 255] << 16) | (sbox[(s2 >> 8) & 255] << 8) | sbox[s3 & 255]
+    r1 = (sbox[(s1 >> 24) & 255] << 24) | (sbox[(s2 >> 16) & 255] << 16) | (sbox[(s3 >> 8) & 255] << 8) | sbox[s0 & 255]
+    r2 = (sbox[(s2 >> 24) & 255] << 24) | (sbox[(s3 >> 16) & 255] << 16) | (sbox[(s0 >> 8) & 255] << 8) | sbox[s1 & 255]
+    r3 = (sbox[(s3 >> 24) & 255] << 24) | (sbox[(s0 >> 16) & 255] << 16) | (sbox[(s1 >> 8) & 255] << 8) | sbox[s2 & 255]
+    return ((r0 ^ w[o]).to_bytes(4, "big") + (r1 ^ w[o + 1]).to_bytes(4, "big")
+            + (r2 ^ w[o + 2]).to_bytes(4, "big") + (r3 ^ w[o + 3]).to_bytes(4, "big"))
+
+class _AesCtr:
+    """AES-CTR stream cipher (128-bit big-endian increment), pure stdlib."""
+
+    def __init__(self, key: bytes, iv: bytes):
+        if len(iv) != 16:
+            raise ValueError("CTR IV must be 16 bytes")
+        self._w, self._nr = _aes_expand_key(key)
+        self._ctr = int.from_bytes(iv, "big")
+        self._mask = (1 << 128) - 1
+        self._buf = b""
+
+    def process(self, data: bytes) -> bytes:
+        out = bytearray()
+        n = len(data)
+        i = 0
+        if self._buf:
+            take = min(n, len(self._buf))
+            out.extend(bytes(a ^ b for a, b in zip(data[:take], self._buf[:take])))
+            self._buf = self._buf[take:]
+            i = take
+        while i < n:
+            ks = _aes_encrypt_block(self._ctr.to_bytes(16, "big"), self._w, self._nr)
+            self._ctr = (self._ctr + 1) & self._mask
+            take = min(n - i, 16)
+            chunk = data[i:i + take]
+            out.extend(bytes(a ^ b for a, b in zip(chunk, ks[:take])))
+            if take < 16:
+                self._buf = ks[take:]
+            i += take
+        return bytes(out)
+
+_REQ_PQ_MULTI = 0xBE7E8EF1
+_RES_PQ = 0x05162463
+_BAD_FIRST_INT = {
+    0x44414548, 0x54534F50, 0x20544547, 0x4954504F,
+    0xDDDDDDDD, 0xEEEEEEEE, 0x02010316,
+}
+_PROTO_TAG_PADDED = b"\xdd" * 4
+_PROTO_TAG_CLASSIC = b"\xee" * 4
+
+class _ProbeFail(Exception):
+    """Protocol-level probe failure with a short, user-safe reason."""
+
+def _secret_protocol_parts(secret: str) -> dict | None:
+    """Decode a canonical hex secret into the values the wire protocol needs."""
+    raw_hex = str(secret or "").strip()
+    if not raw_hex or len(raw_hex) % 2 or not _PROXY_SECRET_RE.match(raw_hex):
+        return None
+    try:
+        raw = bytes.fromhex(raw_hex)
+    except ValueError:
+        return None
+    if len(raw) == 16:
+        return {"key": raw, "padded": False, "tls": False, "domain": b""}
+    if len(raw) == 17 and raw[0] == 0xDD:
+        return {"key": raw[1:17], "padded": True, "tls": False, "domain": b""}
+    if len(raw) >= 18 and raw[0] == 0xEE:
+        domain = raw[17:]
+        if len(domain) > 182:                  # TDLib MAX_DOMAIN_LENGTH
+            return None
+        return {"key": raw[1:17], "padded": True, "tls": True, "domain": domain}
+    return None
+
+def build_faketls_client_hello(key16: bytes, domain: bytes, *,
+                               now: int | None = None, rnd=os.urandom) -> tuple[bytes, bytes]:
+    """Build the padded FakeTLS ClientHello and return (record, digest).
+
+    The 32-byte random field carries HMAC-SHA256(secret_key, hello) with the
+    last 4 bytes XORed by the unix time; a real MTProxy answers with a response
+    HMAC derived from this digest, proving it knows our secret.
+    """
+    def ext(etype: int, data: bytes) -> bytes:
+        return struct.pack(">HH", etype, len(data)) + data
+
+    exts = b"".join([
+        ext(0x0000, struct.pack(">HBH", len(domain) + 3, 0, len(domain)) + domain),
+        ext(0x0017, b""),
+        ext(0xFF01, b"\x00"),
+        ext(0x000A, bytes.fromhex("0006001d00170018")),
+        ext(0x000B, b"\x01\x00"),
+        ext(0x0010, bytes.fromhex("000c02683208687474702f312e31")),
+        ext(0x000D, bytes.fromhex("000804030804040108070805")),
+        ext(0x0033, struct.pack(">HHH", 36, 0x001D, 32) + rnd(32)),
+        ext(0x002D, b"\x01\x01"),
+        ext(0x002B, bytes.fromhex("0403040303")),
+    ])
+    ciphers = bytes.fromhex("130113021303c02bc02fc02cc030cca9cca8")
+    head = (b"\x03\x03" + b"\x00" * 32 + b"\x20" + rnd(32)
+            + struct.pack(">H", len(ciphers)) + ciphers + b"\x01\x00")
+    pad = 513 - (5 + 4 + len(head) + 2 + len(exts))
+    if pad > 0:
+        exts += ext(0x0015, b"\x00" * pad)
+    body = head + struct.pack(">H", len(exts)) + exts
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    rec = b"\x16\x03\x01" + struct.pack(">H", len(hs)) + hs
+    digest = bytearray(hmac.new(key16, rec, hashlib.sha256).digest())
+    ts = struct.pack("<I", (int(time.time()) if now is None else int(now)) & 0xFFFFFFFF)
+    for i in range(4):
+        digest[28 + i] ^= ts[i]
+    return rec[:11] + bytes(digest) + rec[43:], bytes(digest)
+
+def build_obfuscated_header(key16: bytes, padded: bool, dc: int = 2, *,
+                            rnd=os.urandom):
+    """Return (64-byte header, encrypt_stream, decrypt_stream) for obfuscated2."""
+    while True:
+        h = bytearray(rnd(64))
+        if len(h) != 64:
+            raise ValueError("rnd must return 64 bytes")
+        if h[0] == 0xEF:
+            continue
+        if struct.unpack("<I", h[0:4])[0] in _BAD_FIRST_INT:
+            continue
+        if h[4:8] == b"\x00\x00\x00\x00":
+            continue
+        break
+    h[56:60] = _PROTO_TAG_PADDED if padded else _PROTO_TAG_CLASSIC
+    h[60:62] = struct.pack("<h", int(dc))
+    rev = bytes(h[::-1])
+    enc = _AesCtr(hashlib.sha256(bytes(h[8:40]) + key16).digest(), bytes(h[40:56]))
+    dec = _AesCtr(hashlib.sha256(rev[8:40] + key16).digest(), rev[40:56])
+    header = bytes(h[:56]) + enc.process(bytes(h))[56:64]
+    return header, enc, dec
+
+def build_req_pq_multi(nonce: bytes) -> bytes:
+    body = struct.pack("<I", _REQ_PQ_MULTI) + nonce
+    msg_id = (int(time.time() * 2**32) // 4) * 4
+    return struct.pack("<qqi", 0, msg_id, len(body)) + body
+
+
+_PROXY_SECRET_RE = re.compile(r"^[0-9a-fA-F]{32,}$")
+
+def _proxy_sock_remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise socket.timeout("deadline")
+    return remaining
+
+def _proxy_sock_recv_exact(sock, n: int, deadline: float) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        sock.settimeout(max(0.05, _proxy_sock_remaining(deadline)))
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("eof")
+        buf.extend(chunk)
+    return bytes(buf)
+
+def _proxy_sock_sendall(sock, data: bytes, deadline: float) -> None:
+    sock.settimeout(max(0.05, _proxy_sock_remaining(deadline)))
+    sock.sendall(data)
+
+def _proxy_sock_read_tls_record(sock, deadline: float):
+    hdr = _proxy_sock_recv_exact(sock, 5, deadline)
+    length = struct.unpack(">H", hdr[3:5])[0]
+    return hdr, _proxy_sock_recv_exact(sock, length, deadline)
+
+def _sync_faketls_handshake(sock, key16: bytes, domain: bytes, deadline: float) -> float:
+    hello, client_digest = build_faketls_client_hello(key16, domain)
+    started = time.perf_counter()
+    _proxy_sock_sendall(sock, hello, deadline)
+    h1, p1 = _proxy_sock_read_tls_record(sock, deadline)
+    if h1[:3] != b"\x16\x03\x03":
+        raise _ProbeFail("tls:bad-hello")
+    h2, p2 = _proxy_sock_read_tls_record(sock, deadline)
+    h3, p3 = _proxy_sock_read_tls_record(sock, deadline)
+    if h2 + p2 != b"\x14\x03\x03\x00\x01\x01" or h3[:3] != b"\x17\x03\x03":
+        raise _ProbeFail("tls:bad-hello")
+    resp = h1 + p1 + h2 + p2 + h3 + p3
+    if len(resp) < 43:
+        raise _ProbeFail("tls:bad-hello")
+    zeroed = resp[:11] + b"\x00" * 32 + resp[43:]
+    expected = hmac.new(key16, client_digest + zeroed, hashlib.sha256).digest()
+    if not hmac.compare_digest(expected, resp[11:43]):
+        raise _ProbeFail("tls:hmac-mismatch")
+    return round((time.perf_counter() - started) * 1000.0, 1)
+
+def _sync_mtproto_dc_exchange(sock, parts: dict, deadline: float, *, dc: int = 2) -> float:
+    key16 = parts["key"]
+    padded = parts["padded"]
+    tls = parts["tls"]
+    header, enc, dec = build_obfuscated_header(key16, padded, dc)
+    nonce = os.urandom(16)
+    msg = build_req_pq_multi(nonce)
+    pad = os.urandom(os.urandom(1)[0] % 16) if padded else b""
+    frame = struct.pack("<I", len(msg) + len(pad)) + msg + pad
+    payload = header + enc.process(frame)
+    if tls:
+        payload = (b"\x14\x03\x03\x00\x01\x01\x17\x03\x03"
+                   + struct.pack(">H", len(payload)) + payload)
+    _proxy_sock_sendall(sock, payload, deadline)
+    sent_at = time.perf_counter()
+    buf = bytearray()
+
+    def need(n: int) -> bytes:
+        while len(buf) < n:
+            if tls:
+                rec_hdr, rec_payload = _proxy_sock_read_tls_record(sock, deadline)
+                if rec_hdr[0] == 0x14:
+                    continue
+                if rec_hdr[0] != 0x17:
+                    raise _ProbeFail("tls:unexpected-record")
+                buf.extend(dec.process(rec_payload))
+            else:
+                sock.settimeout(max(0.05, _proxy_sock_remaining(deadline)))
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise EOFError("eof")
+                buf.extend(dec.process(chunk))
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+
+    ln = struct.unpack("<I", need(4))[0]
+    if ln & 0x80000000 or ln < 4 or ln > 4096:
+        raise _ProbeFail("dc:bad-frame")
+    data = need(ln)
+    if len(data) == 4:
+        code = struct.unpack("<i", data)[0]
+        raise _ProbeFail("dc:transport-error-%d" % (-code if code < 0 else code))
+    if len(data) < 40 or struct.unpack("<I", data[20:24])[0] != _RES_PQ:
+        raise _ProbeFail("dc:unexpected-reply")
+    if data[24:40] != nonce:
+        raise _ProbeFail("dc:nonce-mismatch")
+    return round((time.perf_counter() - sent_at) * 1000.0, 1)
+
+def _proxy_candidate_secret(candidate: dict) -> str:
+    secret = str(candidate.get("secret") or "").strip()
+    if secret:
+        return secret
+    for key in ("tme_link", "link"):
+        raw = str(candidate.get(key) or "")
+        if "secret=" not in raw:
+            continue
+        try:
+            parsed = urllib.parse.urlsplit(raw.replace("tg://proxy", "https://x/proxy"))
+            query = urllib.parse.parse_qs(parsed.query)
+            value = (query.get("secret") or [""])[0]
+            if value:
+                return value
+        except Exception:                    # noqa: BLE001
+            continue
+    return ""
+
 _PROXY_LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
 
 def proxy_target_block_reason(host: str) -> str:
@@ -1476,13 +1813,17 @@ def _proxy_tls_context() -> ssl.SSLContext:
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
-def probe_proxy_endpoint(candidate: dict, *, timeout_s: float = 2.5,
-                         tls_probe: bool = True) -> dict:
-    """TCP connect + optional FakeTLS handshake probe from this network.
+def probe_proxy_endpoint(candidate: dict, *, timeout_s: float = 4.0,
+                         tls_probe: bool = True, full_probe: bool = True) -> dict:
+    """Probe one Telegram MTProto proxy from this network.
 
-    Mirrors the server probe fields so results can be posted to
-    /api/local/proxies/results unchanged. FakeTLS is only checked when the
-    secret is ``ee...`` with a valid embedded SNI domain.
+    Full mode (default) speaks the real protocol on one TCP connection:
+    FakeTLS secret-HMAC handshake (for ``ee`` secrets) followed by an
+    obfuscated2-wrapped ``req_pq_multi`` whose ``resPQ`` reply from Telegram
+    must echo our nonce. Plain/secure secrets skip the TLS layer. ``speed_ms``
+    measures the complete time-to-Telegram-reply (the SPEED TEST metric),
+    ``rtt_ms`` isolates the Telegram round-trip and ``latency_ms`` is TCP
+    connect. Quick mode (``full_probe=False``) only tests TCP + generic TLS.
     """
     host = str(candidate.get("server") or "").strip()
     try:
@@ -1494,8 +1835,13 @@ def probe_proxy_endpoint(candidate: dict, *, timeout_s: float = 2.5,
         "latency_ms": None,
         "tls_ok": None,
         "tls_latency_ms": None,
+        "telegram_ok": None,
+        "rtt_ms": None,
+        "speed_ms": None,
+        "level": "none",
         "error": "",
         "tls_error": "",
+        "telegram_error": "",
         "at": time.time(),
     }
     if not host or not 0 < port < 65536:
@@ -1506,17 +1852,105 @@ def probe_proxy_endpoint(candidate: dict, *, timeout_s: float = 2.5,
         result["error"] = reason
         return result
 
-    started = time.perf_counter()
+    started_perf = time.perf_counter()
+    started_mono = time.monotonic()
     sock = None
     try:
-        sock = _open_proxy_socket(info, timeout_s)
-        result["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
-        result["ok"] = True
-    except socket.timeout:
-        result["error"] = "timeout"
-        return result
-    except Exception as exc:                 # noqa: BLE001
-        result["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
+        try:
+            sock = _open_proxy_socket(info, timeout_s)
+            result["latency_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+            result["ok"] = True
+            result["level"] = "tcp"
+        except socket.timeout:
+            result["error"] = "timeout"
+            return result
+        except Exception as exc:             # noqa: BLE001
+            result["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
+            return result
+
+        if full_probe:
+            secret = _proxy_candidate_secret(candidate)
+            parts = _secret_protocol_parts(secret)
+            if parts is None:
+                result["telegram_error"] = "bad secret"
+                return result
+            deadline = started_mono + max(0.2, float(timeout_s))
+            tls = bool(parts["tls"])
+            if tls and tls_probe:
+                try:
+                    result["tls_latency_ms"] = _sync_faketls_handshake(
+                        sock, parts["key"], parts["domain"], deadline)
+                    result["tls_ok"] = True
+                    result["level"] = "tls"
+                except socket.timeout:
+                    result["tls_ok"] = False
+                    result["tls_error"] = "timeout"
+                    return result
+                except EOFError:
+                    result["tls_ok"] = False
+                    result["tls_error"] = "eof"
+                    return result
+                except _ProbeFail as exc:
+                    result["tls_ok"] = False
+                    result["tls_error"] = str(exc)[:120]
+                    return result
+                except OSError as exc:       # noqa: BLE001
+                    result["tls_ok"] = False
+                    result["tls_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:80])
+                    return result
+            elif tls and not tls_probe:
+                result["telegram_error"] = "tls probe disabled"
+                return result
+            try:
+                result["rtt_ms"] = _sync_mtproto_dc_exchange(sock, parts, deadline)
+                result["telegram_ok"] = True
+                result["speed_ms"] = round((time.perf_counter() - started_perf) * 1000.0, 1)
+                result["level"] = "dc"
+            except socket.timeout:
+                result["telegram_ok"] = False
+                result["telegram_error"] = "timeout@%s" % result["level"]
+            except EOFError:
+                result["telegram_ok"] = False
+                result["telegram_error"] = "eof@%s" % result["level"]
+            except _ProbeFail as exc:
+                result["telegram_ok"] = False
+                result["telegram_error"] = "%s@%s" % (str(exc)[:100], result["level"])
+            except OSError as exc:           # noqa: BLE001
+                result["telegram_ok"] = False
+                result["telegram_error"] = "%s@%s" % (type(exc).__name__, result["level"])
+            return result
+
+        # Quick mode: TCP + optional generic TLS handshake with the SNI domain.
+        try:
+            sock.close()
+        except Exception:                    # noqa: BLE001
+            pass
+        sock = None
+        sni = str(candidate.get("sni") or "").strip()
+        secret_type = str(candidate.get("secret_type") or "").strip()
+        if tls_probe and secret_type == "fake_tls" and sni:
+            tls_started = time.perf_counter()
+            raw = None
+            tls_sock = None
+            try:
+                raw = _open_proxy_socket(info, timeout_s)
+                tls_sock = _proxy_tls_context().wrap_socket(raw, server_hostname=sni)
+                result["tls_ok"] = True
+                result["tls_latency_ms"] = round(
+                    (time.perf_counter() - tls_started) * 1000.0, 1)
+            except socket.timeout:
+                result["tls_ok"] = False
+                result["tls_error"] = "timeout"
+            except Exception as exc:         # noqa: BLE001
+                result["tls_ok"] = False
+                result["tls_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
+            finally:
+                for obj in (tls_sock, raw):
+                    if obj is not None:
+                        try:
+                            obj.close()
+                        except Exception:    # noqa: BLE001
+                            pass
         return result
     finally:
         if sock is not None:
@@ -1525,35 +1959,9 @@ def probe_proxy_endpoint(candidate: dict, *, timeout_s: float = 2.5,
             except Exception:                # noqa: BLE001
                 pass
 
-    sni = str(candidate.get("sni") or "").strip()
-    secret_type = str(candidate.get("secret_type") or "").strip()
-    if tls_probe and secret_type == "fake_tls" and sni:
-        tls_started = time.perf_counter()
-        raw = None
-        tls_sock = None
-        try:
-            raw = _open_proxy_socket(info, timeout_s)
-            tls_sock = _proxy_tls_context().wrap_socket(raw, server_hostname=sni)
-            result["tls_ok"] = True
-            result["tls_latency_ms"] = round(
-                (time.perf_counter() - tls_started) * 1000.0, 1)
-        except socket.timeout:
-            result["tls_ok"] = False
-            result["tls_error"] = "timeout"
-        except Exception as exc:             # noqa: BLE001
-            result["tls_ok"] = False
-            result["tls_error"] = "%s: %s" % (type(exc).__name__, str(exc)[:100])
-        finally:
-            for obj in (tls_sock, raw):
-                if obj is not None:
-                    try:
-                        obj.close()
-                    except Exception:        # noqa: BLE001
-                        pass
-    return result
-
 def probe_proxy_candidates(candidates: list[dict], *, concurrency: int = 8,
-                           timeout_s: float = 2.5, tls_probe: bool = True,
+                           timeout_s: float = 4.0, tls_probe: bool = True,
+                           full_probe: bool = True,
                            progress_cb=None, stop_event=None) -> list[dict]:
     """Probe proxy candidates concurrently from this network.
 
@@ -1570,10 +1978,12 @@ def probe_proxy_candidates(candidates: list[dict], *, concurrency: int = 8,
     workers = max(1, min(int(concurrency or 1), total))
 
     def one(candidate: dict) -> dict:
-        res = probe_proxy_endpoint(candidate, timeout_s=timeout_s, tls_probe=tls_probe)
+        res = probe_proxy_endpoint(candidate, timeout_s=timeout_s,
+                                   tls_probe=tls_probe, full_probe=full_probe)
         out = {
             "id": str(candidate.get("id") or ""),
             "server": candidate.get("server") or "",
+            "port": candidate.get("port") or 0,
             "kind": candidate.get("kind") or "mtproto",
             "secret_type": candidate.get("secret_type") or "",
             "source_verified": bool(candidate.get("source_verified")),

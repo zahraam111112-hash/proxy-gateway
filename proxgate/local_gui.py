@@ -718,6 +718,7 @@ PROXY_STATE = {
     "done": 0,
     "ok": 0,
     "tls_ok": 0,
+    "telegram_ok": 0,
     "results": [],
     "params": {},
     "last_run": None,
@@ -726,15 +727,40 @@ _PROXY_TOKEN_LOCK = threading.Lock()
 _PROXY_TOKEN_CACHE: dict[str, tuple[float, str]] = {}
 _PROXY_TOKEN_TTL_S = 300.0
 
+def _proxy_working(entry: dict) -> bool:
+    entry = entry or {}
+    tg = entry.get("telegram_ok")
+    if isinstance(tg, bool):
+        return tg
+    return bool(entry.get("ok"))
+
 def proxy_snapshot() -> dict:
     with PROXY_LOCK:
         results = list(PROXY_STATE.get("results") or [])
-        results.sort(key=lambda r: (
-            not bool(r.get("ok")),
-            not (r.get("tls_ok") is True),
-            float(r["latency_ms"]) if r.get("latency_ms") is not None else 1e9,
-            str(r.get("server") or ""),
-        ))
+        def sort_key(r: dict):
+            value = r.get("speed_ms")
+            if value is None:
+                value = r.get("rtt_ms")
+            if value is None:
+                value = r.get("latency_ms")
+            try:
+                speed_v = float(value) if value is not None else 1e9
+            except (TypeError, ValueError):
+                speed_v = 1e9
+            return (not _proxy_working(r), speed_v, str(r.get("server") or ""))
+        results.sort(key=sort_key)
+        speeds = []
+        for r in results:
+            if not _proxy_working(r):
+                continue
+            value = r.get("speed_ms")
+            if value is None:
+                value = r.get("rtt_ms")
+            try:
+                if value is not None:
+                    speeds.append(float(value))
+            except (TypeError, ValueError):
+                pass
         return {
             "running": bool(PROXY_STATE.get("running")),
             "phase": PROXY_STATE.get("phase") or "idle",
@@ -744,6 +770,9 @@ def proxy_snapshot() -> dict:
             "done": int(PROXY_STATE.get("done") or 0),
             "ok": int(PROXY_STATE.get("ok") or 0),
             "tls_ok": int(PROXY_STATE.get("tls_ok") or 0),
+            "telegram_ok": int(PROXY_STATE.get("telegram_ok") or 0),
+            "avg_speed_ms": round(sum(speeds) / len(speeds), 1) if speeds else None,
+            "fastest_ms": round(min(speeds), 1) if speeds else None,
             "results": results[:500],
             "params": dict(PROXY_STATE.get("params") or {}),
             "last_run": PROXY_STATE.get("last_run"),
@@ -1261,8 +1290,9 @@ def parse_proxy_start_request(body: dict) -> tuple[dict, dict]:
         "limit": _clamp_int(body.get("limit", 100), "limit", 1, 500, 100),
         "offset": _clamp_int(body.get("offset", 0), "offset", 0, 100000, 0),
         "concurrency": _clamp_int(body.get("concurrency", 8), "concurrency", 1, 32, 8),
-        "timeout_s": _clamp_float(body.get("timeout", 2.5), "timeout", 0.5, 30.0, 2.5),
+        "timeout_s": _clamp_float(body.get("timeout", 4.0), "timeout", 0.5, 30.0, 4.0),
         "tls_probe": bool(body.get("tls_probe", True)),
+        "full_probe": bool(body.get("full_probe", True)),
         "force": bool(body.get("force")),
     }
     auth = {"server": server, "token": str(body.get("token") or "").strip(),
@@ -1313,16 +1343,17 @@ def _proxy_api(auth: dict, path: str, *, method: str = "GET",
         method=method, body=body, timeout=timeout)
 
 def run_proxy_job(params: dict, auth: dict) -> None:
-    """Fetch local proxy candidates, probe TCP/FakeTLS, post per-profile results."""
+    """Fetch local proxy candidates, run full MTProto/SPEED TEST, post results."""
     client = params["client"]
     network = params["network"]
+    full_probe = bool(params.get("full_probe", True))
     results: list[dict] = []
     try:
         with PROXY_LOCK:
             PROXY_STATE.update({
                 "running": True, "phase": "fetching",
                 "message": "دریافت کاندیداهای پراکسی از سرور…", "error": "",
-                "total": 0, "done": 0, "ok": 0, "tls_ok": 0,
+                "total": 0, "done": 0, "ok": 0, "tls_ok": 0, "telegram_ok": 0,
                 "results": [], "last_run": None, "params": dict(params),
             })
         qs = urllib.parse.urlencode({
@@ -1334,17 +1365,20 @@ def run_proxy_job(params: dict, auth: dict) -> None:
         candidates = fetched.get("candidates") if isinstance(fetched, dict) else []
         if not isinstance(candidates, list):
             candidates = []
+        test_label = ("تست کامل MTProto + SPEED TEST" if full_probe else "تست سریع TCP/FakeTLS")
         with PROXY_LOCK:
             PROXY_STATE.update({
                 "phase": "testing", "total": len(candidates), "done": 0,
-                "message": ("تست TCP/FakeTLS %d پراکسی از این شبکه…" % len(candidates))
+                "message": ("%s %d پراکسی از این شبکه…" % (test_label, len(candidates)))
                 if candidates else "پراکسی جدیدی برای تست نبود؛ همه تازه تست شده‌اند یا منقضی نیستند.",
             })
 
         def on_progress(item: dict, done: int, total: int) -> None:
             with PROXY_LOCK:
-                if item.get("ok"):
+                if _proxy_working(item):
                     PROXY_STATE["ok"] = int(PROXY_STATE.get("ok") or 0) + 1
+                if item.get("telegram_ok") is True:
+                    PROXY_STATE["telegram_ok"] = int(PROXY_STATE.get("telegram_ok") or 0) + 1
                 if item.get("tls_ok") is True:
                     PROXY_STATE["tls_ok"] = int(PROXY_STATE.get("tls_ok") or 0) + 1
                 PROXY_STATE["done"] = done
@@ -1354,9 +1388,12 @@ def run_proxy_job(params: dict, auth: dict) -> None:
             results = local_probe.probe_proxy_candidates(
                 candidates, concurrency=params["concurrency"],
                 timeout_s=params["timeout_s"], tls_probe=params["tls_probe"],
+                full_probe=full_probe,
                 progress_cb=on_progress, stop_event=PROXY_STOP_EVENT)
         stopped = PROXY_STOP_EVENT.is_set()
-        ok_count = sum(1 for r in results if r.get("ok"))
+        ok_count = sum(1 for r in results if _proxy_working(r))
+        telegram_count = sum(1 for r in results if r.get("telegram_ok") is True)
+        tcp_count = sum(1 for r in results if r.get("ok"))
         tls_count = sum(1 for r in results if r.get("tls_ok") is True)
         posted: dict = {}
         if results:
@@ -1372,14 +1409,18 @@ def run_proxy_job(params: dict, auth: dict) -> None:
             message = "تست متوقف شد؛ %d نتیجهٔ انجام‌شده ثبت شد." % len(results)
         elif not candidates:
             message = "پراکسی جدیدی برای تست نبود؛ همه تازه تست شده‌اند یا منقضی نیستند."
+        elif full_probe:
+            message = "%d پراکسی تست شد: %d تأیید تلگرام، %d TCP سالم، %d FakeTLS سالم." % (
+                len(results), telegram_count, tcp_count, tls_count)
         else:
-            message = "%d پراکسی تست شد: %d سالم، %d با FakeTLS سالم." % (
-                len(results), ok_count, tls_count)
+            message = "%d پراکسی تست شد: %d TCP سالم، %d FakeTLS سالم." % (
+                len(results), tcp_count, tls_count)
         with PROXY_LOCK:
             PROXY_STATE.update({
                 "running": False, "phase": "done", "message": message,
                 "error": "", "total": len(candidates), "done": len(results),
-                "ok": ok_count, "tls_ok": tls_count, "results": results,
+                "ok": ok_count, "tls_ok": tls_count, "telegram_ok": telegram_count,
+                "results": results,
                 "last_run": (posted.get("last_run") if isinstance(posted, dict) else None)
                 or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             })
@@ -1398,6 +1439,17 @@ def _local_export(creds: dict, params: dict, category: str, fmt: str,
     region_q = ("&region=" + urllib.parse.quote(str(region))) if region else ""
     path = "/api/local/export?format=%s&category=%s&client=%s&network=%s%s" % (
         urllib.parse.quote(fmt), urllib.parse.quote(category), client, network, region_q)
+    return local_probe.api_request(
+        creds["server"], path, user=creds.get("user", ""),
+        password=creds.get("password", ""), token=creds.get("token", ""), timeout=60)
+
+def _local_export_items(creds: dict, params: dict, category: str,
+                        region: str | None = None) -> dict:
+    client = urllib.parse.quote(str(params.get("client") or ""))
+    network = urllib.parse.quote(str(params.get("network") or "unknown"))
+    region_q = ("&region=" + urllib.parse.quote(str(region))) if region else ""
+    path = "/api/local/export-items?category=%s&client=%s&network=%s%s" % (
+        urllib.parse.quote(category), client, network, region_q)
     return local_probe.api_request(
         creds["server"], path, user=creds.get("user", ""),
         password=creds.get("password", ""), token=creds.get("token", ""), timeout=60)
@@ -1653,6 +1705,20 @@ button.big{min-height:46px; padding:11px 20px; font-size:14px; flex:1}
 .export-card.fast .e-ico{background:rgba(251,191,36,.12); color:var(--warn)}
 .export-card.google .e-ico{background:rgba(96,165,250,.12); color:#93c5fd}
 .export-card.gemini .e-ico{background:rgba(167,139,250,.12); color:#c4b5fd}
+.export-card.clean_ip .e-ico{background:rgba(56,189,248,.12); color:#7dd3fc}
+.export-card.success .e-ico{background:rgba(52,211,153,.12); color:var(--ok)}
+/* text list popup */
+.text-card{max-width:880px; width:100%; max-height:88vh; display:flex; flex-direction:column; text-align:right}
+.text-card .qr-head{margin-bottom:6px}
+.text-list{overflow:auto; display:flex; flex-direction:column; gap:8px; margin:8px 0; padding-inline-end:3px; min-height:40px}
+.text-item{display:flex; gap:10px; align-items:flex-start; padding:9px 10px; border:1px solid var(--line); border-radius:11px; background:rgba(8,14,22,.55)}
+.text-item .ti-index{flex:none; width:26px; height:26px; border-radius:8px; display:grid; place-items:center; background:rgba(45,212,191,.10); color:var(--accent); font-size:11px; font-weight:700; margin-top:2px}
+.text-item .ti-body{flex:1; min-width:0}
+.text-item .ti-meta{display:flex; gap:6px; align-items:center; flex-wrap:wrap; font-size:11px; margin-bottom:5px}
+.text-item .ti-raw{direction:ltr; text-align:left; font-family:var(--mono); font-size:10.5px; line-height:1.6; word-break:break-all; background:rgba(7,12,18,.75); border:1px solid rgba(125,168,200,.14); border-radius:8px; padding:6px 8px; white-space:pre-wrap; user-select:all}
+.text-item .ti-copy{flex:none; margin-top:1px}
+.text-empty{padding:22px; text-align:center; color:var(--dim); font-size:12px}
+@media(max-width:680px){.text-card{max-height:92vh}.text-item{padding:8px}}
 
 /* results */
 .results-tools{display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px}
@@ -2153,6 +2219,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     <div class="row" style="margin-bottom:10px">
       <button type="button" class="small" id="btnLoadPrev"></button>
       <button type="button" class="danger" id="btnRetestPrev" disabled></button>
+      <button type="button" class="small primary" id="btnPrevText" disabled></button>
+      <button type="button" class="small" id="btnPrevCopyAll" disabled></button>
+      <button type="button" class="small" id="btnPrevPlain" disabled></button>
+      <button type="button" class="small" id="btnPrevSub" disabled></button>
+      <button type="button" class="small" id="btnPrevZip" disabled></button>
       <span class="dim" style="font-size:11.5px;line-height:1.8">با «تست مجدد»، کانفیگ‌هایی که دیگر وصل نمی‌شوند از لیست حذف و سالم‌ها باقی می‌مانند.</span>
     </div>
     <div class="tablewrap" id="prevTableWrap" style="max-height:360px">
@@ -2202,105 +2273,170 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   </div>
 
   <div id="proxyMode" class="hidden">
-    <section class="card">
-      <div class="card-head">
-        <div class="ico">✈️</div>
-        <h2>جستجوی پراکسی تلگرام (MTProto)</h2>
-        <span class="hint">لیست از منابع عمومی • تست TCP و FakeTLS از این شبکه</span>
-      </div>
-      <div class="section-label">مشخصات این تست</div>
-      <div class="form-grid">
-        <label class="field span2">
-          <span>آدرس سرور <small class="opt">Panel URL</small></span>
-          <input type="text" id="pxServer" dir="ltr" value="__DEFAULT_SERVER__" placeholder="https://your-panel.example/proxgate" autocomplete="off" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>نام این سیستم <small class="opt">client</small></span>
-          <input type="text" id="pxClient" dir="ltr" value="__DEFAULT_CLIENT__" autocomplete="off" spellcheck="false">
-        </label>
-        <label class="field">
-          <span>شبکه / اپراتور فعلی <small class="opt">برای ثبت نتیجهٔ محلی</small></span>
-          <select id="pxNetwork">
-            <option value="">— انتخاب کنید —</option>
-            <option value="wifi">وای‌فای (WiFi)</option>
-            <option value="irancell">ایرانسل</option>
-            <option value="mci">همراه اول (MCI)</option>
-            <option value="other">سایر</option>
-          </select>
-        </label>
-        <label class="field">
-          <span>تعداد در هر دور <small class="opt">limit</small></span>
-          <input type="number" id="pxLimit" min="1" max="500" value="100" inputmode="numeric">
-        </label>
-        <label class="field">
-          <span>تست هم‌زمان <small class="opt">concurrency</small></span>
-          <input type="number" id="pxConcurrency" min="1" max="32" value="8" inputmode="numeric">
-        </label>
-        <label class="field">
-          <span>تایم‌اوت <small class="opt">ثانیه</small></span>
-          <input type="number" id="pxTimeout" min="0.5" max="30" step="0.5" value="2.5" inputmode="decimal">
-        </label>
-      </div>
-      <div class="row" style="margin-top:12px">
-        <button type="button" id="btnPxTest" class="primary">شروع تست پراکسی‌ها</button>
-        <button type="button" id="btnPxStop" class="danger" disabled>توقف</button>
-        <label class="px-chk" title="حتی پراکسی‌هایی که به‌تازگی سالم تست شده‌اند دوباره تست شوند"><input type="checkbox" id="pxForce"> تست مجدد سالم‌های اخیر</label>
-      </div>
-      <div id="pxStatus" class="phase-msg" style="margin-top:8px">برای شروع، «شروع تست پراکسی‌ها» را بزنید.</div>
-      <div class="progress-track"><div class="progress-bar" id="pxProgressBar"></div></div>
-      <div class="progress-meta"><span id="pxProgressCount">۰ از ۰</span><span id="pxProgressPct">۰٪</span></div>
-    </section>
+    <div class="mode-switch px-subtabs" id="pxSubtabs" role="tablist" aria-label="بخش‌های پراکسی تلگرام" style="margin-bottom:14px">
+      <button type="button" data-px="test" class="active" role="tab">تست و تنظیمات</button>
+      <button type="button" data-px="catalog" role="tab">لیست پراکسی‌ها</button>
+      <button type="button" data-px="exports" role="tab">خروجی‌ها</button>
+    </div>
 
-    <section class="card" style="margin-top:16px">
-      <div class="card-head">
-        <div class="ico">📡</div>
-        <h2>لیست پراکسی‌ها <span class="badge muted" id="pxTotalBadge" style="margin-inline-start:4px">۰</span></h2>
-        <span class="hint" id="pxRefreshHint">—</span>
-      </div>
-      <div class="px-stats" id="pxStats"></div>
-      <div class="row" style="margin-bottom:10px">
-        <div class="search-wrap" style="flex:1; max-width:320px">
-          <span class="s-ico">⌕</span>
-          <input type="text" id="pxSearch" placeholder="جستجو در آدرس، کشور، منبع یا شناسه…" autocomplete="off">
+    <div id="pxPaneTest" class="px-pane">
+      <section class="card">
+        <div class="card-head">
+          <div class="ico">✈️</div>
+          <h2>جستجوی پراکسی تلگرام (MTProto) <span class="badge info" style="margin-inline-start:4px">تأیید تلگرام + SPEED TEST</span></h2>
+          <span class="hint">تست کامل MTProto، هندشیک FakeTLS و زمان اتصال تا پاسخ تلگرام از این شبکه</span>
         </div>
-        <select id="pxStatusFilter" aria-label="فیلتر وضعیت" style="width:auto; max-width:190px">
-          <option value="all">همه</option>
-          <option value="local_ok">سالم در تست لوکال</option>
-          <option value="local_tested">تست‌شده لوکال</option>
-          <option value="local_untested">تست‌نشده لوکال</option>
-          <option value="healthy">TCP سالم (سرور)</option>
-          <option value="tls">FakeTLS سالم</option>
-          <option value="verified">تأییدشدهٔ منبع</option>
-        </select>
-        <select id="pxTypeFilter" aria-label="نوع Secret" style="width:auto; max-width:170px">
-          <option value="">همهٔ انواع</option>
-          <option value="fake_tls">FakeTLS</option>
-          <option value="secure">Secure</option>
-          <option value="plain">Plain</option>
-        </select>
-        <select id="pxSort" aria-label="مرتب‌سازی" style="width:auto; max-width:190px">
-          <option value="local_latency">کمترین پینگ لوکال</option>
-          <option value="latency">کمترین پینگ سرور</option>
-          <option value="verified">منبع تأییدشده</option>
-          <option value="country">کشور</option>
-        </select>
-        <button type="button" class="small" id="btnPxReload">بارگذاری مجدد لیست</button>
-      </div>
-      <div class="row" style="margin-bottom:10px">
-        <button type="button" class="primary small" id="btnPxCopyLocal">کپی سالم‌های لوکال</button>
-        <button type="button" class="small" id="btnPxDownloadLocal">دانلود سالم‌های لوکال</button>
-        <button type="button" class="small" id="btnPxCopyHealthy">کپی TCP سالم‌های سرور</button>
-        <span class="dim" style="font-size:11px">خروجی: خطی، لینک‌های <span dir="ltr">tg://proxy</span></span>
-      </div>
-      <div class="tablewrap" id="pxTableWrap" style="max-height:620px">
-        <table id="pxTable" class="px-table"></table>
-      </div>
-      <div class="row" style="margin-top:8px">
-        <span class="dim" id="pxPageInfo" style="font-size:11px"></span>
-        <span class="spacer"></span>
-        <button type="button" class="small hidden" id="btnPxMore">نمایش بیشتر</button>
-      </div>
-    </section>
+        <div class="section-label">مشخصات این تست</div>
+        <div class="form-grid">
+          <label class="field span2">
+            <span>آدرس سرور <small class="opt">Panel URL</small></span>
+            <input type="text" id="pxServer" dir="ltr" value="__DEFAULT_SERVER__" placeholder="https://your-panel.example/proxgate" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>نام این سیستم <small class="opt">client</small></span>
+            <input type="text" id="pxClient" dir="ltr" value="__DEFAULT_CLIENT__" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="field">
+            <span>شبکه / اپراتور فعلی <small class="opt">برای ثبت نتیجهٔ محلی</small></span>
+            <select id="pxNetwork">
+              <option value="">— انتخاب کنید —</option>
+              <option value="wifi">وای‌فای (WiFi)</option>
+              <option value="irancell">ایرانسل</option>
+              <option value="mci">همراه اول (MCI)</option>
+              <option value="other">سایر</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>تعداد در هر دور <small class="opt">limit</small></span>
+            <input type="number" id="pxLimit" min="1" max="500" value="100" inputmode="numeric">
+          </label>
+          <label class="field">
+            <span>تست هم‌زمان <small class="opt">concurrency</small></span>
+            <input type="number" id="pxConcurrency" min="1" max="32" value="8" inputmode="numeric">
+          </label>
+          <label class="field">
+            <span>تایم‌اوت <small class="opt">ثانیه</small></span>
+            <input type="number" id="pxTimeout" min="0.5" max="30" step="0.5" value="4" inputmode="decimal">
+          </label>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button type="button" id="btnPxTest" class="primary">شروع تست و SPEED TEST</button>
+          <button type="button" id="btnPxStop" class="danger" disabled>توقف</button>
+          <label class="px-chk" title="تست کامل MTProto + تأیید پاسخ واقعی تلگرام + اندازه‌گیری زمان اتصال (SPEED TEST)"><input type="checkbox" id="pxFullProbe" checked> تست کامل MTProto + SPEED TEST</label>
+          <label class="px-chk" title="حتی پراکسی‌هایی که به‌تازگی سالم تست شده‌اند دوباره تست شوند"><input type="checkbox" id="pxForce"> تست مجدد سالم‌های اخیر</label>
+        </div>
+        <div id="pxStatus" class="phase-msg" style="margin-top:8px">برای شروع، «شروع تست و SPEED TEST» را بزنید.</div>
+        <div class="progress-track"><div class="progress-bar" id="pxProgressBar"></div></div>
+        <div class="progress-meta"><span id="pxProgressCount">۰ از ۰</span><span id="pxProgressPct">۰٪</span></div>
+      </section>
+
+      <section class="card" style="margin-top:16px">
+        <div class="card-head">
+          <div class="ico">📊</div>
+          <h2>خلاصهٔ کاتالوگ پراکسی‌ها</h2>
+          <span class="hint" id="pxRefreshHint">—</span>
+        </div>
+        <div class="px-stats" id="pxStats"></div>
+        <p class="hint" style="margin-top:10px">
+          پراکسی MTProto فقط ترافیک تلگرام را عبور می‌دهد؛ بنابراین «SPEED TEST» زمان کامل اتصال تا دریافت پاسخ واقعی تلگرام (resPQ) را می‌سنجد؛
+          عدد کمتر یعنی اتصال سریع‌تر. تست کامل ثابت می‌کند پراکسی واقعاً با secret فعلی به تلگرام وصل می‌شود.
+        </p>
+      </section>
+    </div>
+
+    <div id="pxPaneCatalog" class="px-pane hidden">
+      <section class="card">
+        <div class="card-head">
+          <div class="ico">📡</div>
+          <h2>لیست پراکسی‌ها <span class="badge muted" id="pxTotalBadge" style="margin-inline-start:4px">۰</span></h2>
+          <span class="hint" id="pxCatalogHint">تأیید تلگرام • FakeTLS • SPEED TEST • نتیجهٔ لوکال</span>
+        </div>
+        <div class="row" style="margin-bottom:10px">
+          <div class="search-wrap" style="flex:1; max-width:320px">
+            <span class="s-ico">⌕</span>
+            <input type="text" id="pxSearch" placeholder="جستجو در آدرس، کشور، منبع یا شناسه…" autocomplete="off">
+          </div>
+          <select id="pxStatusFilter" aria-label="فیلتر وضعیت" style="width:auto; max-width:200px">
+            <option value="all">همه</option>
+            <option value="telegram">تأیید تلگرام (سرور)</option>
+            <option value="telegram_fail">ناموفق در تأیید تلگرام</option>
+            <option value="healthy">سالم (تأیید تلگرام/سریع)</option>
+            <option value="local_telegram">تأیید تلگرام لوکال</option>
+            <option value="local_ok">سالم در تست لوکال</option>
+            <option value="local_tested">تست‌شده لوکال</option>
+            <option value="local_untested">تست‌نشده لوکال</option>
+            <option value="reachable">TCP سالم (سرور)</option>
+            <option value="tls">FakeTLS سالم</option>
+            <option value="verified">تأییدشدهٔ منبع</option>
+          </select>
+          <select id="pxTypeFilter" aria-label="نوع Secret" style="width:auto; max-width:170px">
+            <option value="">همهٔ انواع</option>
+            <option value="fake_tls">FakeTLS</option>
+            <option value="secure">Secure</option>
+            <option value="plain">Plain</option>
+          </select>
+          <select id="pxSort" aria-label="مرتب‌سازی" style="width:auto; max-width:210px">
+            <option value="speed">⚡ سریع‌ترین اتصال (SPEED TEST)</option>
+            <option value="local_speed">⚡ سریع‌ترین اتصال لوکال</option>
+            <option value="local_latency">کمترین پینگ TCP لوکال</option>
+            <option value="latency">کمترین پینگ TCP سرور</option>
+            <option value="verified">منبع تأییدشده</option>
+            <option value="country">کشور</option>
+          </select>
+          <button type="button" class="small" id="btnPxReload">بارگذاری مجدد لیست</button>
+        </div>
+        <div class="tablewrap" id="pxTableWrap" style="max-height:620px">
+          <table id="pxTable" class="px-table"></table>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <span class="dim" id="pxPageInfo" style="font-size:11px"></span>
+          <span class="spacer"></span>
+          <button type="button" class="small hidden" id="btnPxMore">نمایش بیشتر</button>
+        </div>
+      </section>
+    </div>
+
+    <div id="pxPaneExports" class="px-pane hidden">
+      <section class="card">
+        <div class="card-head">
+          <div class="ico">⬇</div>
+          <h2>خروجی‌های پراکسی</h2>
+          <span class="hint">لینک‌های خطی tg://proxy یا t.me/proxy برای اشتراک‌گذاری در تلگرام</span>
+        </div>
+        <div class="form-grid">
+          <label class="field span2">
+            <span>محدودهٔ خروجی <small class="opt">scope</small></span>
+            <select id="pxExportScope">
+              <option value="local_telegram">تأیید تلگرام لوکال (پیشنهادی)</option>
+              <option value="local_ok">سالم لوکال</option>
+              <option value="telegram">تأیید تلگرام سرور</option>
+              <option value="healthy">سالم سرور</option>
+              <option value="tls">FakeTLS تأییدشده</option>
+              <option value="verified">تأییدشدهٔ منبع</option>
+              <option value="all">همهٔ پراکسی‌ها</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>فرمت لینک <small class="opt">format</small></span>
+            <select id="pxExportFormat">
+              <option value="tg">tg://proxy</option>
+              <option value="tme">https://t.me/proxy</option>
+            </select>
+          </label>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button type="button" class="primary" id="btnPxExportCopy">کپی خروجی انتخاب‌شده</button>
+          <button type="button" id="btnPxExportDownload">⬇ دانلود خروجی (.txt)</button>
+        </div>
+        <div class="section-label" style="margin-top:16px">میان‌برهای سریع</div>
+        <div class="row" style="margin-bottom:10px">
+          <button type="button" class="small" id="btnPxCopyLocal">کپی سالم‌های لوکال</button>
+          <button type="button" class="small" id="btnPxDownloadLocal">دانلود سالم‌های لوکال</button>
+          <button type="button" class="small" id="btnPxCopyHealthy">کپی سالم‌های سرور</button>
+        </div>
+        <div id="pxExportInfo" class="hint"></div>
+      </section>
+    </div>
   </div>
 
   <footer class="footer">
@@ -2343,12 +2479,34 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     </div>
   </div>
 </div>
+<div id="textOverlay" class="quit-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="textTitle">
+  <div class="quit-card text-card">
+    <div class="qr-head">
+      <div class="quit-ico" id="icoText"></div>
+      <div style="flex:1;min-width:0">
+        <h3 id="textTitle">لیست کانفیگ‌ها</h3>
+        <div id="textSubtitle" class="dim" style="font-size:11.5px"></div>
+      </div>
+      <button type="button" class="footer-btn" id="btnTextClose" aria-label="بستن" style="padding:5px 9px">✕</button>
+    </div>
+    <div id="textLoading" class="dim" style="font-size:12px;padding:16px;text-align:center">در حال دریافت لیست کانفیگ‌ها…</div>
+    <div id="textError" class="alert bad hidden" style="text-align:right;margin:8px 0"></div>
+    <div id="textList" class="text-list"></div>
+    <div class="quit-actions" id="textActions">
+      <button type="button" class="primary" id="btnTextCopyAll">کپی همه</button>
+      <button type="button" class="ghost" id="btnTextDownloadPlain">دانلود .txt</button>
+      <button type="button" class="ghost" id="btnTextDownloadSub">دانلود -sub.txt</button>
+      <button type="button" class="ghost hidden" id="btnTextZip">دانلود ZIP</button>
+      <button type="button" class="ghost" id="btnTextClose2">بستن</button>
+    </div>
+  </div>
+</div>
 <div id="toast"></div>
 <script>
 (function(){
   'use strict';
   const $ = (id) => document.getElementById(id);
-  const state = {data:{running:false, phase:'idle', results:[], summary:{}}, filter:'all', search:'', sort:'default', startedAt:0, updateDismissedVersion:'', pendingCheck:false, previous:[], previousSummary:{}, previousLoaded:false, previousLoading:false, previousError:'', _prevSig:'', mode:'vpn', px:null, pxLoading:false, pxError:'', pxReq:0, pxLastPoll:0, pxRunning:false, pxLimit:200, pxTimer:null, pxSearchTimer:null};
+  const state = {data:{running:false, phase:'idle', results:[], summary:{}}, filter:'all', search:'', sort:'default', startedAt:0, updateDismissedVersion:'', pendingCheck:false, previous:[], previousSummary:{}, previousLoaded:false, previousLoading:false, previousError:'', _prevSig:'', mode:'vpn', px:null, pxLoading:false, pxError:'', pxReq:0, pxLastPoll:0, pxRunning:false, pxLimit:200, pxTimer:null, pxSearchTimer:null, pxPane:'test'};
   const esc = (v) => String(v === null || v === undefined ? '' : v);
   const faNum = (n) => { try { return Number(n || 0).toLocaleString('fa-IR'); } catch(e) { return String(n || 0); } };
 
@@ -2404,6 +2562,16 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     $('btnCopyAll').innerHTML = ICONS.copy + ' کپی همهٔ کانفیگ‌های متصل';
     $('btnQrCopy').innerHTML = ICONS.copy + ' کپی کانفیگ';
     $('btnQrDownload').innerHTML = ICONS.download + ' دانلود QR';
+    $('icoText').innerHTML = ICONS.results;
+    $('btnPrevText').innerHTML = ICONS.results + ' نمایش متن';
+    $('btnPrevCopyAll').innerHTML = ICONS.copy + ' کپی همه';
+    $('btnPrevPlain').innerHTML = ICONS.link + ' .txt';
+    $('btnPrevSub').innerHTML = ICONS.download + ' -sub.txt';
+    $('btnPrevZip').innerHTML = ICONS.download + ' ZIP';
+    $('btnTextCopyAll').innerHTML = ICONS.copy + ' کپی همه';
+    $('btnTextDownloadPlain').innerHTML = ICONS.link + ' دانلود .txt';
+    $('btnTextDownloadSub').innerHTML = ICONS.download + ' دانلود -sub.txt';
+    $('btnTextZip').innerHTML = ICONS.download + ' دانلود ZIP';
   }
 
   function el(tag, attrs, children){
@@ -2613,6 +2781,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     if (state._exportsSig === exportSig) return;
     state._exportsSig = exportSig;
     const defs = [
+      ['success', ICONS.results, 'همهٔ کانفیگ‌های موفق تست‌شده', 'همهٔ کانفیگ‌هایی که تست اتصال آن‌ها موفق بوده (شامل ذخیره‌شده‌های تست‌های قبلی)'],
       ['connected', ICONS.shield, 'کانفیگ‌های متصل', 'اتصال ۲xx + دانلود موفق با سرعت بالای حد مجاز'],
       ['fast', ICONS.speed, 'کانفیگ‌های سریع', 'متصل با سرعت بالای آستانهٔ سریع'],
       ['google', ICONS.google, 'کانفیگ‌های گوگل', 'متصل + دسترسی سالم به google.com'],
@@ -2622,14 +2791,14 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     const box = $('exportCards');
     box.innerHTML = '';
     for (const [key, ico, title, desc] of defs) {
-      const count = Number(s[key] || 0);
+      const count = key === 'success' ? Number(s.success !== undefined ? s.success : (s.ok || 0)) : Number(s[key] || 0);
       const disabled = count === 0;
       const btnCopy = el('button', {cls:'small', title:'کپی همهٔ لینک‌های این دسته'}, [el('span', {cls:'btn-ico', html:ICONS.copy}), el('span', {text:'کپی'})]);
-      const btnPlain = el('button', {cls:'small', title:'دانلود لینک‌های ساده'}, [el('span', {cls:'btn-ico', html:ICONS.link}), el('span', {text:'.txt'})]);
-      const btnSub = el('button', {cls:'small primary', title:'دانلود سابسکریپشن base64'}, [el('span', {cls:'btn-ico', html:ICONS.download}), el('span', {text:'-sub.txt'})]);
+      const btnPlain = el('button', {cls:'small primary', title:'نمایش لیست متنی کانفیگ‌ها در پنجرهٔ پاپ‌آپ'}, [el('span', {cls:'btn-ico', html:ICONS.link}), el('span', {text:'متن'})]);
+      const btnSub = el('button', {cls:'small', title:'دانلود سابسکریپشن base64'}, [el('span', {cls:'btn-ico', html:ICONS.download}), el('span', {text:'-sub.txt'})]);
       btnCopy.disabled = disabled; btnPlain.disabled = disabled; btnSub.disabled = disabled;
       btnCopy.addEventListener('click', () => copyAllConfigs(key, btnCopy));
-      btnPlain.addEventListener('click', () => { window.location.href = '/api/export?category=' + key + '&format=plain'; });
+      btnPlain.addEventListener('click', () => openTextModal(key, {title: title, subtitle: desc, zipUrl: key === 'success' ? '/api/export-previous-all' : ''}));
       btnSub.addEventListener('click', () => { window.location.href = '/api/export?category=' + key + '&format=base64'; });
       box.appendChild(el('div', {cls:'export-card ' + key}, [
         el('div', {cls:'e-head'}, [
@@ -2858,6 +3027,10 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     else $('prevHint').textContent = 'ذخیره‌شده برای ' + ($('client').value.trim() || 'local') + ' • ' + (netLabel || '—');
     $('btnRetestPrev').disabled = running || !items.length;
     $('btnLoadPrev').disabled = state.previousLoading;
+    const prevExportDisabled = !items.length || state.previousLoading || !state.previousLoaded;
+    for (const id of ['btnPrevText','btnPrevCopyAll','btnPrevPlain','btnPrevSub','btnPrevZip']) {
+      const elBtn = $(id); if (elBtn) elBtn.disabled = prevExportDisabled;
+    }
     const table = $('prevTable');
     table.innerHTML = '';
     const cols = ['وضعیت','عملیات','تگ','پروتکل','سرور','دانلود اسپید','جمینای','گوگل','کشور'];
@@ -3203,6 +3376,94 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     }
   }
 
+  let textState = {items:[], rawLines:'', category:'connected', region:'', title:'', zipUrl:''};
+
+  function closeTextModal(){
+    $('textOverlay').classList.add('hidden');
+    textState = {items:[], rawLines:'', category:'connected', region:'', title:'', zipUrl:''};
+    $('textList').innerHTML = '';
+  }
+
+  function renderTextList(data, opts){
+    const items = Array.isArray(data.items) ? data.items : [];
+    textState.items = items;
+    textState.rawLines = items.map(function(it){ return String(it.raw || '').trim(); }).filter(Boolean).join('\n');
+    const list = $('textList');
+    list.innerHTML = '';
+    const count = items.length;
+    const subParts = [];
+    if (opts.subtitle) subParts.push(opts.subtitle);
+    subParts.push(faNum(count) + ' کانفیگ');
+    subParts.push('مرتب‌شده بر اساس سرعت');
+    $('textSubtitle').textContent = subParts.join(' • ');
+    if (!count) {
+      list.appendChild(el('div', {cls:'text-empty', text:'هیچ کانفیگی در این بخش پیدا نشد.'}));
+      $('btnTextCopyAll').disabled = true;
+      $('btnTextDownloadPlain').disabled = true;
+      $('btnTextDownloadSub').disabled = true;
+      $('btnTextZip').classList.add('hidden');
+      return;
+    }
+    items.forEach(function(it, idx){
+      const speedVal = (it.speed_mbps !== null && it.speed_mbps !== undefined) ? Number(it.speed_mbps) : null;
+      const meta = [
+        badge(String(it.scheme || '?'), 'info', false),
+        el('span', {cls:'mono', text:(it.server || '') + (it.port ? ':' + it.port : '')}),
+        speedVal !== null ? badge(speedVal.toFixed(2) + ' Mbps', 'ok', false) : null,
+        it.latency_ms !== null && it.latency_ms !== undefined ? el('span', {cls:'dim', text:faNum(Math.round(it.latency_ms)) + ' ms'}) : null,
+        it.country ? badge(String(it.country), 'violet', false) : null,
+        it.fast ? badge('FAST', 'warn', false) : null,
+        it.connected ? badge('متصل', 'ok', false) : badge('اسپید ناکافی', 'warn', false)
+      ].filter(Boolean);
+      const copyBtn = el('button', {type:'button', cls:'row-btn ti-copy', title:'کپی این کانفیگ'}, [el('span', {cls:'btn-ico', html:ICONS.copy}), el('span', {text:'کپی'})]);
+      copyBtn.addEventListener('click', async function(){
+        const ok = await copyText(String(it.raw || '') + '\n');
+        if (ok) toast('✅ کانفیگ «' + (it.tag || '') + '» کپی شد.', 'ok');
+        else toast('کپی ممکن نشد؛ متن را دستی انتخاب کنید.', 'bad');
+      });
+      list.appendChild(el('div', {cls:'text-item'}, [
+        el('div', {cls:'ti-index', text:faNum(idx + 1)}),
+        el('div', {cls:'ti-body'}, [
+          el('div', {cls:'ti-meta'}, meta),
+          el('div', {cls:'ti-raw mono', dir:'ltr', text:String(it.raw || '')})
+        ]),
+        copyBtn
+      ]));
+    });
+    $('btnTextCopyAll').disabled = false;
+    $('btnTextDownloadPlain').disabled = false;
+    $('btnTextDownloadSub').disabled = false;
+    $('btnTextZip').classList.toggle('hidden', !opts.zipUrl);
+  }
+
+  async function openTextModal(category, opts){
+    opts = opts || {};
+    textState = {items:[], rawLines:'', category:category || 'connected', region:opts.region || '', title:opts.title || 'لیست کانفیگ‌ها', zipUrl:opts.zipUrl || ''};
+    $('textTitle').textContent = textState.title;
+    $('textSubtitle').textContent = '';
+    $('textList').innerHTML = '';
+    $('textError').classList.add('hidden');
+    $('textLoading').classList.remove('hidden');
+    $('btnTextCopyAll').disabled = true;
+    $('btnTextDownloadPlain').disabled = true;
+    $('btnTextDownloadSub').disabled = true;
+    $('btnTextZip').classList.add('hidden');
+    $('textOverlay').classList.remove('hidden');
+    const regionQ = textState.region ? ('&region=' + encodeURIComponent(textState.region)) : '';
+    try {
+      const res = await fetch('/api/export-items?category=' + encodeURIComponent(textState.category) + regionQ, {cache:'no-store'});
+      let data = {};
+      try { data = await res.json(); } catch (e) { /* non-json */ }
+      if (!res.ok || !data.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+      $('textLoading').classList.add('hidden');
+      renderTextList(data, opts);
+    } catch (e) {
+      $('textLoading').classList.add('hidden');
+      $('textError').classList.remove('hidden');
+      $('textError').textContent = (e && e.message) || 'دریافت لیست کانفیگ‌ها ناموفق بود';
+    }
+  }
+
   function openQrModal(tag){
     if (!tag) return;
     qrState = {tag: tag, raw: ''};
@@ -3346,6 +3607,27 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   }
 
   // ---- Telegram MTProto proxy search mode ----
+  function pxIsWorking(st){
+    st = st || {};
+    if (typeof st.telegram_ok === 'boolean') return st.telegram_ok;
+    return !!st.ok;
+  }
+  function pxSpeedValue(st){
+    st = st || {};
+    if (st.speed_ms !== null && st.speed_ms !== undefined) return Number(st.speed_ms);
+    if (st.rtt_ms !== null && st.rtt_ms !== undefined) return Number(st.rtt_ms);
+    return null;
+  }
+  function pxSpeedBadge(st){
+    const v = pxSpeedValue(st);
+    if (v === null || !isFinite(v)) return null;
+    const kind = v <= 800 ? 'ok' : (v <= 1800 ? 'info' : 'warn');
+    const b = badge('⚡ ' + faNum(Math.round(v)) + ' ms', kind, false);
+    b.title = 'SPEED TEST: زمان کامل اتصال تا پاسخ تلگرام' +
+      (st.rtt_ms !== null && st.rtt_ms !== undefined ? (' • پینگ تلگرام: ' + Math.round(st.rtt_ms) + 'ms') : '') +
+      (st.latency_ms !== null && st.latency_ms !== undefined ? (' • TCP: ' + Math.round(st.latency_ms) + 'ms') : '');
+    return b;
+  }
   function pxBaseParams(){
     return {
       server: $('pxServer').value.trim(),
@@ -3358,6 +3640,18 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     if ($('pxServer')) $('pxServer').value = $('server').value;
     if ($('pxClient')) $('pxClient').value = $('client').value;
     if ($('pxNetwork')) $('pxNetwork').value = $('network').value;
+  }
+
+  function showPxPane(name){
+    state.pxPane = name;
+    document.querySelectorAll('#pxSubtabs button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.px === name);
+    });
+    for (const id of ['test', 'catalog', 'exports']) {
+      const node = document.getElementById('pxPane' + id.charAt(0).toUpperCase() + id.slice(1));
+      if (node) node.classList.toggle('hidden', id !== name);
+    }
+    if (name === 'exports') renderPxExportInfo(state.px || {});
   }
 
   function switchMode(mode, silent){
@@ -3373,9 +3667,10 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       b.setAttribute('aria-selected', active ? 'true' : 'false');
     });
     $('modeHint').textContent = isProxy
-      ? 'پراکسی‌های MTProto تلگرام • تست TCP و FakeTLS از این شبکه'
+      ? 'پراکسی‌های MTProto تلگرام • تأیید واقعی تلگرام + SPEED TEST از این شبکه'
       : 'کانفیگ‌های Xray/V2Ray • تست واقعی از این شبکه';
     if (isProxy) {
+      showPxPane(state.pxPane || 'test');
       if (!silent) {
         state.pxLastPoll = 0;
         loadProxyCatalog(false);
@@ -3410,18 +3705,34 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         ? el('span', {cls:'px-sub', text: it.source_names.join('، ')}) : null
     ]);
     const st = it.server_test || null;
-    const serverCell = el('td', {}, st ? [
-      st.ok ? badge('TCP سالم: ' + fmtMs(st.latency_ms), 'ok', true) : badge('غیرقابل‌دسترس', 'bad', true),
-      st.tls_ok === true ? el('div', {cls:'px-badges'}, [badge('FakeTLS سالم: ' + fmtMs(st.tls_latency_ms), 'ok', true)]) : null,
-      st.tls_ok === false ? el('div', {cls:'px-badges'}, [badge('FakeTLS ناموفق', 'bad', true)]) : null
-    ] : [badge('تست نشده', 'muted', false)]);
+    const serverBits = [];
+    if (st && Object.keys(st).length) {
+      serverBits.push(st.ok ? badge('TCP: ' + fmtMs(st.latency_ms), 'ok', true) : badge('TCP ناموفق', 'bad', true));
+      if (st.tls_ok === true) serverBits.push(el('div', {cls:'px-badges'}, [badge('FakeTLS ✓', 'ok', false)]));
+      else if (st.tls_ok === false) serverBits.push(el('div', {cls:'px-badges'}, [badge('FakeTLS ✗', 'warn', false)]));
+      if (st.telegram_ok === true) serverBits.push(el('div', {cls:'px-badges'}, [badge('تلگرام ✓', 'ok', false)]));
+      else if (st.telegram_ok === false) serverBits.push(el('div', {cls:'px-badges'}, [badge('تلگرام ✗', 'bad', false)]));
+      const sp = pxSpeedBadge(st);
+      if (sp) serverBits.push(el('div', {cls:'px-badges'}, [sp]));
+    } else {
+      serverBits.push(badge('تست نشده', 'muted', false));
+    }
+    const serverCell = el('td', {}, serverBits);
     const loc = it.local || null;
-    const localCell = el('td', {}, loc ? [
-      loc.ok ? badge('سالم: ' + fmtMs(loc.latency_ms), 'ok', true) : badge('ناموفق', 'bad', true),
-      loc.tls_ok === true ? el('div', {cls:'px-badges'}, [badge('FakeTLS سالم: ' + fmtMs(loc.tls_latency_ms), 'ok', true)]) : null,
-      loc.tls_ok === false ? el('div', {cls:'px-badges'}, [badge('FakeTLS ناموفق', 'bad', true)]) : null,
-      (loc.error && !loc.ok) ? el('span', {cls:'px-sub', text:String(loc.error).slice(0, 90)}) : null
-    ] : [badge('تست نشده', 'muted', false)]);
+    const localBits = [];
+    if (loc && Object.keys(loc).length) {
+      localBits.push(loc.ok ? badge('TCP: ' + fmtMs(loc.latency_ms), (loc.telegram_ok === false) ? 'warn' : 'ok', true) : badge('ناموفق', 'bad', true));
+      if (loc.tls_ok === true) localBits.push(el('div', {cls:'px-badges'}, [badge('FakeTLS ✓', 'ok', false)]));
+      else if (loc.tls_ok === false) localBits.push(el('div', {cls:'px-badges'}, [badge('FakeTLS ✗', 'warn', false)]));
+      if (loc.telegram_ok === true) localBits.push(el('div', {cls:'px-badges'}, [badge('تلگرام ✓', 'ok', false)]));
+      else if (loc.telegram_ok === false) localBits.push(el('div', {cls:'px-badges'}, [badge('تلگرام ✗', 'bad', false)]));
+      const lsp = pxSpeedBadge(loc);
+      if (lsp) localBits.push(el('div', {cls:'px-badges'}, [lsp]));
+      if (loc.error && !loc.ok) localBits.push(el('span', {cls:'px-sub', text:String(loc.error).slice(0, 90)}));
+    } else {
+      localBits.push(badge('تست نشده', 'muted', false));
+    }
+    const localCell = el('td', {}, localBits);
     const link = String(it.link || '');
     const tme = String(it.tme_link || '');
     const actions = el('div', {cls:'px-actions'}, [
@@ -3438,28 +3749,53 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     return el('tr', {}, [endpoint, typeCell, place, serverCell, localCell, el('td', {}, [actions])]);
   }
 
+  function renderPxExportInfo(data){
+    const box = $('pxExportInfo');
+    if (!box) return;
+    const s = (data && data.summary) || {};
+    const map = {
+      local_telegram: ['تأیید تلگرام لوکال', s.local_telegram_ok || 0],
+      local_ok: ['سالم لوکال', s.local_ok || 0],
+      telegram: ['تأیید تلگرام سرور', s.telegram_ok || 0],
+      healthy: ['سالم سرور', (s.working !== undefined ? s.working : (s.reachable || 0))],
+      tls: ['FakeTLS تأییدشده', s.tls_ok || 0],
+      verified: ['تأییدشدهٔ منبع', s.source_verified || 0],
+      all: ['همهٔ پراکسی‌ها', s.total || 0]
+    };
+    const scope = ($('pxExportScope') && $('pxExportScope').value) || 'local_telegram';
+    const cur = map[scope] || [scope, 0];
+    box.textContent = 'خروجی انتخاب‌شده: ' + cur[0] + ' • ' + faNum(cur[1]) + ' پراکسی آماده • ' +
+      'خروجی‌های لوکال برای پروفایل ' + ((data && data.profile) || 'انتخاب‌نشده') + ' مرتب می‌شوند.';
+  }
+
   function renderProxyCatalog(){
     const data = state.px || {summary:{}, items:[], total:0, filtered:0, profile_clients:[], refreshing:false};
     const sum = data.summary || {};
     const stats = $('pxStats');
     stats.innerHTML = '';
-    [
-      ['کل پراکسی‌ها', sum.total || data.total || 0],
-      ['TCP سالم (سرور)', sum.reachable || 0],
-      ['FakeTLS سالم', sum.tls_ok || 0],
-      ['تأییدشدهٔ منبع', sum.source_verified || 0],
-      ['سالم در تست لوکال', sum.local_ok || 0],
-      ['تست‌شده لوکال', sum.local_tested || 0]
-    ].forEach(([label, value]) => {
+    const statDefs = [
+      ['کل پراکسی‌ها', faNum(sum.total || data.total || 0)],
+      ['تأیید تلگرام (سرور)', faNum(sum.telegram_ok || 0)],
+      ['TCP سالم (سرور)', faNum(sum.reachable || 0)],
+      ['FakeTLS سالم', faNum(sum.tls_ok || 0)],
+      ['⚡ سریع‌ترین اتصال', sum.fastest_ms !== null && sum.fastest_ms !== undefined ? (faNum(Math.round(sum.fastest_ms)) + ' ms') : '—'],
+      ['⚡ میانگین اتصال', sum.avg_speed_ms !== null && sum.avg_speed_ms !== undefined ? (faNum(Math.round(sum.avg_speed_ms)) + ' ms') : '—'],
+      ['تأیید تلگرام لوکال', faNum(sum.local_telegram_ok || 0)],
+      ['سالم لوکال', faNum(sum.local_ok || 0)],
+      ['تأییدشدهٔ منبع', faNum(sum.source_verified || 0)]
+    ];
+    statDefs.forEach(([label, value]) => {
       stats.appendChild(el('div', {cls:'px-stat'}, [
-        el('span', {text:label}), el('b', {text:faNum(value)})
+        el('span', {text:label}), el('b', {text:value})
       ]));
     });
     $('pxTotalBadge').textContent = faNum(data.total || 0);
-    if (data.refreshing) {
-      $('pxRefreshHint').textContent = 'در حال به‌روزرسانی لیست سرور…';
+    if (data.refreshing || data.speedtesting) {
+      $('pxRefreshHint').textContent = 'در حال به‌روزرسانی لیست/تست سرور…';
     } else if (data.last_refresh) {
+      const stateObj = data.state || {};
       $('pxRefreshHint').textContent = 'آخرین به‌روزرسانی سرور: ' + data.last_refresh
+        + (stateObj.last_speedtest ? (' • SPEED TEST: ' + stateObj.last_speedtest) : '')
         + (data.profile ? (' • پروفایل: ' + data.profile) : '');
     } else {
       const st = data.state || {};
@@ -3470,7 +3806,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     table.innerHTML = '';
     const thead = document.createElement('thead');
     const hr = document.createElement('tr');
-    ['پراکسی', 'نوع', 'کشور / منبع', 'تست سرور', 'تست لوکال', 'عملیات']
+    ['پراکسی', 'نوع', 'کشور / منبع', 'تست سرور (تأیید + SPEED TEST)', 'تست لوکال', 'عملیات']
       .forEach((t) => hr.appendChild(el('th', {text:t})));
     thead.appendChild(hr);
     table.appendChild(thead);
@@ -3490,6 +3826,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     }
     table.appendChild(tbody);
     $('btnPxMore').classList.toggle('hidden', items.length >= (data.filtered || items.length));
+    renderPxExportInfo(data);
   }
 
   async function loadProxyCatalog(manual){
@@ -3529,7 +3866,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       renderProxyCatalog();
       if (manual) toast('لیست پراکسی‌ها بارگذاری شد (' + faNum(data.total || 0) + ' پراکسی).', 'ok');
       clearTimeout(state.pxTimer);
-      if (data.refreshing) {
+      if (data.refreshing || data.speedtesting) {
         state.pxTimer = setTimeout(() => loadProxyCatalog(false), 4000);
       }
     } catch (e) {
@@ -3562,7 +3899,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       $('pxProgressCount').textContent = faNum(done) + ' از ' + faNum(total);
       $('pxProgressPct').textContent = faNum(pct) + '٪';
       const baseMsg = st.message || 'آماده';
-      $('pxStatus').textContent = st.error ? (baseMsg + ' — ' + st.error) : baseMsg;
+      let statusText = st.error ? (baseMsg + ' — ' + st.error) : baseMsg;
+      if (st.running && total) {
+        statusText += ' • تأیید تلگرام: ' + faNum(st.telegram_ok || 0) + ' • TCP سالم: ' + faNum(st.ok || 0);
+      }
+      $('pxStatus').textContent = statusText;
       if (wasRunning && !st.running) {
         if (st.phase === 'done' && !st.error) {
           toast(baseMsg, (st.ok || 0) > 0 ? 'ok' : 'warn');
@@ -3587,9 +3928,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       $('pxNetwork').focus();
       return;
     }
+    const fullProbe = !$('pxFullProbe') || $('pxFullProbe').checked;
     const payload = Object.assign({}, base, {
       limit: $('pxLimit').value, offset: 0, concurrency: $('pxConcurrency').value,
-      timeout: $('pxTimeout').value, tls_probe: true, force: $('pxForce').checked
+      timeout: $('pxTimeout').value, tls_probe: true, full_probe: fullProbe,
+      force: $('pxForce').checked
     });
     $('btnPxTest').disabled = true;
     try {
@@ -3601,8 +3944,10 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       if (!res.ok || !data.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
       state.pxRunning = true;
       $('btnPxStop').disabled = false;
-      $('pxStatus').textContent = 'در حال شروع تست پراکسی‌ها…';
-      toast('تست پراکسی‌ها شروع شد؛ پس از پایان، نتایج ثبت و لیست به‌روز می‌شود.', 'ok');
+      $('pxStatus').textContent = fullProbe ? 'در حال شروع تست کامل MTProto + SPEED TEST…' : 'در حال شروع تست سریع…';
+      toast(fullProbe
+        ? 'تست کامل MTProto + SPEED TEST شروع شد؛ پس از پایان، نتایج ثبت و لیست به‌روز می‌شود.'
+        : 'تست سریع TCP/FakeTLS شروع شد؛ پس از پایان، نتایج ثبت و لیست به‌روز می‌شود.', 'ok');
       state.pxLastPoll = 0;
       pollProxyState(true);
     } catch (e) {
@@ -3628,7 +3973,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   async function proxyExport(scope, download){
     const base = pxBaseParams();
     if (!/^https?:\/\//i.test(base.server)) { toast('آدرس پنل معتبر نیست.', 'bad'); return; }
-    const qs = new URLSearchParams({server: base.server, format: 'tg', scope: scope});
+    if (!scope) scope = ($('pxExportScope') && $('pxExportScope').value) || 'local_telegram';
+    const fmt = ($('pxExportFormat') && $('pxExportFormat').value) || 'tg';
+    const qs = new URLSearchParams({server: base.server, format: fmt, scope: scope});
     if (base.client) qs.set('client', base.client);
     if (base.network) qs.set('network', base.network);
     try {
@@ -3638,9 +3985,8 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       if (!res.ok || !data.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
       const content = String(data.content || '');
       if (!content.trim()) {
-        toast(scope === 'local_ok'
-          ? 'هنوز پراکسی سالمی در تست لوکال این پروفایل ثبت نشده است.'
-          : 'پراکسی سالمی در لیست سرور پیدا نشد.', 'warn');
+        const labels = {local_telegram:'هنوز تأیید تلگرام لوکالی ثبت نشده است.', local_ok:'هنوز پراکسی سالمی در تست لوکال این پروفایل ثبت نشده است.', local_tested:'هنوز نتیجهٔ لوکالی ثبت نشده است.'};
+        toast(labels[scope] || 'پراکسی سالمی در این محدوده پیدا نشد.', 'warn');
         return;
       }
       if (download) {
@@ -3648,7 +3994,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'proxgate-' + scope + '-proxies.txt';
+        a.download = 'proxgate-' + scope + '-' + fmt + '-proxies.txt';
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -3667,12 +4013,18 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     document.querySelectorAll('#modeSwitch button').forEach((b) => {
       b.addEventListener('click', () => switchMode(b.dataset.mode));
     });
+    document.querySelectorAll('#pxSubtabs button').forEach((b) => {
+      b.addEventListener('click', () => showPxPane(b.dataset.px));
+    });
     $('btnPxReload').addEventListener('click', () => {
       state.pxLimit = 200;
       loadProxyCatalog(true);
     });
     $('btnPxTest').addEventListener('click', startProxyTest);
     $('btnPxStop').addEventListener('click', stopProxyTest);
+    $('btnPxExportCopy').addEventListener('click', () => proxyExport(null, false));
+    $('btnPxExportDownload').addEventListener('click', () => proxyExport(null, true));
+    $('pxExportScope').addEventListener('change', () => renderPxExportInfo(state.px || {}));
     $('btnPxCopyLocal').addEventListener('click', () => proxyExport('local_ok', false));
     $('btnPxDownloadLocal').addEventListener('click', () => proxyExport('local_ok', true));
     $('btnPxCopyHealthy').addEventListener('click', () => proxyExport('healthy', false));
@@ -3737,6 +4089,33 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     });
     $('btnZip').addEventListener('click', () => { window.location.href = '/api/export-all'; });
     $('btnCopyAll').addEventListener('click', (ev) => copyAllConfigs('connected', ev.currentTarget));
+    $('btnPrevText').addEventListener('click', () => openTextModal('success', {
+      title: 'کانفیگ‌های موفق قبلی',
+      subtitle: 'ذخیره‌شده برای ' + ($('client').value.trim() || 'local') + ' • ' + (($('network').options[$('network').selectedIndex] || {}).textContent || '—'),
+      zipUrl: '/api/export-previous-all'
+    }));
+    $('btnPrevCopyAll').addEventListener('click', (ev) => copyAllConfigs('success', ev.currentTarget));
+    $('btnPrevPlain').addEventListener('click', () => { window.location.href = '/api/export?category=success&format=plain'; });
+    $('btnPrevSub').addEventListener('click', () => { window.location.href = '/api/export?category=success&format=base64'; });
+    $('btnPrevZip').addEventListener('click', () => { window.location.href = '/api/export-previous-all'; });
+    $('btnTextClose').addEventListener('click', closeTextModal);
+    $('btnTextClose2').addEventListener('click', closeTextModal);
+    $('textOverlay').addEventListener('click', (ev) => { if (ev.target === $('textOverlay')) closeTextModal(); });
+    $('btnTextCopyAll').addEventListener('click', async () => {
+      if (!textState.rawLines) { toast('لیستی برای کپی نیست.', 'warn'); return; }
+      const ok = await copyText(textState.rawLines + '\n');
+      if (ok) toast('✅ ' + faNum(textState.items.length) + ' کانفیگ کپی شد.', 'ok');
+      else toast('کپی ناموفق بود؛ لینک‌ها را از همین پنجره انتخاب و کپی کنید.', 'bad');
+    });
+    $('btnTextDownloadPlain').addEventListener('click', () => {
+      const regionQ = textState.region ? ('&region=' + encodeURIComponent(textState.region)) : '';
+      window.location.href = '/api/export?category=' + encodeURIComponent(textState.category) + '&format=plain' + regionQ;
+    });
+    $('btnTextDownloadSub').addEventListener('click', () => {
+      const regionQ = textState.region ? ('&region=' + encodeURIComponent(textState.region)) : '';
+      window.location.href = '/api/export?category=' + encodeURIComponent(textState.category) + '&format=base64' + regionQ;
+    });
+    $('btnTextZip').addEventListener('click', () => { if (textState.zipUrl) window.location.href = textState.zipUrl; });
     $('btnQrClose').addEventListener('click', closeQrModal);
     $('btnQrClose2').addEventListener('click', closeQrModal);
     $('btnQrCopy').addEventListener('click', copyQrConfig);
@@ -3821,6 +4200,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       if (ev.key === 'Escape') {
         $('quitOverlay').classList.add('hidden');
         closeQrModal();
+        closeTextModal();
       }
       if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter' && !(state.data && state.data.running)) { ev.preventDefault(); startTest(); }
     });
@@ -4167,6 +4547,39 @@ class LocalHandler(BaseHTTPRequestHandler):
                 return self._send_json(500, {"ok": False, "error": str(exc)[:200]})
             safe = "".join(ch for ch in tag if ch.isalnum() or ch in "-_.")[:48] or "config"
             return self._send_svg(svg, "proxgate-%s.svg" % safe)
+        if parsed.path == "/api/export-items":
+            qs = urllib.parse.parse_qs(parsed.query)
+            category = (qs.get("category") or ["connected"])[0]
+            region = (qs.get("region") or [None])[0]
+            with STATE.lock:
+                creds = dict(STATE.creds)
+                params = dict(STATE.params)
+            if not creds.get("server"):
+                return self._send_json(400, {"ok": False,
+                                             "error": "ابتدا تست را شروع کنید یا موفق‌های قبلی را بارگذاری کنید"})
+            try:
+                res = _local_export_items(creds, params, category, region)
+            except Exception as exc:               # noqa: BLE001
+                return self._send_json(502, {"ok": False, "error": str(exc)[:240]})
+            return self._send_json(200, res if isinstance(res, dict) else {"ok": False})
+        if parsed.path == "/api/export-previous-all":
+            with STATE.lock:
+                creds = dict(STATE.creds)
+                params = dict(STATE.params)
+            if not creds.get("server"):
+                return self._send_json(400, {"ok": False,
+                                             "error": "ابتدا تست را شروع کنید یا موفق‌های قبلی را بارگذاری کنید"})
+            buffer = io.BytesIO()
+            try:
+                with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for fmt, suffix in (("plain", ".txt"), ("base64", "-sub.txt")):
+                        res = _local_export(creds, params, "success", fmt)
+                        zf.writestr("previous-successful" + suffix,
+                                    res.get("content") or "")
+            except Exception as exc:               # noqa: BLE001
+                return self._send_json(502, {"ok": False, "error": str(exc)[:240]})
+            return self._send_download(
+                buffer.getvalue(), "proxgate-previous-successful.zip", "application/zip")
         if parsed.path == "/api/export":
             qs = urllib.parse.parse_qs(parsed.query)
             category = (qs.get("category") or ["connected"])[0]
@@ -4195,7 +4608,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             buffer = io.BytesIO()
             try:
                 with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-                    for category in CATEGORIES:
+                    for category in (*CATEGORIES, "success"):
                         for fmt, suffix in (("plain", ".txt"), ("base64", "-sub.txt")):
                             res = _local_export(creds, params, category, fmt)
                             zf.writestr(category + suffix, res.get("content") or "")

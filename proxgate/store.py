@@ -963,12 +963,36 @@ class Store:
         return len(catalog)
 
     @staticmethod
+    def _proxy_working(entry: dict) -> bool:
+        """Working = real Telegram confirmation when present, else TCP ok."""
+        tg = (entry or {}).get("telegram_ok")
+        if isinstance(tg, bool):
+            return tg
+        return bool((entry or {}).get("ok"))
+
+    @staticmethod
     def _proxy_counts(results: dict) -> dict:
         entries = [v for v in results.values() if isinstance(v, dict)]
+        speeds = []
+        for e in entries:
+            if Store._proxy_working(e):
+                for key in ("speed_ms", "rtt_ms"):
+                    value = e.get(key)
+                    try:
+                        if value is not None:
+                            speeds.append(float(value))
+                            break
+                    except (TypeError, ValueError):
+                        continue
         return {
             "tested": len(entries),
-            "ok": sum(1 for e in entries if e.get("ok")),
+            "ok": sum(1 for e in entries if Store._proxy_working(e)),
+            "tcp_ok": sum(1 for e in entries if e.get("ok")),
             "tls_ok": sum(1 for e in entries if e.get("tls_ok") is True),
+            "telegram_ok": sum(1 for e in entries if e.get("telegram_ok") is True),
+            "speed_tested": len(speeds),
+            "avg_speed_ms": round(sum(speeds) / len(speeds), 1) if speeds else None,
+            "fastest_ms": round(min(speeds), 1) if speeds else None,
         }
 
     def _latest_proxy_client_locked(self):
@@ -1066,14 +1090,31 @@ class Store:
                 except (TypeError, ValueError):
                     latency = None
                 tls_value = item.get("tls_ok")
+                tg_value = item.get("telegram_ok")
+                level = str(item.get("level") or "").strip().lower()
+                if level not in ("none", "tcp", "tls", "dc"):
+                    level = ""
+
+                def _num(key):
+                    value = item.get(key)
+                    try:
+                        return round(float(value), 1) if value is not None else None
+                    except (TypeError, ValueError):
+                        return None
+
                 entry = {
                     "id": pid,
                     "ok": bool(item.get("ok")),
                     "latency_ms": latency,
                     "tls_ok": tls_value if isinstance(tls_value, bool) else None,
-                    "tls_latency_ms": item.get("tls_latency_ms"),
+                    "tls_latency_ms": _num("tls_latency_ms"),
+                    "telegram_ok": tg_value if isinstance(tg_value, bool) else None,
+                    "rtt_ms": _num("rtt_ms"),
+                    "speed_ms": _num("speed_ms"),
+                    "level": level,
                     "error": str(item.get("error") or "")[:160],
                     "tls_error": str(item.get("tls_error") or "")[:160],
+                    "telegram_error": str(item.get("telegram_error") or "")[:160],
                     "at": now,
                     "client": client_key,
                     "network": net,
@@ -1085,7 +1126,7 @@ class Store:
                         entry[key] = item.get(key)
                 stored[pid] = entry
                 changed[pid] = entry
-                if entry["ok"]:
+                if Store._proxy_working(entry):
                     ok_count += 1
             replace_all = False
             if len(stored) > 2000:
@@ -1103,6 +1144,8 @@ class Store:
                 "profile": profile_key,
                 "tested": len(results),
                 "ok": ok_count,
+                "tls_ok": sum(1 for e in changed.values() if e.get("tls_ok") is True),
+                "telegram_ok": sum(1 for e in changed.values() if e.get("telegram_ok") is True),
                 "epoch": now_epoch,
             }
             clients[profile_key] = {
@@ -1162,7 +1205,9 @@ class Store:
                                 (key,))
                 except sqlite3.Error as exc:
                     logger.warning("proxy local results save failed: %s", exc)
-        return {"stored": len(results), "ok": ok_count, "last_run": last,
+        return {"stored": len(results), "ok": ok_count,
+                "tls_ok": last["tls_ok"], "telegram_ok": last["telegram_ok"],
+                "last_run": last,
                 "client": client_key, "network": net, "profile": profile_key}
 
 def pool_from_config_file(path: str, kind: str) -> list[dict]:

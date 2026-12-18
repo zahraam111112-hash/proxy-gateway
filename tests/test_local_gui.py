@@ -936,3 +936,70 @@ def test_resources_endpoint_and_page_controls(monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_export_items_and_previous_success_export_endpoints_and_page_controls(monkeypatch):
+    from proxgate import local_probe
+    import io as _io
+    import zipfile as _zipfile
+
+    server = local_gui.LocalServer(
+        ("127.0.0.1", 0), local_gui.LocalHandler,
+        default_server="https://example.test/proxgate", default_client="tester")
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % port
+    old_creds = dict(local_gui.STATE.creds)
+    old_params = dict(local_gui.STATE.params)
+    seen = []
+
+    def fake_api(server_url, path, **kwargs):
+        seen.append(path)
+        if path.startswith("/api/local/export-items"):
+            return {"ok": True, "count": 1, "category": "success",
+                    "items": [{"tag": "old-1", "scheme": "vless",
+                               "server": "1.2.3.4", "port": 443,
+                               "raw": "vless://u@1.2.3.4:443?security=tls#old-1",
+                               "speed_mbps": 4.5, "latency_ms": 80.0,
+                               "connected": True, "fast": True, "country": "DE"}]}
+        if "/api/local/export?" in path and "category=success" in path:
+            if "format=base64" in path:
+                return {"ok": True, "count": 1, "content": "dmxlc3M6Ly91QDEuMi4zLjQ6NDQzP3NlY3VyaXR5PXRscw=="}
+            return {"ok": True, "count": 1,
+                    "content": "vless://u@1.2.3.4:443?security=tls#old-1\n"}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(local_probe, "api_request", fake_api)
+    try:
+        with httpx.Client(base_url=base) as client:
+            page = client.get("/").text
+            for needle in ("textOverlay", "openTextModal", "btnTextCopyAll",
+                           "btnPrevText", "btnPrevCopyAll", "btnPrevPlain",
+                           "btnPrevSub", "btnPrevZip", "textList", "api/export-items"):
+                assert needle in page, needle
+            local_gui.STATE.update(creds={}, params={})
+            assert client.get("/api/export-items?category=success").status_code == 400
+            assert client.get("/api/export-previous-all").status_code == 400
+            local_gui.STATE.update(
+                creds={"server": "https://example.test/proxgate", "token": "t",
+                       "user": "admin", "password": ""},
+                params={"server": "https://example.test/proxgate", "client": "tester",
+                        "network": "wifi"})
+            res = client.get("/api/export-items?category=success")
+            assert res.status_code == 200
+            data = res.json()
+            assert data["ok"] is True and data["count"] == 1
+            assert data["items"][0]["tag"] == "old-1"
+            assert any("category=success" in p and "client=tester" in p for p in seen)
+            zres = client.get("/api/export-previous-all")
+            assert zres.status_code == 200
+            assert zres.headers["Content-Type"] == "application/zip"
+            with _zipfile.ZipFile(_io.BytesIO(zres.content)) as zf:
+                names = sorted(zf.namelist())
+                assert names == ["previous-successful-sub.txt", "previous-successful.txt"]
+                assert "security=tls#old-1" in zf.read("previous-successful.txt").decode()
+    finally:
+        local_gui.STATE.update(creds=old_creds, params=old_params)
+        server.shutdown()
+        server.server_close()

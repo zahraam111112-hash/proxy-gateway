@@ -214,3 +214,102 @@ def test_local_proxy_candidates_results_and_token_auth(proxy_panel):
         missing_header = client.post("/api/local/proxies/results", headers=token_headers,
                                      content="{}")
         assert missing_header.status_code == 403
+
+
+def test_proxy_panel_speed_metrics_filters_exports_speedtest_and_page(proxy_panel):
+    controller, base, store, _refreshed = proxy_panel
+    catalog = store.proxies()
+    by_id = {p["id"]: p for p in catalog}
+    by_id["p1"]["server_test"].update({
+        "telegram_ok": True, "rtt_ms": 50.0, "speed_ms": 200.0, "level": "dc",
+        "telegram_error": ""})
+    by_id["p2"]["server_test"].update({
+        "telegram_ok": True, "rtt_ms": 20.0, "speed_ms": 80.0, "level": "dc",
+        "telegram_error": ""})
+    by_id["p3"]["server_test"].update({
+        "telegram_ok": False, "level": "tcp", "telegram_error": "timeout@tcp"})
+    for rec in by_id.values():
+        rec["secret"] = "10" * 16
+    store.replace_proxy_catalog(by_id)
+    called = []
+    controller._proxy_speed_cb = lambda: called.append(True)
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        page = client.get("/", headers=_auth()).text
+        for needle in ("proxySubtabs", "proxySourceTable", "btnProxySpeedTest",
+                       "proxyLocalTable", "proxyExportCards", "cfgProxyFullProbe",
+                       "cfgProxyTlsProbe", "proxySourcesEditor", "proxyExportScope",
+                       "SPEED TEST"):
+            assert needle in page, needle
+
+        data = client.get("/api/proxies?sort=speed", headers=_auth()).json()
+        s = data["summary"]
+        assert s["telegram_ok"] == 2 and s["telegram_fail"] == 1
+        assert s["speed_tested"] == 2 and s["fastest_ms"] == 80.0 and s["avg_speed_ms"] == 140.0
+        assert [it["id"] for it in data["items"]][:2] == ["p2", "p1"]
+        assert data["items"][0]["server_test"]["telegram_ok"] is True
+        assert data["items"][2]["id"] == "p3"
+
+        tg = client.get("/api/proxies?status=telegram", headers=_auth()).json()
+        assert {it["id"] for it in tg["items"]} == {"p1", "p2"}
+        fail = client.get("/api/proxies?status=telegram_fail", headers=_auth()).json()
+        assert [it["id"] for it in fail["items"]] == ["p3"]
+        healthy = client.get("/api/proxies?status=healthy", headers=_auth()).json()
+        assert {it["id"] for it in healthy["items"]} == {"p1", "p2"}
+
+        tg_export = client.get("/api/proxies/export?format=tg&scope=telegram",
+                               headers=_auth()).json()
+        assert tg_export["count"] == 2
+        local_tg_empty = client.get("/api/proxies/export?format=tg&scope=local_telegram",
+                                    headers=_auth()).json()
+        assert local_tg_empty["count"] == 0
+        reachable = client.get("/api/proxies/export?format=tg&scope=reachable",
+                               headers=_auth()).json()
+        assert reachable["count"] == 2
+
+        res = client.post("/api/proxies/speedtest", headers=headers)
+        assert res.status_code == 200 and res.json()["ok"] is True
+        assert called == [True]
+
+        # The local endpoint now exposes speed/telegram proof fields and secrets
+        # needed by the standalone agent for full probes.
+        cand = client.get(
+            "/api/local/proxies/candidates?client=NewPC&network=wifi&limit=10",
+            headers={"X-Probe-Token": "tok123"}).json()
+        assert cand["candidates"] and all(c.get("secret") == "10" * 16 for c in cand["candidates"])
+
+        post_headers = {"X-Probe-Token": "tok123", "X-Requested-With": "proxgate-panel"}
+        res = client.post("/api/local/proxies/results", headers=post_headers, content=json.dumps({
+            "client": "Legion", "network": "wifi",
+            "results": [
+                {"id": "p1", "ok": True, "latency_ms": 21.0, "tls_ok": True,
+                 "telegram_ok": True, "rtt_ms": 60.0, "speed_ms": 90.0, "level": "dc"},
+                {"id": "p2", "ok": True, "latency_ms": 25.0, "tls_ok": None,
+                 "telegram_ok": True, "rtt_ms": 30.0, "speed_ms": 50.0, "level": "dc"},
+            ],
+        }))
+        assert res.status_code == 200 and res.json()["telegram_ok"] == 2
+        view = client.get("/api/local/proxies/results?client=Legion&network=wifi",
+                          headers=_auth()).json()
+        assert view["summary"]["telegram_ok"] == 2
+        assert view["summary"]["speed_tested"] == 2
+        assert view["summary"]["fastest_ms"] == 50.0
+        assert view["results"][0]["local"]["telegram_ok"] is True
+        local_tg = client.get(
+            "/api/local/proxies/export?format=tg&scope=local_telegram&client=Legion&network=wifi",
+            headers=_auth()).json()
+        assert local_tg["count"] == 2
+
+        # Proxy settings and custom sources save through the same validated config.
+        cfg = client.get("/api/config", headers=_auth()).json()["config"]
+        cfg.update({"proxy_full_probe": False, "proxy_concurrency": 64,
+                    "proxy_timeout_s": 3.0, "proxy_sources": [
+                        {"name": "custom", "url": "https://example.test/p.txt",
+                         "format": "text", "verified": False}]})
+        saved = client.post("/api/config", headers=headers, content=json.dumps(cfg))
+        assert saved.status_code == 200
+        out = saved.json()["config"]
+        assert out["proxy_full_probe"] is False and out["proxy_concurrency"] == 64
+        assert out["proxy_timeout_s"] == 3.0
+        assert out["proxy_sources"] == [{"name": "custom", "url": "https://example.test/p.txt",
+                                         "format": "text", "verified": False}]
