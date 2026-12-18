@@ -1795,11 +1795,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 }
 /* live resource monitor */
 .resource-card{margin:0 0 16px}
-.res-grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(185px,1fr)); gap:10px; margin-bottom:12px}
-.res-stat{padding:11px 12px; border:1px solid var(--line); border-radius:13px; background:rgba(8,14,22,.45)}
+.res-grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(165px,1fr)); gap:8px; margin-bottom:9px}
+.res-stat{padding:8px 10px; border:1px solid var(--line); border-radius:11px; background:rgba(8,14,22,.45)}
 .res-stat .rs-top{display:flex; justify-content:space-between; align-items:baseline; gap:8px; font-size:11.5px; color:var(--muted)}
-.res-stat .rs-top b{font-size:17px; color:var(--text); letter-spacing:-.2px; direction:ltr; font-variant-numeric:tabular-nums}
-.res-bar{height:7px; border-radius:999px; background:rgba(125,168,200,.14); overflow:hidden; margin:7px 0 5px}
+.res-stat .rs-top b{font-size:15px; color:var(--text); letter-spacing:-.2px; direction:ltr; font-variant-numeric:tabular-nums}
+.res-bar{height:6px; border-radius:999px; background:rgba(125,168,200,.14); overflow:hidden; margin:5px 0 4px}
 .res-bar i{display:block; height:100%; width:0; border-radius:999px; background:linear-gradient(90deg,var(--accent),var(--accent2)); transition:width .35s ease}
 .res-bar.cpu i{background:linear-gradient(90deg,var(--warn),#fb923c)}
 .res-bar.violet i{background:linear-gradient(90deg,var(--violet),var(--accent2))}
@@ -1820,6 +1820,17 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 .res-tip{padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:rgba(8,14,22,.35); font-size:11px; line-height:1.75; color:var(--dim)}
 .res-tip b{display:block; color:var(--muted); font-size:11px; margin-bottom:2px}
 .res-note{font-size:10.5px; color:var(--dim); line-height:1.7}
+.res-details{border:1px solid var(--line); border-radius:12px; background:rgba(8,14,22,.35); overflow:hidden}
+.res-details summary{cursor:pointer; list-style:none; display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:9px 11px; font-size:11.5px; color:var(--muted); user-select:none}
+.res-details summary::-webkit-details-marker{display:none}
+.res-details summary .res-arrow{color:var(--dim); font-size:11px; transition:transform .2s ease}
+.res-details[open] summary{border-bottom:1px solid var(--line); color:var(--text)}
+.res-details[open] summary .res-arrow{transform:rotate(180deg)}
+.res-details.warn{border-color:rgba(251,191,36,.32)}
+.res-details.bad{border-color:rgba(248,113,113,.35)}
+.res-details-body{padding:10px 11px 11px}
+.res-details-body .res-breakdown{margin-bottom:10px}
+.res-details-body .res-estimate{margin-bottom:10px}
 
 /* mode switch + telegram MTProto proxy search */
 .mode-bar{display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:0 0 16px; padding:10px 14px; border-radius:16px; border:1px solid var(--line); background:rgba(12,20,30,.78); box-shadow:var(--shadow)}
@@ -1925,15 +1936,22 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
         <div class="rs-sub" id="resSysRamSub">—</div>
       </div>
     </div>
-    <div class="res-breakdown" id="resBreakdown"></div>
-    <div class="res-estimate" id="resEstimateBox">
-      <div class="re-head"><span>برآورد بار با تنظیمات فعلی</span><span class="badge" id="resEstimateBadge">—</span></div>
-      <div class="re-summary" id="resEstimateText">—</div>
-      <ul class="re-reasons" id="resEstimateReasons"></ul>
-    </div>
-    <div class="res-guide-title">چه تنظیماتی مصرف را کم یا زیاد می‌کند؟</div>
-    <div class="res-guide" id="resGuide"></div>
-    <div class="res-note" id="resNote">گزارش هر ۱٫۵ ثانیه از خود سیستم خوانده می‌شود؛ «رم برنامه» مجموع حافظهٔ فیزیکی (RSS) برنامه و پروسه‌های فرزندش مثل sing-box و مرورگر بررسی جمینای است.</div>
+    <details class="res-details" id="resDetails">
+      <summary>
+        <span>برآورد بار با تنظیمات فعلی: <span class="badge" id="resEstimateBadge">—</span> <span class="dim" style="font-weight:400">— جزئیات، ریز مصرف و راهنمای تنظیمات</span></span>
+        <span class="res-arrow">▾</span>
+      </summary>
+      <div class="res-details-body">
+        <div class="res-breakdown" id="resBreakdown"></div>
+        <div class="res-estimate" id="resEstimateBox">
+          <div class="re-summary" id="resEstimateText">—</div>
+          <ul class="re-reasons" id="resEstimateReasons"></ul>
+        </div>
+        <div class="res-guide-title">چه تنظیماتی مصرف را کم یا زیاد می‌کند؟</div>
+        <div class="res-guide" id="resGuide"></div>
+        <div class="res-note" id="resNote">گزارش هر ۱٫۵ ثانیه از خود سیستم خوانده می‌شود؛ «رم برنامه» مجموع حافظهٔ فیزیکی (RSS) برنامه و پروسه‌های فرزندش مثل sing-box و مرورگر بررسی جمینای است.</div>
+      </div>
+    </details>
   </section>
 
   <div id="vpnMode">
@@ -2938,9 +2956,16 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     }
     const level = est.level || 'low';
     const estBox = $('resEstimateBox');
+    const estDetails = $('resDetails');
     estBox.classList.remove('warn', 'bad');
-    if (level === 'medium') estBox.classList.add('warn');
-    else if (level === 'high') estBox.classList.add('bad');
+    if (estDetails) estDetails.classList.remove('warn', 'bad');
+    if (level === 'medium') {
+      estBox.classList.add('warn');
+      if (estDetails) estDetails.classList.add('warn');
+    } else if (level === 'high') {
+      estBox.classList.add('bad');
+      if (estDetails) estDetails.classList.add('bad');
+    }
     const eb = $('resEstimateBadge');
     eb.textContent = est.label || '—';
     eb.className = 'badge ' + (level === 'low' ? 'ok' : (level === 'medium' ? 'warn' : 'bad'));

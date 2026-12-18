@@ -450,8 +450,9 @@ without a terminal or SSH tunnel:
    the main app / sing-box / Gemini headless browser / other children. It also
    estimates the load from the current form settings (limit, concurrency,
    timeout, speed sample size, goal, duration cap, proxy tab) with a low /
-   medium / high badge, reasons for the current estimate, and a guide
-   explaining which settings raise or lower RAM/CPU usage (e.g. large
+   medium / high badge and a collapsed «جزئیات، ریز مصرف و راهنمای تنظیمات»
+   dropdown containing the breakdown, reasons for the current estimate, and a
+   guide explaining which settings raise or lower RAM/CPU usage (e.g. large
    `limit` batches grow sing-box memory; concurrency 5–8 and headless Gemini
    Chromium checks are the heaviest; timeout and total run duration mostly
    extend time rather than peak).

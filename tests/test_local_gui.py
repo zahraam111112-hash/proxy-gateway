@@ -903,8 +903,16 @@ def test_resources_endpoint_and_page_controls(monkeypatch):
         with httpx.Client(base_url="http://127.0.0.1:%d" % port) as client:
             page = client.get("/").text
             for needle in ("resourceCard", "resRamText", "resCpuText", "resEstimateText",
-                           "resEstimateReasons", "resGuide", "pollResources", "renderResources"):
+                           "resEstimateReasons", "resGuide", "pollResources", "renderResources",
+                           "resDetails", '<details class="res-details" id="resDetails">'):
                 assert needle in page
+            assert '<details class="res-details" id="resDetails" open' not in page
+            # Explanations live inside the collapsed dropdown, not above it.
+            detail_pos = page.index('id="resDetails"')
+            assert page.index('id="resEstimateBadge"') > detail_pos
+            assert page.index('id="resBreakdown"') > detail_pos
+            assert page.index('id="resGuide"') > detail_pos
+            assert page.index('id="resNote"') > detail_pos
             res = client.get("/api/resources?limit=200&concurrency=8&timeout=60"
                              "&goal=fast_gemini&max_total=2000&speed_bytes=5000000")
             assert res.status_code == 200
