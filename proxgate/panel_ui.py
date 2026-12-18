@@ -1265,15 +1265,22 @@ pre.logs{font-size:12px;line-height:1.7}
     const responseProfile = (data && data.profile) || '';
     if (responseProfile) state.localClient = responseProfile;
     if (sel) {
-      sel.innerHTML = '';
-      if (!clients.length) {
-        sel.appendChild(el('option', {value:'', text:'—'}));
-      }
-      for (const c of clients) {
-        const counts = c.counts || {};
-        const prof = c.key || c.client || '';
-        const label = c.client + ' • ' + (c.network_label || networkLabel(c.network)) + ' • ' + (counts.connected || 0) + ' متصل / ' + (counts.tested || 0);
-        sel.appendChild(el('option', {value:prof, text:label}));
+      const opts = clients.length
+        ? clients.map(c => {
+            const counts = c.counts || {};
+            const prof = c.key || c.client || '';
+            return {
+              value: prof,
+              text: c.client + ' • ' + (c.network_label || networkLabel(c.network)) + ' • ' +
+                    (counts.connected || 0) + ' متصل / ' + (counts.tested || 0)
+            };
+          })
+        : [{value:'', text:'—'}];
+      const optsKey = JSON.stringify(opts);
+      if (sel.dataset.optionsKey !== optsKey) {
+        sel.innerHTML = '';
+        for (const o of opts) sel.appendChild(el('option', {value:o.value, text:o.text}));
+        sel.dataset.optionsKey = optsKey;
       }
       const wanted = state.localClient || responseProfile || '';
       sel.value = wanted;
@@ -1727,20 +1734,25 @@ pre.logs{font-size:12px;line-height:1.7}
   }
   function proxyProfileSelectOptions(sel, data, current){
     if (!sel) return;
-    sel.innerHTML = '';
-    sel.appendChild(el('option', {value:'', text:'آخرین دستگاه تست‌کننده (خودکار)'}));
+    const opts = [{value:'', text:'آخرین دستگاه تست‌کننده (خودکار)'}];
     for (const c of (data.profile_clients || [])) {
       const counts = c.counts || {};
-      sel.appendChild(el('option', {
+      opts.push({
         value: c.key,
         text: (c.client || c.key) + ' • ' + (c.network_label || c.network || '?') +
               ' (' + (counts.ok || 0) + ' تأیید / ' + (counts.tested || 0) + ' تست)'
-      }));
+      });
     }
-    if (current && !Array.from(sel.options).some(o => o.value === current)) {
-      sel.appendChild(el('option', {value:current, text:current}));
+    if (current && !opts.some(o => o.value === current)) {
+      opts.push({value:current, text:current});
     }
-    sel.value = current;
+    const optsKey = JSON.stringify(opts);
+    if (sel.dataset.optionsKey !== optsKey) {
+      sel.innerHTML = '';
+      for (const o of opts) sel.appendChild(el('option', {value:o.value, text:o.text}));
+      sel.dataset.optionsKey = optsKey;
+    }
+    sel.value = current || '';
   }
   function renderProxyExportCards(){
     const box = $('proxyExportCards');
@@ -1861,13 +1873,18 @@ pre.logs{font-size:12px;line-height:1.7}
     const sourceSel = $('proxySource');
     if (sourceSel) {
       const currentSource = state.proxyFilters.source || '';
-      sourceSel.innerHTML = '';
-      sourceSel.appendChild(el('option', {value:'', text:'همه منابع'}));
+      const srcOpts = [{value:'', text:'همه منابع'}];
       for (const name of Object.keys(data.by_source || {})) {
-        sourceSel.appendChild(el('option', {value:name, text:name + ' (' + data.by_source[name] + ')'}));
+        srcOpts.push({value:name, text:name + ' (' + data.by_source[name] + ')'});
       }
-      if (currentSource && !Array.from(sourceSel.options).some(o => o.value === currentSource)) {
-        sourceSel.appendChild(el('option', {value:currentSource, text:currentSource}));
+      if (currentSource && !srcOpts.some(o => o.value === currentSource)) {
+        srcOpts.push({value:currentSource, text:currentSource});
+      }
+      const srcKey = JSON.stringify(srcOpts);
+      if (sourceSel.dataset.optionsKey !== srcKey) {
+        sourceSel.innerHTML = '';
+        for (const o of srcOpts) sourceSel.appendChild(el('option', {value:o.value, text:o.text}));
+        sourceSel.dataset.optionsKey = srcKey;
       }
       sourceSel.value = currentSource;
     }
