@@ -167,7 +167,7 @@ body{font-family:"Vazirmatn","Segoe UI",Tahoma,Arial,sans-serif;font-size:14.5px
 ::selection{background:rgba(45,212,191,.32);color:#fff}
 button,select,input{font-family:inherit}
 button{min-height:36px;font-size:13px;line-height:1.4}
-button.small{min-height:30px;padding:6px 10px;font-size:12px}
+button.small{min-height:32px;padding:6px 10px;font-size:12px}
 button:active{transform:none}
 button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent2);outline-offset:2px}
 button:disabled{opacity:.55;cursor:not-allowed}
@@ -246,6 +246,7 @@ pre.logs{font-size:12px;line-height:1.7}
   table{font-size:12px}
   th,td{padding:7px 8px}
   .badge{font-size:10.5px;padding:2px 6px}
+  button.small{min-height:36px}
   .mono{font-size:11px}
   .scroll-hint{display:flex}
   .tablewrap table tbody td:first-child,.tablewrap table thead th:first-child{position:sticky;right:0;z-index:1;background:var(--card);box-shadow:-7px 0 9px -8px rgba(0,0,0,.7)}
@@ -1431,6 +1432,10 @@ pre.logs{font-size:12px;line-height:1.7}
     for (const t of ['overview','pool','config','history','local','logs']) {
       document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
     }
+    const activeTab = document.querySelector('#tabs button[data-tab="' + name + '"]');
+    if (activeTab && activeTab.scrollIntoView) {
+      try { activeTab.scrollIntoView({block:'nearest', inline:'center', behavior:'smooth'}); } catch (e) {}
+    }
     if (name === 'config' && !state.loadingConfig) loadConfig();
     if (name === 'logs') loadLogs();
     if (name === 'pool') refreshStatus();
@@ -2059,6 +2064,10 @@ pre.logs{font-size:12px;line-height:1.7}
     for (const t of ['overview', 'catalog', 'local', 'settings']) {
       const node = document.getElementById('proxy-pane-' + t);
       if (node) node.classList.toggle('hidden', t !== name);
+    }
+    const activePaneTab = document.querySelector('#proxySubtabs button[data-ptab="' + name + '"]');
+    if (activePaneTab && activePaneTab.scrollIntoView) {
+      try { activePaneTab.scrollIntoView({block:'nearest', inline:'center', behavior:'smooth'}); } catch (e) {}
     }
     if (name === 'settings') loadProxyConfig();
     if (name === 'local') {
