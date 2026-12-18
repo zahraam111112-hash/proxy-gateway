@@ -267,10 +267,11 @@ without re-fetching feeds.
 ### Sources wired by default
 
 Curated from active, auto-updated public GitHub feeds (research checked
-2026-12-17; counts move as the feeds update — a live aggregation of these five
-feeds produced about **2,094 unique MTProto links** in 0.6 s, ~1,390 marked
-source-verified, with secret types roughly 990 FakeTLS / 679 plain / 425
-secure):
+2026-12-17; counts move as the feeds update — a live full-probe run of these
+five feeds on 2026-12-18 produced **2,831 unique MTProto links**, of which
+2,772 passed TCP, **2,353 were confirmed end-to-end by Telegram** (`resPQ`
+nonce echo), with average SPEED TEST 716.8 ms and fastest 154.4 ms in 26.4 s
+at concurrency 128):
 
 | source | URL | format | verified flag / notes |
 |---|---|---|---|
