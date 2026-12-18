@@ -4,9 +4,13 @@ PAGE = r"""<!doctype html>
 <html lang="fa" dir="rtl">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
 <title>پنل مدیریت Proxy Gateway</title>
+<link rel="icon" href="assets/favicon.ico">
+<link rel="preload" href="assets/fonts/Vazirmatn-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <style>
+@font-face{font-family:"Vazirmatn";src:url("assets/fonts/Vazirmatn-Variable.woff2") format("woff2");font-weight:100 900;font-style:normal;font-display:swap}
 :root{
   --bg:#0b1016; --bg2:#111923; --card:#151e2b; --card2:#1a2535; --line:#243246;
   --text:#e7eef7; --muted:#8ea3ba; --accent:#2dd4bf; --accent2:#38bdf8;
@@ -156,16 +160,124 @@ select:focus{border-color:var(--accent)}
 .text-card{width:100%; max-width:860px; max-height:90vh; display:flex; flex-direction:column}
 .text-card .panel{margin-top:0; display:flex; flex-direction:column; min-height:0}
 .modal-overlay{position:fixed; inset:0; z-index:90; display:grid; place-items:center; padding:18px; background:rgba(4,8,13,.72); backdrop-filter:blur(3px)}
+
+/* --- UI polish: bundled Vazirmatn font, readability, focus, responsive --- */
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+body{font-family:"Vazirmatn","Segoe UI",Tahoma,Arial,sans-serif;font-size:14.5px;line-height:1.65;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+::selection{background:rgba(45,212,191,.32);color:#fff}
+button,select,input{font-family:inherit}
+button{min-height:36px;font-size:13px;line-height:1.4}
+button.small{min-height:30px;padding:6px 10px;font-size:12px}
+button:active{transform:none}
+button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--accent2);outline-offset:2px}
+button:disabled{opacity:.55;cursor:not-allowed}
+.brand h1{font-size:18px;line-height:1.4}
+.brand small{font-size:12.5px;line-height:1.6;display:block}
+.logo{background:linear-gradient(135deg,rgba(45,212,191,.2),rgba(56,189,248,.14));padding:0;overflow:hidden;flex:0 0 auto}
+.logo img{width:100%;height:100%;object-fit:cover;display:block}
+.pill{font-size:12.5px;padding:5px 11px;min-height:28px}
+.mode-switch button{font-size:13px}
+.mode-short{display:none}
+nav.tabs{scrollbar-width:none}
+nav.tabs button{min-height:36px;font-size:13px}
+.card,.panel{backdrop-filter:blur(2px)}
+.card h3{font-size:12.5px;letter-spacing:normal;line-height:1.6}
+.card .big{font-size:25px}
+.card .sub{font-size:12.5px;line-height:1.65}
+.panel h2{font-size:15.5px;line-height:1.5}
+table{font-size:13px}
+th{font-size:12px}
+th,td{padding:9px 10px}
+.badge{font-size:11.5px;padding:3px 8px;line-height:1.55}
+.mono{font-size:12px}
+.muted{color:#9db2c9}
+label.field{font-size:12.5px;line-height:1.5}
+input[type=text],input[type=number],select{min-height:38px;font-size:13.5px}
+input::placeholder{color:#7f94ab;opacity:1}
+input[type=number]{direction:ltr;text-align:right}
+input[type=checkbox]{accent-color:var(--accent);width:18px;height:18px;cursor:pointer}
+pre.logs{font-size:12px;line-height:1.7}
+.tablewrap{-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;scrollbar-width:thin;scrollbar-color:var(--line) transparent;border-radius:10px}
+.tablewrap::-webkit-scrollbar{height:8px}
+.tablewrap::-webkit-scrollbar-thumb{background:var(--line);border-radius:8px}
+.scroll-hint{display:none;align-items:center;justify-content:center;gap:6px;font-size:11.5px;color:var(--muted);margin-top:6px;text-align:center}
+#sourcesTable{min-width:720px}
+#sbPoolTable,#xrPoolTable{min-width:820px}
+#historyTable{min-width:780px}
+#localTable{min-width:1120px}
+#proxySourceTable{min-width:680px}
+#proxyTable{min-width:980px}
+#proxyLocalTable{min-width:900px}
+#localTable td,#proxyTable td,#proxyLocalTable td{vertical-align:top}
+#localTable td:last-child{white-space:normal;overflow-wrap:anywhere;word-break:normal;min-width:180px;max-width:300px;line-height:1.55;font-size:11.5px}
+#localTable th:nth-child(11),#localTable td:nth-child(11){min-width:150px}
+#proxyTable td:nth-child(4),#proxyLocalTable td:nth-child(3){min-width:170px}
+#proxyTable td:nth-child(6),#proxyLocalTable td:nth-child(5){min-width:150px}
+#proxySourceTable td:last-child{white-space:normal;overflow-wrap:anywhere;min-width:180px}
+.source-row{grid-template-columns:190px minmax(0,1fr) auto}
+.proxy-source-row{grid-template-columns:150px minmax(0,1fr) 120px auto auto}
+.text-card{width:min(860px,100%)}
+.text-item .ti-raw{font-size:11px}
+#toast .item{font-size:13px;line-height:1.6;border-radius:12px}
+@media(max-width:760px){
+  .wrap{padding:10px 10px 36px}
+  header.top{padding:12px;gap:10px;border-radius:16px}
+  .brand{flex:1 1 100%}
+  .brand h1{font-size:16px}
+  .brand small{font-size:11px;line-height:1.6}
+  header.top > .row{width:100%;justify-content:flex-start;gap:6px}
+  header.top > .actions{width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+  .actions button{padding:8px 4px;font-size:11.5px;line-height:1.45;min-height:40px}
+  .mode-bar{gap:8px;margin-bottom:12px}
+  .mode-switch{width:100%;padding:3px;gap:3px}
+  .mode-switch button{flex:1;min-width:0;padding:8px 4px;font-size:11.5px;min-height:40px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mode-full{display:none}.mode-short{display:inline}
+  #modeHint{font-size:11px!important;line-height:1.6}
+  nav.tabs{gap:5px;flex-wrap:nowrap;overflow-x:auto;padding-bottom:3px;margin-bottom:12px}
+  nav.tabs button{flex:0 0 auto;padding:7px 11px;font-size:12px}
+  .proxy-subtabs{flex-wrap:nowrap;overflow-x:auto}
+  .cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .card{padding:11px;border-radius:12px}
+  .card h3{font-size:11px;line-height:1.55}
+  .card .big{font-size:19px}
+  .card .sub{font-size:10.5px;line-height:1.55}
+  .panel{padding:12px;border-radius:12px}
+  .panel h2{font-size:14px}
+  table{font-size:12px}
+  th,td{padding:7px 8px}
+  .badge{font-size:10.5px;padding:2px 6px}
+  .mono{font-size:11px}
+  .scroll-hint{display:flex}
+  .tablewrap table tbody td:first-child,.tablewrap table thead th:first-child{position:sticky;right:0;z-index:1;background:var(--card);box-shadow:-7px 0 9px -8px rgba(0,0,0,.7)}
+  .tablewrap table thead th:first-child{z-index:2}
+  form.settings{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 8px}
+  label.field{font-size:11.5px;line-height:1.5}
+  input[type=text],input[type=number],select{min-height:36px;font-size:12.5px;padding:7px 8px}
+  .source-row,.proxy-source-row{grid-template-columns:1fr;gap:6px}
+  .proxy-filters{gap:6px}
+  .proxy-filters input[type=text]{min-width:100%;flex-basis:100%}
+  .proxy-filters select{flex:1 1 46%;min-width:0}
+  .chk-label{white-space:normal}
+  .row{gap:6px}
+  .text-card{max-height:94vh}
+  .modal-overlay{padding:8px}
+  .kv{grid-template-columns:1fr;gap:2px}
+  .kv dt{margin-top:6px}
+  .kv dd{margin-bottom:2px}
+  .text-item .ti-raw{font-size:10.5px}
+  .text-item{gap:7px;padding:7px}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 </style>
 </head>
 <body>
 <div class="wrap">
   <header class="top">
     <div class="brand">
-      <div class="logo">PG</div>
+      <div class="logo"><img src="assets/logo.png" alt="Proxy Gateway" width="42" height="42"></div>
       <div>
         <h1>پنل مدیریت Proxy Gateway</h1>
-        <small>استخر کانفیگ‌های تست‌شده • sing-box + Xray • fail-closed</small>
+        <small>استخر کانفیگ‌های تست‌شده • <bdi dir="ltr">sing-box + Xray</bdi> • <bdi dir="ltr">fail-closed</bdi></small>
       </div>
     </div>
     <div class="row">
@@ -181,8 +293,8 @@ select:focus{border-color:var(--accent)}
 
   <div class="mode-bar">
     <div class="mode-switch" id="modeSwitch">
-      <button data-mode="vpn" class="active">🔐 جستجوی VPN / کانفیگ‌ها</button>
-      <button data-mode="proxy">✈️ جستجوی پراکسی تلگرام</button>
+      <button data-mode="vpn" class="active" title="جستجوی VPN / کانفیگ‌ها"><span class="mode-full">🔐 جستجوی VPN / کانفیگ‌ها</span><span class="mode-short">🔐 VPN / کانفیگ‌ها</span></button>
+      <button data-mode="proxy" title="جستجوی پراکسی تلگرام"><span class="mode-full">✈️ جستجوی پراکسی تلگرام</span><span class="mode-short">✈️ پراکسی تلگرام</span></button>
     </div>
     <span id="modeHint" class="muted" style="font-size:12px">کانفیگ‌های Xray/V2Ray • استخر و تست لوکال</span>
   </div>
@@ -347,7 +459,7 @@ select:focus{border-color:var(--accent)}
         <div class="row">
           <button id="btnProxyRefresh" class="primary">⟳ رفرش لیست و تست کامل</button>
           <button id="btnProxySpeedTest">⚡ SPEED TEST (تأیید تلگرام)</button>
-          <select id="proxyExportScope" title="محدودهٔ خروجی">
+          <select id="proxyExportScope" title="محدودهٔ خروجی" aria-label="محدودهٔ خروجی پراکسی">
             <option value="healthy">سالم (تأیید تلگرام)</option>
             <option value="telegram">تأیید تلگرام سرور</option>
             <option value="local_telegram">تأیید تلگرام لوکال</option>
@@ -356,7 +468,7 @@ select:focus{border-color:var(--accent)}
             <option value="verified">تأییدشدهٔ منبع</option>
             <option value="all">همه</option>
           </select>
-          <select id="proxyExportFormat" title="فرمت خروجی">
+          <select id="proxyExportFormat" title="فرمت خروجی" aria-label="فرمت خروجی پراکسی">
             <option value="tg">tg://proxy</option>
             <option value="tme">t.me/proxy</option>
           </select>
@@ -392,8 +504,8 @@ select:focus{border-color:var(--accent)}
 
       <div id="proxy-pane-catalog" class="proxy-pane hidden">
         <div class="proxy-filters" style="margin-top:2px">
-          <input type="text" id="proxySearch" placeholder="جستجو: سرور، پورت، کشور، منبع، SNI…">
-          <select id="proxyStatus">
+          <input type="text" id="proxySearch" placeholder="جستجو: سرور، پورت، کشور، منبع، SNI…" aria-label="جستجو در لیست پراکسی‌ها">
+          <select id="proxyStatus" aria-label="فیلتر وضعیت پراکسی">
             <option value="all">همه وضعیت‌ها</option>
             <option value="telegram">تأیید تلگرام</option>
             <option value="telegram_fail">ناموفق در تأیید تلگرام</option>
@@ -408,15 +520,15 @@ select:focus{border-color:var(--accent)}
             <option value="local_untested">تست‌نشده لوکال</option>
             <option value="unreachable">TCP ناموفق</option>
           </select>
-          <select id="proxyKind"><option value="">همه پروتکل‌ها</option><option value="mtproto">MTProto</option></select>
-          <select id="proxyType">
+          <select id="proxyKind" aria-label="فیلتر پروتکل"><option value="">همه پروتکل‌ها</option><option value="mtproto">MTProto</option></select>
+          <select id="proxyType" aria-label="فیلتر نوع secret">
             <option value="">همه انواع</option>
             <option value="fake_tls">FakeTLS (ee)</option>
             <option value="secure">Secure (dd)</option>
             <option value="plain">ساده (Plain)</option>
           </select>
-          <select id="proxySource"><option value="">همه منابع</option></select>
-          <select id="proxySort">
+          <select id="proxySource" aria-label="فیلتر منبع پراکسی"><option value="">همه منابع</option></select>
+          <select id="proxySort" aria-label="مرتب‌سازی پراکسی‌ها">
             <option value="speed">⚡ سریع‌ترین اتصال (SPEED TEST)</option>
             <option value="latency">کمترین تاخیر TCP سرور</option>
             <option value="local_speed">⚡ سریع‌ترین اتصال لوکال</option>
@@ -427,8 +539,8 @@ select:focus{border-color:var(--accent)}
             <option value="port">پورت</option>
             <option value="recent">جدیدترین</option>
           </select>
-          <select id="proxyLocalProfile"><option value="">آخرین دستگاه تست‌کننده (خودکار)</option></select>
-          <label class="chk-label"><input type="checkbox" id="proxyVerified"> فقط تأییدشده</label>
+          <select id="proxyLocalProfile" aria-label="پروفایل تست لوکال"><option value="">آخرین دستگاه تست‌کننده (خودکار)</option></select>
+          <label class="chk-label"><input type="checkbox" id="proxyVerified" aria-label="فقط تأییدشده"> فقط تأییدشده</label>
         </div>
         <div class="tablewrap" style="margin-top:10px"><table id="proxyTable"></table></div>
         <div class="row" style="margin-top:8px">
@@ -449,8 +561,8 @@ select:focus{border-color:var(--accent)}
         </div>
         <div class="grid cards" id="proxyLocalCards"></div>
         <div class="row" style="margin:10px 0">
-          <input type="text" id="proxyLocalSearch" placeholder="جستجو در نتایج تست لوکال: سرور، کشور، شناسه…" style="flex:1;min-width:210px">
-          <select id="proxyLocalFilter">
+          <input type="text" id="proxyLocalSearch" placeholder="جستجو در نتایج تست لوکال: سرور، کشور، شناسه…" style="flex:1;min-width:210px" aria-label="جستجو در نتایج تست لوکال پراکسی">
+          <select id="proxyLocalFilter" aria-label="فیلتر نتایج لوکال">
             <option value="all">همه نتایج لوکال</option>
             <option value="working">تأیید تلگرام / سالم</option>
             <option value="failed">ناموفق</option>
@@ -551,14 +663,14 @@ select:focus{border-color:var(--accent)}
     </div>
   </div>
 </div>
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite" aria-atomic="false"></div>
 
 <script>
 (function(){
   'use strict';
   const $ = (id) => document.getElementById(id);
   const BASE = location.pathname.replace(/\/+$/, '');
-  const state = {status:null, config:null, tab:'overview', fetchedAt:0, nextIn:null, loadingConfig:false, localResults:{}, localData:null, localClient:'', mode:'vpn', vpnTab:'overview', proxy:null, proxyFilters:{q:'',status:'all',kind:'',type:'',source:'',sort:'speed',verified:false,profile:''}, proxyLimit:200, proxyPollTimer:null, proxyPane:'overview', proxyLocalFilter:'all', proxyLocalSearch:''};
+  const state = {status:null, config:null, tab:'overview', fetchedAt:0, nextIn:null, loadingConfig:false, localResults:{}, localData:null, localClient:'', mode:'vpn', vpnTab:'overview', proxy:null, proxyFilters:{q:'',status:'all',kind:'',type:'',source:'',sort:'speed',verified:false,profile:''}, proxyLimit:50, proxyPollTimer:null, proxyPane:'overview', proxyLocalFilter:'all', proxyLocalSearch:''};
   const esc = (v) => String(v === null || v === undefined ? '' : v);
 
   function el(tag, attrs, children){
@@ -951,9 +1063,9 @@ select:focus{border-color:var(--accent)}
     if (!Array.isArray(c.sources)) c.sources = [];
     $('cfgSourcesCount').textContent = c.sources.length + ' منبع';
     c.sources.forEach((src, idx) => {
-      const nameInput = el('input', {type:'text', placeholder:'نام منبع', value: esc(src.name || '')});
+      const nameInput = el('input', {type:'text', placeholder:'نام منبع', value: esc(src.name || ''), 'aria-label':'نام منبع سابسکریپشن'});
       nameInput.addEventListener('input', () => { c.sources[idx].name = nameInput.value; });
-      const urlInput = el('input', {type:'text', dir:'ltr', placeholder:'https://...', value: esc(src.url || '')});
+      const urlInput = el('input', {type:'text', dir:'ltr', placeholder:'https://...', value: esc(src.url || ''), 'aria-label':'آدرس منبع سابسکریپشن'});
       urlInput.addEventListener('input', () => { c.sources[idx].url = urlInput.value; });
       const remove = el('button', {cls:'small danger', text:'حذف', onclick: () => {
         c.sources.splice(idx, 1); renderSourcesEditor();
@@ -1066,10 +1178,15 @@ select:focus{border-color:var(--accent)}
 
   let textModal = {items:[], category:'connected', region:'', title:''};
 
+  let textModalReturnFocus = null;
   function closeTextModal(){
     $('textOverlay').classList.add('hidden');
     textModal = {items:[], category:'connected', region:'', title:''};
     $('textList').innerHTML = '';
+    if (textModalReturnFocus && textModalReturnFocus.focus) {
+      try { textModalReturnFocus.focus(); } catch (e) {}
+    }
+    textModalReturnFocus = null;
   }
 
   function renderTextModal(data){
@@ -1121,7 +1238,9 @@ select:focus{border-color:var(--accent)}
     $('btnTextCopyAll').disabled = true;
     $('btnTextDownloadPlain').disabled = true;
     $('btnTextDownloadSub').disabled = true;
+    textModalReturnFocus = document.activeElement;
     $('textOverlay').classList.remove('hidden');
+    setTimeout(() => { try { $('btnTextClose').focus(); } catch (e) {} }, 0);
     const regionQ = textModal.region ? ('&region=' + encodeURIComponent(textModal.region)) : '';
     try {
       const data = await api('/api/local/export-items?category=' + encodeURIComponent(textModal.category) + regionQ + localClientQuery());
@@ -1308,7 +1427,7 @@ select:focus{border-color:var(--accent)}
       const pt = document.getElementById('tab-proxy');
       if (pt) pt.classList.add('hidden');
     }
-    document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+    document.querySelectorAll('#tabs button').forEach(b => { b.classList.toggle('active', b.dataset.tab === name); b.setAttribute('aria-current', b.dataset.tab === name ? 'page' : 'false'); });
     for (const t of ['overview','pool','config','history','local','logs']) {
       document.getElementById('tab-' + t).classList.toggle('hidden', t !== name);
     }
@@ -1884,9 +2003,9 @@ select:focus{border-color:var(--accent)}
     $('proxyCfgSourcesCount').textContent = c.proxy_sources.length + ' منبع';
     c.proxy_sources.forEach((src, idx) => {
       if (!src || typeof src !== 'object') { c.proxy_sources[idx] = {name:'', url:'', format:'text', verified:false}; src = c.proxy_sources[idx]; }
-      const nameInput = el('input', {type:'text', placeholder:'نام منبع', value: src.name || ''});
+      const nameInput = el('input', {type:'text', placeholder:'نام منبع', value: src.name || '', 'aria-label':'نام منبع پراکسی'});
       nameInput.addEventListener('input', () => { src.name = nameInput.value; });
-      const urlInput = el('input', {type:'text', dir:'ltr', placeholder:'https://raw.githubusercontent.com/...', value: src.url || ''});
+      const urlInput = el('input', {type:'text', dir:'ltr', placeholder:'https://raw.githubusercontent.com/...', value: src.url || '', 'aria-label':'آدرس منبع پراکسی'});
       urlInput.addEventListener('input', () => { src.url = urlInput.value; });
       const fmtSel = el('select', {}, [
         el('option', {value:'text', text:'text'}),
@@ -1936,7 +2055,7 @@ select:focus{border-color:var(--accent)}
   }
   function showProxyPane(name){
     state.proxyPane = name;
-    document.querySelectorAll('#proxySubtabs button').forEach(b => b.classList.toggle('active', b.dataset.ptab === name));
+    document.querySelectorAll('#proxySubtabs button').forEach(b => { b.classList.toggle('active', b.dataset.ptab === name); b.setAttribute('aria-current', b.dataset.ptab === name ? 'page' : 'false'); });
     for (const t of ['overview', 'catalog', 'local', 'settings']) {
       const node = document.getElementById('proxy-pane-' + t);
       if (node) node.classList.toggle('hidden', t !== name);
@@ -1978,7 +2097,7 @@ select:focus{border-color:var(--accent)}
   function switchMode(mode){
     state.mode = mode;
     document.body.classList.toggle('proxy-mode', mode === 'proxy');
-    document.querySelectorAll('#modeSwitch button').forEach(b => b.classList.toggle('active', b.dataset.mode === mode));
+    document.querySelectorAll('#modeSwitch button').forEach(b => { b.classList.toggle('active', b.dataset.mode === mode); b.setAttribute('aria-pressed', b.dataset.mode === mode ? 'true' : 'false'); });
     const hint = $('modeHint');
     if (hint) hint.textContent = mode === 'proxy'
       ? 'جستجوی پراکسی‌های MTProto تلگرام • تأیید واقعی تلگرام + SPEED TEST • خروجی tg://'
@@ -2043,7 +2162,7 @@ select:focus{border-color:var(--accent)}
     });
     const setFilterAndLoad = (key, value) => {
       state.proxyFilters[key] = value;
-      state.proxyLimit = 200;
+      state.proxyLimit = 50;
       loadProxies(false);
     };
     $('proxySearch').addEventListener('input', (ev) => {
@@ -2065,14 +2184,14 @@ select:focus{border-color:var(--accent)}
           if (other && other !== ev.target) other.value = val;
         }
         state.proxyFilters.profile = val;
-        state.proxyLimit = 200;
+        state.proxyLimit = 50;
         loadProxies(false);
         loadProxyLocalResults(false);
       });
     }
     $('proxyVerified').addEventListener('change', (ev) => setFilterAndLoad('verified', !!ev.target.checked));
     $('btnProxyMore').addEventListener('click', () => {
-      state.proxyLimit += 200;
+      state.proxyLimit += 50;
       loadProxies(false);
     });
     $('btnProxyLocalReload').addEventListener('click', () => {
@@ -2109,6 +2228,23 @@ select:focus{border-color:var(--accent)}
     });
   }
 
+  function installUiHints(){
+    document.querySelectorAll('.tablewrap').forEach(w => {
+      if (w.nextElementSibling && w.nextElementSibling.classList && w.nextElementSibling.classList.contains('scroll-hint')) return;
+      const hint = el('div', {cls:'scroll-hint', text:'↔ برای دیدن ستون‌های بیشتر، جدول را افقی بکشید'});
+      w.insertAdjacentElement('afterend', hint);
+    });
+    document.querySelectorAll('button:not([type])').forEach(b => b.setAttribute('type', 'button'));
+    const tabs = $('tabs');
+    if (tabs) tabs.setAttribute('aria-label', 'بخش‌های پنل');
+  }
+  installUiHints();
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && $('textOverlay') && !$('textOverlay').classList.contains('hidden')) {
+      ev.preventDefault();
+      closeTextModal();
+    }
+  });
   let statusTimer = null;
   let logTimer = null;
   function startPolling(){

@@ -893,3 +893,37 @@ def test_local_success_raw_survives_source_change_and_retest_prunes_dead(panel_e
         bad_before = client.get("/api/local/retest_candidates?client=retest-user"
                                 "&network=wifi&before=abc", headers=_auth())
         assert bad_before.status_code == 400
+
+
+def test_management_panel_uses_bundled_font_logo_and_public_panel_assets(panel_env):
+    """The admin panel itself should use Vazirmatn and the shared branding."""
+    _, base, *_ = panel_env
+    with httpx.Client(base_url=base) as client:
+        page = client.get("/", headers=_auth())
+        assert page.status_code == 200
+        text = page.text
+        assert '@font-face' in text and 'Vazirmatn-Variable.woff2' in text
+        assert 'assets/fonts/Vazirmatn-Variable.woff2' in text
+        assert 'src="assets/logo.png"' in text
+        assert 'href="assets/favicon.ico"' in text
+        assert 'scroll-hint' in text
+        assert 'aria-live="polite"' in text
+        # Fonts/logo/favicon are public whitelisted assets (needed for
+        # preload/favicon even before/without credentials and for caching).
+        for path, ctype in (
+            ("/assets/fonts/Vazirmatn-Variable.woff2", "font/woff2"),
+            ("/assets/logo.png", "image/png"),
+            ("/assets/favicon.ico", "image/x-icon"),
+        ):
+            res = client.get(path)
+            assert res.status_code == 200, path
+            assert res.headers["Content-Type"] == ctype
+            head = client.head(path)
+            assert head.status_code == 200
+            assert head.content == b""
+            assert int(head.headers["Content-Length"]) == len(res.content)
+        font = client.get("/assets/fonts/Vazirmatn-Variable.woff2")
+        assert font.content[:4] == b"wOF2" and len(font.content) > 50000
+        assert "immutable" in font.headers.get("Cache-Control", "")
+        assert client.get("/assets/not-allowed.txt").status_code == 404
+        assert client.get("/assets/%2e%2e/panel.py").status_code == 404

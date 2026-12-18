@@ -2043,6 +2043,14 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):                              # noqa: N802
         parsed = urlsplit(self.path)
+        if parsed.path.startswith("/assets/"):
+            rel = parsed.path[len("/assets/"):]
+            if rel in _PUBLIC_ASSETS:
+                path = public_asset_path(rel)
+                if path:
+                    _, ctype, cache = _PUBLIC_ASSETS[rel]
+                    return self._send_asset(path, ctype, cache)
+            return self._send_json(404, {"ok": False, "error": "asset not found"})
         if parsed.path.startswith("/local-client"):
             return self._handle_public_local_client(parsed)
         if parsed.path.startswith("/api/local/"):
