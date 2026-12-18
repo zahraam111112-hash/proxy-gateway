@@ -34,7 +34,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import local_probe
+from . import local_probe, resources
 
 try:
     import qrcode
@@ -704,6 +704,7 @@ class State:
 STATE = State()
 STOP_EVENT = threading.Event()
 GEMINI_LOCK = threading.Lock()
+RESOURCE_MONITOR = resources.ResourceMonitor()
 
 # Telegram MTProto proxy mode (independent of the VPN/sing-box test runner).
 PROXY_LOCK = threading.RLock()
@@ -1792,6 +1793,34 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   .brand p{font-size:11px}
   .card-head .hint{width:100%; margin-inline-start:0}
 }
+/* live resource monitor */
+.resource-card{margin:0 0 16px}
+.res-grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(185px,1fr)); gap:10px; margin-bottom:12px}
+.res-stat{padding:11px 12px; border:1px solid var(--line); border-radius:13px; background:rgba(8,14,22,.45)}
+.res-stat .rs-top{display:flex; justify-content:space-between; align-items:baseline; gap:8px; font-size:11.5px; color:var(--muted)}
+.res-stat .rs-top b{font-size:17px; color:var(--text); letter-spacing:-.2px; direction:ltr; font-variant-numeric:tabular-nums}
+.res-bar{height:7px; border-radius:999px; background:rgba(125,168,200,.14); overflow:hidden; margin:7px 0 5px}
+.res-bar i{display:block; height:100%; width:0; border-radius:999px; background:linear-gradient(90deg,var(--accent),var(--accent2)); transition:width .35s ease}
+.res-bar.cpu i{background:linear-gradient(90deg,var(--warn),#fb923c)}
+.res-bar.violet i{background:linear-gradient(90deg,var(--violet),var(--accent2))}
+.res-stat .rs-sub{font-size:10.5px; color:var(--dim); line-height:1.6; min-height:15px}
+.res-breakdown{display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:8px; margin-bottom:12px}
+.res-part{display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:7px 10px; border:1px solid var(--line); border-radius:10px; background:rgba(8,14,22,.3); font-size:11px; color:var(--muted)}
+.res-part b{color:var(--text); font-size:11.5px}
+.res-part.off{opacity:.48}
+.res-part .rp-vals{display:flex; align-items:center; gap:8px; color:var(--dim); font-family:var(--mono); direction:ltr; font-size:10.5px}
+.res-estimate{padding:11px 12px; border:1px solid rgba(45,212,191,.22); border-radius:12px; background:rgba(45,212,191,.055); margin-bottom:11px}
+.res-estimate.warn{border-color:rgba(251,191,36,.32); background:rgba(251,191,36,.055)}
+.res-estimate.bad{border-color:rgba(248,113,113,.35); background:rgba(248,113,113,.06)}
+.re-head{display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; font-size:12px}
+.re-summary{font-size:11.5px; color:var(--muted); line-height:1.8; margin-top:5px}
+.re-reasons{margin:6px 0 0; padding-inline-start:18px; font-size:11px; color:var(--dim); line-height:1.85}
+.res-guide-title{font-size:11.5px; font-weight:700; color:var(--muted); margin:0 0 6px}
+.res-guide{display:grid; grid-template-columns:repeat(auto-fit,minmax(235px,1fr)); gap:8px; margin-bottom:8px}
+.res-tip{padding:8px 10px; border:1px solid var(--line); border-radius:10px; background:rgba(8,14,22,.35); font-size:11px; line-height:1.75; color:var(--dim)}
+.res-tip b{display:block; color:var(--muted); font-size:11px; margin-bottom:2px}
+.res-note{font-size:10.5px; color:var(--dim); line-height:1.7}
+
 /* mode switch + telegram MTProto proxy search */
 .mode-bar{display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:0 0 16px; padding:10px 14px; border-radius:16px; border:1px solid var(--line); background:rgba(12,20,30,.78); box-shadow:var(--shadow)}
 .mode-switch{display:flex; gap:4px; padding:4px; border-radius:999px; background:rgba(8,14,22,.78); border:1px solid var(--line)}
@@ -1867,6 +1896,45 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     </div>
     <span class="mode-hint" id="modeHint">کانفیگ‌های Xray/V2Ray • تست واقعی از این شبکه</span>
   </div>
+
+  <section class="card resource-card" id="resourceCard" aria-live="polite">
+    <div class="card-head">
+      <div class="ico" id="icoRes"></div>
+      <h2>مصرف لحظه‌ای منابع سیستم <span class="badge muted" id="resLiveBadge">RAM / CPU</span></h2>
+      <span class="hint" id="resUpdated">در حال اندازه‌گیری…</span>
+    </div>
+    <div class="res-grid">
+      <div class="res-stat">
+        <div class="rs-top"><span>رم برنامه</span><b id="resRamText">—</b></div>
+        <div class="res-bar"><i id="resRamBar"></i></div>
+        <div class="rs-sub" id="resRamSub">مجموع برنامه و پروسه‌های فرزند</div>
+      </div>
+      <div class="res-stat">
+        <div class="rs-top"><span>CPU برنامه</span><b id="resCpuText">—</b></div>
+        <div class="res-bar cpu"><i id="resCpuBar"></i></div>
+        <div class="rs-sub" id="resCpuSub">سهم از کل ظرفیت CPU سیستم</div>
+      </div>
+      <div class="res-stat">
+        <div class="rs-top"><span>CPU کل سیستم</span><b id="resSysCpuText">—</b></div>
+        <div class="res-bar"><i id="resSysCpuBar"></i></div>
+        <div class="rs-sub" id="resSysCpuSub">—</div>
+      </div>
+      <div class="res-stat">
+        <div class="rs-top"><span>رم کل سیستم</span><b id="resSysRamText">—</b></div>
+        <div class="res-bar violet"><i id="resSysRamBar"></i></div>
+        <div class="rs-sub" id="resSysRamSub">—</div>
+      </div>
+    </div>
+    <div class="res-breakdown" id="resBreakdown"></div>
+    <div class="res-estimate" id="resEstimateBox">
+      <div class="re-head"><span>برآورد بار با تنظیمات فعلی</span><span class="badge" id="resEstimateBadge">—</span></div>
+      <div class="re-summary" id="resEstimateText">—</div>
+      <ul class="re-reasons" id="resEstimateReasons"></ul>
+    </div>
+    <div class="res-guide-title">چه تنظیماتی مصرف را کم یا زیاد می‌کند؟</div>
+    <div class="res-guide" id="resGuide"></div>
+    <div class="res-note" id="resNote">گزارش هر ۱٫۵ ثانیه از خود سیستم خوانده می‌شود؛ «رم برنامه» مجموع حافظهٔ فیزیکی (RSS) برنامه و پروسه‌های فرزندش مثل sing-box و مرورگر بررسی جمینای است.</div>
+  </section>
 
   <div id="vpnMode">
   <div class="layout">
@@ -2288,7 +2356,8 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     update: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg>',
     power: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>',
     copy: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
-    qr: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3M14 20h7"/></svg>'
+    qr: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v3M14 20h7"/></svg>',
+    res: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 17a9 9 0 1 1 16 0"/><path d="m12 14 4-5"/><path d="M6 17h12"/><circle cx="12" cy="14" r="1.4" fill="currentColor"/></svg>'
   };
 
   function setIcons(){
@@ -2302,6 +2371,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     $('icoUpdate').innerHTML = ICONS.update;
     $('icoQuit').innerHTML = ICONS.power;
     $('icoQr').innerHTML = ICONS.qr;
+    $('icoRes').innerHTML = ICONS.res;
     $('icoPrev').innerHTML = ICONS.results;
     $('btnLoadPrev').innerHTML = ICONS.update + ' بارگذاری مجدد لیست';
     $('btnRetestPrev').innerHTML = ICONS.run + ' تست مجدد موفق‌های قبلی';
@@ -2809,6 +2879,116 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       ]));
     }
     table.appendChild(body);
+  }
+
+  function fmtResMB(v){ if (v === null || v === undefined) return '—'; return faNum(Number(v).toFixed(1)) + ' MB'; }
+  function fmtResPct(v){ if (v === null || v === undefined) return '—'; return faNum(Number(v).toFixed(1)) + '٪'; }
+
+  function renderResources(d){
+    d = d || {};
+    const proc = d.process || {};
+    const sys = d.system || {};
+    const est = d.estimate || {};
+    const avail = !!d.available;
+    const liveBadge = $('resLiveBadge');
+    if (liveBadge) {
+      liveBadge.textContent = avail ? 'RAM / CPU' : 'در انتظار نمونه';
+      liveBadge.className = 'badge ' + (avail ? 'info' : 'warn');
+    }
+    if (avail) {
+      const rss = Number(proc.rss_mb || 0);
+      const cpu = Number(proc.cpu_percent || 0);
+      $('resRamText').textContent = fmtResMB(rss);
+      $('resRamBar').style.width = Math.min(100, Math.max(1, rss / 512 * 100)) + '%';
+      $('resRamSub').textContent = ((proc.rss_percent !== null && proc.rss_percent !== undefined)
+        ? (faNum(Number(proc.rss_percent).toFixed(2)) + '٪ از رم کل سیستم • ') : '') + 'پیک ' + fmtResMB(proc.peak_rss_mb);
+      $('resCpuText').textContent = fmtResPct(cpu);
+      $('resCpuBar').style.width = Math.min(100, Math.max(0, cpu)) + '%';
+      $('resCpuSub').textContent = 'از ' + faNum(sys.logical_cpus || 1) + ' هستهٔ منطقی • پیک ' + fmtResPct(proc.peak_cpu_percent) + ' • فرزند: ' + faNum(proc.children || 0);
+      $('resSysCpuText').textContent = fmtResPct(sys.cpu_total_percent);
+      $('resSysCpuBar').style.width = Math.min(100, Math.max(0, Number(sys.cpu_total_percent || 0))) + '%';
+      $('resSysCpuSub').textContent = sys.logical_cpus ? (faNum(sys.logical_cpus) + ' هستهٔ منطقی') : '—';
+      $('resSysRamText').textContent = fmtResPct(sys.memory_used_percent);
+      $('resSysRamBar').style.width = Math.min(100, Math.max(0, Number(sys.memory_used_percent || 0))) + '%';
+      $('resSysRamSub').textContent = (sys.memory_used_mb !== null && sys.memory_used_mb !== undefined &&
+        sys.memory_total_mb !== null && sys.memory_total_mb !== undefined)
+        ? (faNum(Math.round(Number(sys.memory_used_mb))) + ' MB از ' + faNum(Math.round(Number(sys.memory_total_mb))) + ' MB') : '—';
+      $('resUpdated').textContent = 'لحظه‌ای • PID ' + faNum(d.pid || 0) + ' • نمونه ' + faNum(d.samples || 0);
+    } else {
+      for (const id of ['resRamText','resCpuText','resSysCpuText','resSysRamText']) $(id).textContent = '—';
+      for (const id of ['resRamBar','resCpuBar','resSysCpuBar','resSysRamBar']) $(id).style.width = '0%';
+      $('resRamSub').textContent = 'در دسترس نیست'; $('resCpuSub').textContent = 'در دسترس نیست';
+      $('resSysCpuSub').textContent = '—'; $('resSysRamSub').textContent = '—';
+      $('resUpdated').textContent = d.reason || 'در حال جمع‌آوری نمونه…';
+    }
+    const parts = Array.isArray(d.breakdown) ? d.breakdown : [];
+    const partsSig = parts.map(p => [p.key, p.count, p.rss_mb, p.cpu_percent].join(':')).join('|');
+    if (state._resPartsSig !== partsSig) {
+      state._resPartsSig = partsSig;
+      const box = $('resBreakdown');
+      box.innerHTML = '';
+      for (const part of parts) {
+        const off = !part.count;
+        const vals = off ? 'غیرفعال' : (fmtResMB(part.rss_mb) + ' • ' + fmtResPct(part.cpu_percent));
+        box.appendChild(el('div', {cls:'res-part' + (off ? ' off' : '')}, [
+          el('span', {}, [el('b', {text: part.label || part.key}), el('span', {text: ' ×' + faNum(part.count || 0)})]),
+          el('span', {cls:'rp-vals'}, [el('span', {text: vals})])
+        ]));
+      }
+    }
+    const level = est.level || 'low';
+    const estBox = $('resEstimateBox');
+    estBox.classList.remove('warn', 'bad');
+    if (level === 'medium') estBox.classList.add('warn');
+    else if (level === 'high') estBox.classList.add('bad');
+    const eb = $('resEstimateBadge');
+    eb.textContent = est.label || '—';
+    eb.className = 'badge ' + (level === 'low' ? 'ok' : (level === 'medium' ? 'warn' : 'bad'));
+    $('resEstimateText').textContent = ((est.summary || '—') + (est.cpu_hint ? (' ' + est.cpu_hint) : '')).trim();
+    const reasons = Array.isArray(est.reasons) ? est.reasons : [];
+    const reasonSig = reasons.join('|');
+    if (state._resReasonSig !== reasonSig) {
+      state._resReasonSig = reasonSig;
+      const reasonsBox = $('resEstimateReasons');
+      reasonsBox.innerHTML = '';
+      for (const r of reasons) reasonsBox.appendChild(el('li', {text: r}));
+    }
+    const guide = Array.isArray(d.guide) ? d.guide : [];
+    const guideSig = guide.map(g => g.key || g.title).join('|');
+    if (state._resGuideSig !== guideSig) {
+      state._resGuideSig = guideSig;
+      const gbox = $('resGuide');
+      gbox.innerHTML = '';
+      for (const g of guide) {
+        gbox.appendChild(el('div', {cls:'res-tip'}, [
+          el('b', {text: g.title || ''}), el('span', {text: g.text || ''})
+        ]));
+      }
+    }
+  }
+
+  let _resBusy = false;
+  async function pollResources(){
+    if (_resBusy) return;
+    _resBusy = true;
+    try {
+      const val = (id, fallback) => { const n = $(id); return (n && n.value !== undefined && n.value !== '') ? n.value : fallback; };
+      const qs = new URLSearchParams({
+        mode: state.mode || 'vpn',
+        limit: val('limit', '50'), concurrency: val('concurrency', '3'),
+        timeout: val('timeout', '6'), goal: val('goal', 'connected'),
+        goal_count: val('goal_count', '10'), max_total: val('max_total', '500'),
+        speed_bytes: val('speed_bytes', '1000000'), speed_timeout: val('speed_timeout', '12'),
+        offset: val('offset', '0'),
+        pxLimit: val('pxLimit', '100'), pxConcurrency: val('pxConcurrency', '8'),
+        pxTimeout: val('pxTimeout', '2.5')
+      });
+      const res = await fetch('/api/resources?' + qs.toString(), {cache:'no-store'});
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data && data.ok) renderResources(data);
+    } catch (e) { /* local server down */ }
+    finally { _resBusy = false; }
   }
 
   function render(){
@@ -3652,7 +3832,13 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   });
   render();
   poll();
+  pollResources();
   setInterval(poll, 700);
+  setInterval(pollResources, 1500);
+  document.addEventListener('change', (ev) => {
+    const t = ev.target;
+    if (t && t.closest && (t.closest('#vpnMode') || t.closest('#proxyMode'))) pollResources();
+  });
 })();
 </script>
 </body>
@@ -3843,6 +4029,22 @@ class LocalHandler(BaseHTTPRequestHandler):
             except Exception as exc:               # noqa: BLE001
                 return self._send_json(200, {
                     "ok": False, "error": str(exc)[:200], "panel_url": server})
+        if parsed.path == "/api/resources":
+            qs = urllib.parse.parse_qs(parsed.query)
+            settings = {
+                str(k): str(v[0] if isinstance(v, list) and v else "")
+                for k, v in qs.items()
+            }
+            with GEMINI_LOCK:
+                browser_available = bool(GEMINI_INFO.get("browser"))
+            try:
+                RESOURCE_MONITOR.ensure_started()
+                snap = RESOURCE_MONITOR.snapshot()
+                report = resources.build_report(
+                    snap, settings, browser_available=browser_available)
+            except Exception as exc:               # noqa: BLE001
+                return self._send_json(500, {"ok": False, "error": str(exc)[:200]})
+            return self._send_json(200, report)
         if parsed.path == "/api/state":
             with GEMINI_LOCK:
                 gem = dict(GEMINI_INFO)
@@ -4352,6 +4554,10 @@ def main(argv=None) -> int:
         write_instance_info(data_dir, {"pid": os.getpid(), "host": args.host,
                                        "port": port, "url": "http://%s:%d/" % (args.host, port)})
         refresh_gemini_info()
+        try:
+            RESOURCE_MONITOR.ensure_started()
+        except Exception:                      # noqa: BLE001
+            pass
         url = "http://%s:%d/" % (args.host, port)
         try:
             print("ProxGate Local Tester %s (%s: %s) -> %s" % (

@@ -864,3 +864,67 @@ def test_local_previous_endpoint_loads_saved_success_and_enables_copy(monkeypatc
         local_gui.STATE.update(creds=old_creds, params=old_params)
         server.shutdown()
         server.server_close()
+
+
+def test_resources_endpoint_and_page_controls(monkeypatch):
+    started = []
+
+    class FakeMonitor:
+        def ensure_started(self):
+            started.append(True)
+            return True
+
+        def snapshot(self):
+            return {
+                "available": True, "pid": 4242, "samples": 3, "checked_at": 1.0,
+                "process": {"rss_mb": 42.5, "peak_rss_mb": 55.0, "cpu_percent": 12.5,
+                            "peak_cpu_percent": 30.0, "children": 1,
+                            "rss_percent": 0.5},
+                "system": {"cpu_total_percent": 20.0, "memory_used_percent": 40.0,
+                           "memory_total_mb": 8192.0, "memory_used_mb": 3277.0,
+                           "memory_available_mb": 4915.0, "logical_cpus": 4},
+                "breakdown": [
+                    {"key": "main", "label": "برنامهٔ اصلی", "count": 1,
+                     "pids": [4242], "rss_mb": 30.0, "cpu_percent": 10.0},
+                    {"key": "singbox", "label": "sing-box", "count": 1,
+                     "pids": [4243], "rss_mb": 12.5, "cpu_percent": 2.5},
+                ],
+            }
+
+    monkeypatch.setattr(local_gui, "RESOURCE_MONITOR", FakeMonitor())
+    monkeypatch.setitem(local_gui.GEMINI_INFO, "browser", True)
+    server = local_gui.LocalServer(
+        ("127.0.0.1", 0), local_gui.LocalHandler,
+        default_server="https://example.test/proxgate", default_client="tester")
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with httpx.Client(base_url="http://127.0.0.1:%d" % port) as client:
+            page = client.get("/").text
+            for needle in ("resourceCard", "resRamText", "resCpuText", "resEstimateText",
+                           "resEstimateReasons", "resGuide", "pollResources", "renderResources"):
+                assert needle in page
+            res = client.get("/api/resources?limit=200&concurrency=8&timeout=60"
+                             "&goal=fast_gemini&max_total=2000&speed_bytes=5000000")
+            assert res.status_code == 200
+            data = res.json()
+            assert data["ok"] is True and data["available"] is True
+            assert data["process"]["rss_mb"] == 42.5
+            assert data["estimate"]["level"] == "high"
+            assert data["estimate"]["label"] == "زیاد"
+            assert any("limit" in r or "۲۰۰" in r or "200" in r
+                       for r in data["estimate"]["reasons"])
+            assert len(data["guide"]) >= 6
+            lightweight = client.get("/api/resources?limit=20&concurrency=1&timeout=5"
+                                     "&goal=connected&max_total=100&speed_bytes=500000")
+            assert lightweight.json()["estimate"]["level"] == "low"
+            proxy = client.get("/api/resources?mode=proxy&pxLimit=100&pxConcurrency=8")
+            assert proxy.json()["estimate"]["mode"] == "proxy"
+            assert proxy.json()["estimate"]["level"] == "low"
+            assert started
+            blocked = client.get("/api/resources", headers={"Host": "evil.example"})
+            assert blocked.status_code == 403
+    finally:
+        server.shutdown()
+        server.server_close()

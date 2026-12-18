@@ -443,6 +443,18 @@ without a terminal or SSH tunnel:
    the goal's required speed threshold it aborts with a clear message, and if
    the connection drops/slows during an all-failed batch it discards that
    batch instead of posting false "dead" tags to the profile memory.
+   **Live resource monitor:** a «مصرف لحظه‌ای منابع سیستم (RAM / CPU)» card at
+   the top of the local app samples the app process tree every 1.5s via
+   `proxgate/resources.py` (psutil): the app's own RSS memory and peak, its
+   CPU share of total system capacity, system CPU/RAM, and a breakdown across
+   the main app / sing-box / Gemini headless browser / other children. It also
+   estimates the load from the current form settings (limit, concurrency,
+   timeout, speed sample size, goal, duration cap, proxy tab) with a low /
+   medium / high badge, reasons for the current estimate, and a guide
+   explaining which settings raise or lower RAM/CPU usage (e.g. large
+   `limit` batches grow sing-box memory; concurrency 5–8 and headless Gemini
+   Chromium checks are the heaviest; timeout and total run duration mostly
+   extend time rather than peak).
    **Auto-update:** on startup (and periodically every 6 hours) ProxGateLocal
    checks the public manifest at `<panel>/local-client/update.json` (HTTPS
    required; plain HTTP is accepted only for loopback development). When a
@@ -699,7 +711,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-312 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
+318 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
 Telegram proxy parsing/collection/catalog refresh/SSRF guards and local proxy mode (panel + ProxGate Local),
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,
