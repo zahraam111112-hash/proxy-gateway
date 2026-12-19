@@ -39,6 +39,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -307,17 +308,22 @@ def auth_header(user: str, password: str) -> str:
     return "Basic " + token
 
 
-def auth_headers(user: str, password: str, token: str = "") -> dict:
+def auth_headers(user: str, password: str, token: str = "",
+                 user_token: str = "") -> dict:
     if token:
-        return {"X-Probe-Token": token, "User-Agent": USER_AGENT}
-    return {"Authorization": auth_header(user, password), "User-Agent": USER_AGENT}
+        headers = {"X-Probe-Token": token, "User-Agent": USER_AGENT}
+    else:
+        headers = {"Authorization": auth_header(user, password), "User-Agent": USER_AGENT}
+    if user_token:
+        headers["X-User-Token"] = str(user_token)
+    return headers
 
 
 def api_request(server: str, path: str, *, user: str, password: str,
                 timeout: float = 30.0, method: str = "GET", body: dict | None = None,
-                token: str = ""):
+                token: str = "", user_token: str = ""):
     url = server.rstrip("/") + path
-    headers = auth_headers(user, password, token)
+    headers = auth_headers(user, password, token, user_token)
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
@@ -343,7 +349,8 @@ def api_request(server: str, path: str, *, user: str, password: str,
 
 
 def download_binary(server: str, user: str, password: str, cache_dir: str,
-                    binary_arg: str | None = None, token: str = "") -> str:
+                    binary_arg: str | None = None, token: str = "",
+                    user_token: str = "") -> str:
     if binary_arg:
         if not os.path.isfile(binary_arg):
             raise RuntimeError("binary not found: %s" % binary_arg)
@@ -369,7 +376,7 @@ def download_binary(server: str, user: str, password: str, cache_dir: str,
     path = "/api/local/binary?core=sing-box&os=%s&arch=%s" % (os_name, arch)
     url = server.rstrip("/") + path
     print("downloading sing-box (%s/%s) through the server…" % (os_name, arch), flush=True)
-    headers = auth_headers(user, password, token)
+    headers = auth_headers(user, password, token, user_token)
     req = urllib.request.Request(url, headers=headers)
     tmp = dest + ".part"
     try:
@@ -412,6 +419,38 @@ def default_data_dir() -> str:
 
 def default_gemini_profile() -> str:
     return os.path.join(default_data_dir(), "gemini-profile")
+
+
+def local_identity(data_dir: str) -> dict:
+    """Per-installation default username / device (stdlib-only, agent file)."""
+    path = os.path.join(str(data_dir), "identity.json")
+    ident = {
+        "guest_username": "user-" + secrets.token_hex(3),
+        "device_id": "dev-" + secrets.token_hex(6),
+        "device_name": (platform.node() or "device")[:64],
+        "account_username": "",
+        "account_token": "",
+        "account_server": "",
+    }
+    try:
+        with open(path, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        if isinstance(saved, dict):
+            for key in ident:
+                if isinstance(saved.get(key), str) and saved[key]:
+                    ident[key] = saved[key]
+    except (OSError, ValueError):
+        saved = None
+    if saved != ident:
+        try:
+            os.makedirs(str(data_dir), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(ident, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return ident
 
 
 def find_browser(explicit: str | None = None) -> str | None:
@@ -2179,6 +2218,39 @@ def run_probe(args, password: str) -> int:
     network = normalize_network(getattr(args, "network", None))
     client_q = urllib.parse.quote(client_name)
     network_q = urllib.parse.quote(network)
+    device_id = str(getattr(args, "device_id", "") or "").strip()[:64]
+    device_name = str(getattr(args, "device_name", "") or "").strip()[:64] or client_name
+    account_token = str(getattr(args, "account_token", "") or "").strip()
+    account_password = str(getattr(args, "account_password", "") or "")
+    if account_password and not account_token:
+        endpoint = ("/api/local/account/register" if getattr(args, "register", False)
+                    else "/api/local/account/login")
+        try:
+            acct = api_request(
+                server, endpoint, user=args.user, password=password, token=token,
+                timeout=60, method="POST",
+                body={"username": client_name, "password": account_password,
+                      "device_id": device_id, "device_name": device_name,
+                      "network": network})
+            account_token = str(acct.get("token") or "")
+            print("account %s: %s (token active)" % (
+                "registered" if endpoint.endswith("register") else "logged in",
+                acct.get("user", {}).get("username", client_name)), flush=True)
+        except Exception as exc:                   # noqa: BLE001
+            print("account login/register failed: %s" % exc, file=sys.stderr)
+            return 2
+    elif not account_token:
+        try:
+            api_request(
+                server, "/api/local/account/guest", user=args.user, password=password,
+                token=token, timeout=60, method="POST",
+                body={"username": client_name, "device_id": device_id,
+                      "device_name": device_name, "network": network})
+        except Exception as exc:                   # noqa: BLE001
+            print("guest identity failed for %r: %s\n"
+                  "pick another username with --username or log in with "
+                  "--account-password" % (client_name, exc), file=sys.stderr)
+            return 2
     print("fetching candidates from %s (network=%s) …" % (
         server, NETWORK_LABELS_FA.get(network, network)), flush=True)
     if args.tag:
@@ -2191,7 +2263,7 @@ def run_probe(args, password: str) -> int:
                 server,
                 "/api/local/candidates?limit=500&offset=%d&client=%s&network=%s&force=1" % (
                     offset, client_q, network_q),
-                user=args.user, password=password, timeout=60, token=token)
+                user=args.user, password=password, timeout=60, token=token, user_token=account_token)
             batch = page.get("candidates") or []
             if page.get("cf_ips") and not cf_ips:
                 cf_ips = page.get("cf_ips") or []
@@ -2205,14 +2277,14 @@ def run_probe(args, password: str) -> int:
         total = len(candidates)
         if candidates:
             d = api_request(server, "/api/local/candidates?limit=1&offset=0",
-                            user=args.user, password=password, timeout=60, token=token)
+                            user=args.user, password=password, timeout=60, token=token, user_token=account_token)
             test_url = d.get("test_url") or test_url
             cf_ips = d.get("cf_ips") or cf_ips
     else:
         query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s%s" % (
             args.limit, args.offset, client_q, network_q,
             "&force=1" if getattr(args, "force", False) else "")
-        data = api_request(server, query, user=args.user, password=password, timeout=60, token=token)
+        data = api_request(server, query, user=args.user, password=password, timeout=60, token=token, user_token=account_token)
         candidates = data.get("candidates") or []
         cf_ips = data.get("cf_ips") or []
         test_url = data.get("test_url") or "https://www.gstatic.com/generate_204"
@@ -2228,7 +2300,7 @@ def run_probe(args, password: str) -> int:
         len(candidates), total, test_url), flush=True)
 
     cache_dir = args.cache_dir or default_data_dir()
-    binary = download_binary(server, args.user, password, cache_dir, args.binary, token=token)
+    binary = download_binary(server, args.user, password, cache_dir, args.binary, token=token, user_token=account_token)
     print("sing-box: %s" % binary, flush=True)
 
     gemini_check = getattr(args, "gemini_check", "auto")
@@ -2309,9 +2381,10 @@ def run_probe(args, password: str) -> int:
         print("Gemini was not verified for some connected configs (browser could not render "
               "gemini.google.com/app).", flush=True)
 
-    payload = {"client": client_name, "network": network, "results": results}
+    payload = {"client": client_name, "username": client_name, "network": network,
+               "device_id": device_id, "device_name": device_name, "results": results}
     reply = api_request(server, "/api/local/results", user=args.user, password=password,
-                        timeout=60, method="POST", body=payload, token=token)
+                        timeout=60, method="POST", body=payload, token=token, user_token=account_token)
     print("reported to panel: %s" % json.dumps(reply.get("last_run", {}), ensure_ascii=False), flush=True)
 
     if not args.no_export:
@@ -2326,7 +2399,7 @@ def run_probe(args, password: str) -> int:
                     res = api_request(
                         server,
                         "/api/local/export?format=%s&category=%s&%s" % (fmt, category, profile_q),
-                        user=args.user, password=password, timeout=60, token=token)
+                        user=args.user, password=password, timeout=60, token=token, user_token=account_token)
                     content = res.get("content", "") if isinstance(res, dict) else str(res)
                     count = res.get("count", 0) if isinstance(res, dict) else 0
                     path = os.path.join(out_dir, category + suffix)
@@ -2342,7 +2415,7 @@ def run_probe(args, password: str) -> int:
         try:
             info = api_request(
                 server, "/api/local/results?%s" % profile_q,
-                user=args.user, password=password, timeout=60, token=token)
+                user=args.user, password=password, timeout=60, token=token, user_token=account_token)
             regions = ((info.get("summary") or {}).get("regions") or {}) if isinstance(info, dict) else {}
             for region, count in sorted(regions.items()):
                 if not count:
@@ -2352,7 +2425,7 @@ def run_probe(args, password: str) -> int:
                         server,
                         "/api/local/export?format=%s&category=connected&region=%s&%s" % (
                             fmt, urllib.parse.quote(region), profile_q),
-                        user=args.user, password=password, timeout=60, token=token)
+                        user=args.user, password=password, timeout=60, token=token, user_token=account_token)
                     content = res.get("content", "") if isinstance(res, dict) else str(res)
                     path = os.path.join(out_dir, "connected-%s%s" % (region, suffix))
                     with open(path, "w", encoding="utf-8") as handle:
@@ -2394,7 +2467,18 @@ def main(argv=None) -> int:
     parser.add_argument("--binary", default=None, help="use this local sing-box binary instead of downloading")
     parser.add_argument("--cache-dir", default=None, help="where the downloaded binary is cached")
     parser.add_argument("--client", default=None,
-                        help="label stored with results (default: local; hostname is not sent automatically)")
+                        help="username stored with results (legacy alias for --username; default: installation username)")
+    parser.add_argument("--username", default="",
+                        help="username (default: this installation's generated username in identity.json)")
+    parser.add_argument("--account-password", default=os.environ.get("PROXGATE_ACCOUNT_PASSWORD", ""),
+                        help="account password: enables cross-device sync (omit to run as guest)")
+    parser.add_argument("--register", action="store_true",
+                        help="with --account-password: turn this username into a registered account "
+                             "(default is login to an existing account)")
+    parser.add_argument("--device-id", default="",
+                        help="stable device id stored with this device (default from identity.json)")
+    parser.add_argument("--device-name", default="",
+                        help="display name for this device (default from identity.json)")
     parser.add_argument("--network", default=os.environ.get("PROXGATE_NETWORK", ""),
                         help="current operator/network: wifi, irancell, mci, other (or Persian names); "
                              "asked interactively if omitted")
@@ -2437,6 +2521,15 @@ def main(argv=None) -> int:
 
     if args.data_dir:
         os.environ["PROXGATE_DATA_DIR"] = os.path.abspath(os.path.expanduser(args.data_dir))
+    identity = local_identity(args.cache_dir or default_data_dir())
+    args.device_id = args.device_id or identity["device_id"]
+    args.device_name = args.device_name or identity["device_name"]
+    if not identity.get("device_name"):
+        identity["device_name"] = args.device_name
+    if args.username:
+        args.client = args.username.strip()
+    elif not args.client:
+        args.client = identity["guest_username"]
 
     if args.gemini_login:
         return gemini_login(args)

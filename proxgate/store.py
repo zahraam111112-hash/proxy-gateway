@@ -26,6 +26,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
+from . import accounts
 from . import geo
 from . import networks
 
@@ -121,6 +122,7 @@ class Store:
             return
         try:
             db = sqlite3.connect(self._db_path, check_same_thread=False, timeout=30.0)
+            db.row_factory = sqlite3.Row
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
             db.execute("PRAGMA temp_store=MEMORY")
@@ -147,6 +149,41 @@ class Store:
                     "CREATE TABLE IF NOT EXISTS proxy_local_results ("
                     "profile_key TEXT NOT NULL, proxy_id TEXT NOT NULL, data TEXT NOT NULL, "
                     "epoch REAL, PRIMARY KEY (profile_key, proxy_id))")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS users ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "username TEXT NOT NULL, "
+                    "username_key TEXT NOT NULL UNIQUE, "
+                    "password_hash TEXT NOT NULL DEFAULT '', "
+                    "salt TEXT NOT NULL DEFAULT '', "
+                    "iterations INTEGER NOT NULL DEFAULT 0, "
+                    "is_registered INTEGER NOT NULL DEFAULT 0, "
+                    "created_at TEXT NOT NULL, "
+                    "updated_at TEXT NOT NULL)")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS user_devices ("
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "user_id INTEGER NOT NULL, "
+                    "device_id TEXT NOT NULL, "
+                    "device_name TEXT NOT NULL, "
+                    "created_at TEXT NOT NULL, "
+                    "last_seen_at TEXT NOT NULL, "
+                    "last_network TEXT NOT NULL DEFAULT '', "
+                    "UNIQUE(user_id, device_id))")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_user_devices_user "
+                    "ON user_devices(user_id)")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS user_sessions ("
+                    "token_hash TEXT PRIMARY KEY, "
+                    "user_id INTEGER NOT NULL, "
+                    "device_id TEXT NOT NULL DEFAULT '', "
+                    "created_at TEXT NOT NULL, "
+                    "expires_at REAL NOT NULL, "
+                    "last_used_at REAL NOT NULL)")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_user_sessions_user "
+                    "ON user_sessions(user_id)")
             self._db = db
         except sqlite3.Error as exc:
             logger.warning("sqlite open failed (%s); using in-memory state", exc)
@@ -274,12 +311,16 @@ class Store:
                     clients[key] = client
                 client.setdefault("results", {})[tag] = obj
             state["local_clients"] = clients
-            if not state.get("local_results") and clients:
+            if clients:
                 latest = max(
                     clients.values(),
                     key=lambda c: float(((c.get("last_run") or {}).get("epoch")) or 0),
                 )
                 state["local_results"] = copy.deepcopy(latest.get("results") or {})
+                state["local_last_run"] = copy.deepcopy(latest.get("last_run"))
+            else:
+                state["local_results"] = {}
+                state["local_last_run"] = None
 
             rows = self._db.execute("SELECT tag, raw FROM candidates ORDER BY ord ASC").fetchall()
             self._candidates = [{"tag": tag, "raw": raw} for tag, raw in rows]
@@ -650,7 +691,8 @@ class Store:
                     matches = [
                         (k, v) for k, v in clients.items()
                         if isinstance(v, dict)
-                        and (v.get("client") == device or k == device)
+                        and (v.get("client") == device or v.get("username") == device
+                             or k == device or k.startswith(device + "::"))
                     ]
                     if matches:
                         matches.sort(
@@ -694,6 +736,9 @@ class Store:
                 rows.append({
                     "key": key,
                     "client": device,
+                    "username": str(client.get("username") or ""),
+                    "device_id": str(client.get("device_id") or ""),
+                    "device_name": str(client.get("device_name") or ""),
                     "network": net,
                     "network_label": networks.network_label(net),
                     "updated_at": client.get("updated_at"),
@@ -707,13 +752,20 @@ class Store:
             return rows
 
     def record_local_results(self, client: str, results: list[dict],
-                             network: str | None = None) -> dict:
+                             network: str | None = None, *,
+                             user_id: int | None = None,
+                             device_id: str | None = None,
+                             device_name: str | None = None,
+                             username: str | None = None) -> dict:
         now = _now_iso()
         now_epoch = time.time()
         ok_count = 0
         client_key = str(client or "local")[:64].strip() or "local"
         net = networks.normalize_network(network)
         profile_key = networks.profile_key(client_key, None if net == "unknown" else net)
+        device_id = str(device_id or "").strip()[:64] or None
+        device_name = str(device_name or "").strip()[:64] or None
+        username = str(username or "").strip()[:64] or None
         with self._lock:
             clients = self._state.setdefault("local_clients", {})
             # Windows clocks can return the same tick for two consecutive
@@ -772,6 +824,14 @@ class Store:
                 for key in ("scheme", "server", "port"):
                     if item.get(key) is not None:
                         entry[key] = item[key]
+                if user_id is not None:
+                    entry["user_id"] = int(user_id)
+                if username:
+                    entry["username"] = username
+                if device_id:
+                    entry["device_id"] = device_id
+                if device_name:
+                    entry["device_name"] = device_name
                 # Keep the raw share link for successful local configs so a
                 # previously-working config stays copyable/retestable even
                 # after its source subscription stops listing it.
@@ -810,7 +870,15 @@ class Store:
                 "ok": ok_count,
                 "epoch": now_epoch,
             }
-            clients[profile_key] = {
+            if user_id is not None:
+                last["user_id"] = int(user_id)
+            if username:
+                last["username"] = username
+            if device_id:
+                last["device_id"] = device_id
+            if device_name:
+                last["device_name"] = device_name
+            profile_record = {
                 "client": client_key,
                 "network": net,
                 "profile": profile_key,
@@ -818,6 +886,15 @@ class Store:
                 "last_run": last,
                 "results": stored,
             }
+            if user_id is not None:
+                profile_record["user_id"] = int(user_id)
+            if username:
+                profile_record["username"] = username
+            if device_id:
+                profile_record["device_id"] = device_id
+            if device_name:
+                profile_record["device_name"] = device_name
+            clients[profile_key] = profile_record
             pruned_clients: list[str] = []
             if len(clients) > 200:
                 newest = sorted(
@@ -847,6 +924,575 @@ class Store:
                     pass
         return {"stored": len(results), "ok": ok_count, "last_run": last,
                 "client": client_key, "network": net, "profile": profile_key}
+
+    # -- user accounts / devices / sessions ----------------------------
+
+    _USER_COLS = "id, username, username_key, is_registered, created_at, updated_at"
+
+    @staticmethod
+    def _user_public(row) -> dict:
+        return {
+            "id": int(row["id"]),
+            "username": str(row["username"]),
+            "is_registered": bool(row["is_registered"]),
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def _require_account_db(self):
+        if self._db is None:
+            raise accounts.AccountError("state database unavailable")
+        return self._db
+
+    def username_available(self, username: str, exclude_user_id: int | None = None) -> bool:
+        clean = accounts.validate_username(username)
+        key = accounts.username_key(clean)
+        with self._lock:
+            db = self._require_account_db()
+            if exclude_user_id is not None:
+                row = db.execute(
+                    "SELECT id FROM users WHERE username_key = ? AND id <> ?",
+                    (key, int(exclude_user_id))).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT id FROM users WHERE username_key = ?", (key,)).fetchone()
+            return row is None
+
+    def find_user(self, username: str) -> dict | None:
+        key = accounts.username_key(username)
+        if not key:
+            return None
+        with self._lock:
+            db = self._require_account_db()
+            row = db.execute(
+                "SELECT %s FROM users WHERE username_key = ?" % self._USER_COLS,
+                (key,)).fetchone()
+            return self._user_public(row) if row else None
+
+    def get_user(self, user_id: int) -> dict | None:
+        with self._lock:
+            db = self._require_account_db()
+            row = db.execute(
+                "SELECT %s FROM users WHERE id = ?" % self._USER_COLS,
+                (int(user_id),)).fetchone()
+            return self._user_public(row) if row else None
+
+    def _add_device_locked(self, user_id: int, device_id: str,
+                           device_name: str = "", network: str = "") -> dict:
+        db = self._require_account_db()
+        did = accounts.normalize_device_id(device_id, fallback_seed=device_name)
+        name = accounts.normalize_device_name(device_name, fallback=did)
+        net = networks.normalize_network(network)
+        now = _now_iso()
+        with db:
+            existing = db.execute(
+                "SELECT device_name, last_network FROM user_devices "
+                "WHERE user_id = ? AND device_id = ?",
+                (int(user_id), did)).fetchone()
+            if existing:
+                keep_net = net if net != "unknown" else str(existing["last_network"] or "")
+                db.execute(
+                    "UPDATE user_devices SET device_name = ?, last_seen_at = ?, "
+                    "last_network = ? WHERE user_id = ? AND device_id = ?",
+                    (name, now, keep_net, int(user_id), did))
+            else:
+                db.execute(
+                    "INSERT INTO user_devices(user_id, device_id, device_name, "
+                    "created_at, last_seen_at, last_network) VALUES(?, ?, ?, ?, ?, ?)",
+                    (int(user_id), did, name, now, now, net if net != "unknown" else ""))
+        return {"device_id": did, "device_name": name,
+                "network": net, "last_seen_at": now}
+
+    def _rename_profiles_locked(self, old_client: str, new_client: str, *,
+                                user_id: int | None = None,
+                                device_id: str | None = None,
+                                device_name: str | None = None) -> int:
+        """Move local profiles ``old_client::network`` to ``new_client::network``."""
+        old = str(old_client or "").strip()
+        new = str(new_client or "").strip()
+        if not old or not new or old == new:
+            return 0
+        clients = self._state.setdefault("local_clients", {})
+        old_keys: list[str] = []
+        affected: list[str] = []
+        for key in list(clients.keys()):
+            if key == old:
+                suffix = ""
+            elif key.startswith(old + "::"):
+                suffix = key[len(old):]
+            else:
+                continue
+            entry = clients.pop(key)
+            if not isinstance(entry, dict):
+                continue
+            new_key = new + suffix
+            results = entry.get("results") or {}
+            for res in results.values():
+                if not isinstance(res, dict):
+                    continue
+                res["client"] = new
+                res["username"] = new
+                if user_id is not None:
+                    res["user_id"] = int(user_id)
+                if device_id:
+                    res["device_id"] = device_id
+                if device_name:
+                    res["device_name"] = device_name
+            entry["client"] = new
+            entry["username"] = new
+            entry["profile"] = new_key
+            if user_id is not None:
+                entry["user_id"] = int(user_id)
+            if device_id:
+                entry["device_id"] = device_id
+            if device_name:
+                entry["device_name"] = device_name
+            lr = entry.get("last_run")
+            if isinstance(lr, dict):
+                lr["client"] = new
+                lr["profile"] = new_key
+                lr["username"] = new
+                if user_id is not None:
+                    lr["user_id"] = int(user_id)
+                if device_id:
+                    lr["device_id"] = device_id
+                if device_name:
+                    lr["device_name"] = device_name
+            existing = clients.get(new_key)
+            if isinstance(existing, dict):
+                merged = dict(existing.get("results") or {})
+                for tag, res in results.items():
+                    prev = merged.get(tag)
+                    try:
+                        newer = float((res or {}).get("tested_epoch") or 0) >= float(
+                            (prev or {}).get("tested_epoch") or 0)
+                    except (TypeError, ValueError):
+                        newer = True
+                    if not isinstance(prev, dict) or newer:
+                        merged[tag] = res
+                existing["results"] = merged
+                try:
+                    if (float(((lr or {}).get("epoch")) or 0)
+                            > float((((existing.get("last_run") or {})).get("epoch")) or 0)):
+                        existing["last_run"] = lr
+                        existing["updated_at"] = entry.get("updated_at")
+                except (TypeError, ValueError):
+                    pass
+            else:
+                clients[new_key] = entry
+            old_keys.append(key)
+            affected.append(new_key)
+        if affected:
+            latest_key, latest_entry = self._latest_client_locked()
+            if isinstance(latest_entry, dict):
+                self._state["local_results"] = copy.deepcopy(latest_entry.get("results") or {})
+                self._state["local_last_run"] = copy.deepcopy(latest_entry.get("last_run"))
+            self._persist_core_locked()
+            if self._db is not None:
+                try:
+                    with self._db:
+                        self._db.executemany(
+                            "DELETE FROM local_clients WHERE profile_key = ?",
+                            [(k,) for k in old_keys])
+                        self._db.executemany(
+                            "DELETE FROM local_results WHERE profile_key = ?",
+                            [(k,) for k in old_keys])
+                except sqlite3.Error as exc:
+                    logger.warning("profile rename delete failed: %s", exc)
+                for key in set(affected):
+                    self._persist_local_client_locked(key)
+                    self._persist_local_results_locked(key, replace_all=True)
+        return len(set(affected))
+
+    def ensure_guest(self, username: str, device_id: str = "",
+                     device_name: str = "", network: str = "") -> dict:
+        clean = accounts.validate_username(username)
+        key = accounts.username_key(clean)
+        now = _now_iso()
+        with self._lock:
+            db = self._require_account_db()
+            with db:
+                row = db.execute(
+                    "SELECT %s FROM users WHERE username_key = ?" % self._USER_COLS,
+                    (key,)).fetchone()
+                if row is not None:
+                    if row["is_registered"]:
+                        raise accounts.UsernameTaken(
+                            "این نام کاربری ثبت‌شده است؛ برای استفاده وارد شوید")
+                    user = self._user_public(row)
+                else:
+                    cur = db.execute(
+                        "INSERT INTO users(username, username_key, is_registered, "
+                        "created_at, updated_at) VALUES(?, ?, 0, ?, ?)",
+                        (clean, key, now, now))
+                    user = self.get_user(cur.lastrowid)
+            device = None
+            if device_id or device_name:
+                device = self._add_device_locked(
+                    user["id"], device_id, device_name, network)
+            user["device"] = device
+            return user
+
+    def register_user(self, username: str, password: str, device_id: str = "",
+                      device_name: str = "", network: str = "") -> dict:
+        clean = accounts.validate_username(username)
+        accounts.validate_password(password)
+        key = accounts.username_key(clean)
+        now = _now_iso()
+        with self._lock:
+            db = self._require_account_db()
+            row = db.execute(
+                "SELECT %s FROM users WHERE username_key = ?" % self._USER_COLS,
+                (key,)).fetchone()
+            old_display = ""
+            with db:
+                if row is not None:
+                    if row["is_registered"]:
+                        raise accounts.UsernameTaken("این نام کاربری قبلاً ثبت شده است")
+                    old_display = str(row["username"])
+                    pw_hash, salt, iterations = accounts.hash_password(password)
+                    db.execute(
+                        "UPDATE users SET username = ?, username_key = ?, "
+                        "password_hash = ?, salt = ?, iterations = ?, "
+                        "is_registered = 1, updated_at = ? WHERE id = ?",
+                        (clean, key, pw_hash, salt, iterations, now, int(row["id"])))
+                    user_id = int(row["id"])
+                else:
+                    pw_hash, salt, iterations = accounts.hash_password(password)
+                    cur = db.execute(
+                        "INSERT INTO users(username, username_key, password_hash, "
+                        "salt, iterations, is_registered, created_at, updated_at) "
+                        "VALUES(?, ?, ?, ?, ?, 1, ?, ?)",
+                        (clean, key, pw_hash, salt, iterations, now, now))
+                    user_id = int(cur.lastrowid)
+            user = self.get_user(user_id)
+            device = None
+            if device_id or device_name:
+                did = accounts.normalize_device_id(device_id, fallback_seed=device_name)
+                device = self._add_device_locked(user_id, did, device_name, network)
+            moved = 0
+            if old_display and old_display != clean:
+                with self._lock:
+                    moved = self._rename_profiles_locked(
+                        old_display, clean, user_id=user_id,
+                        device_id=device["device_id"] if device else None,
+                        device_name=device["device_name"] if device else None)
+            user["device"] = device
+            user["migrated_profiles"] = moved
+            return user
+
+    def verify_user_password(self, username: str, password: str) -> dict:
+        key = accounts.username_key(username)
+        with self._lock:
+            db = self._require_account_db()
+            row = db.execute(
+                "SELECT %s, password_hash, salt, iterations FROM users "
+                "WHERE username_key = ?" % self._USER_COLS, (key,)).fetchone()
+            if row is None or not row["is_registered"]:
+                raise accounts.AuthError("نام کاربری یا رمز عبور اشتباه است")
+            if not accounts.verify_password(
+                    password, row["password_hash"], row["salt"], row["iterations"]):
+                raise accounts.AuthError("نام کاربری یا رمز عبور اشتباه است")
+            return self._user_public(row)
+
+    def create_session(self, user_id: int, device_id: str = "",
+                       ttl_days: int = accounts.SESSION_TTL_DAYS) -> dict:
+        token = accounts.new_session_token()
+        now = time.time()
+        expires = now + max(1, int(ttl_days)) * 86400.0
+        with self._lock:
+            db = self._require_account_db()
+            with db:
+                db.execute("DELETE FROM user_sessions WHERE expires_at <= ?", (now,))
+                db.execute(
+                    "INSERT INTO user_sessions(token_hash, user_id, device_id, "
+                    "created_at, expires_at, last_used_at) VALUES(?, ?, ?, ?, ?, ?)",
+                    (accounts.token_hash(token), int(user_id), str(device_id or "")[:64],
+                     _now_iso(), expires, now))
+        return {"token": token, "expires_at": expires}
+
+    def authenticate_token(self, token: str) -> dict | None:
+        raw = str(token or "").strip()
+        if not raw:
+            return None
+        digest = accounts.token_hash(raw)
+        now = time.time()
+        with self._lock:
+            if self._db is None:
+                return None
+            try:
+                row = self._db.execute(
+                    "SELECT u.id, u.username, u.is_registered, u.created_at, "
+                    "u.updated_at, s.device_id AS session_device_id, s.expires_at "
+                    "FROM user_sessions s JOIN users u ON u.id = s.user_id "
+                    "WHERE s.token_hash = ?", (digest,)).fetchone()
+                if row is None:
+                    return None
+                if float(row["expires_at"] or 0) <= now or not row["is_registered"]:
+                    with self._db:
+                        self._db.execute(
+                            "DELETE FROM user_sessions WHERE token_hash = ?", (digest,))
+                    return None
+                with self._db:
+                    self._db.execute(
+                        "UPDATE user_sessions SET last_used_at = ? "
+                        "WHERE token_hash = ? AND last_used_at < ?",
+                        (now, digest, now - 60.0))
+            except sqlite3.Error:
+                return None
+            user = self._user_public(row)
+            user["session_device_id"] = str(row["session_device_id"] or "")
+            return user
+
+    def logout_token(self, token: str) -> bool:
+        raw = str(token or "").strip()
+        if not raw:
+            return False
+        with self._lock:
+            if self._db is None:
+                return False
+            with self._db:
+                cur = self._db.execute(
+                    "DELETE FROM user_sessions WHERE token_hash = ?",
+                    (accounts.token_hash(raw),))
+                return cur.rowcount > 0
+
+    def change_password(self, user_id: int, old_password: str, new_password: str) -> bool:
+        accounts.validate_password(new_password)
+        with self._lock:
+            db = self._require_account_db()
+            row = db.execute(
+                "SELECT password_hash, salt, iterations, is_registered "
+                "FROM users WHERE id = ?", (int(user_id),)).fetchone()
+            if row is None or not row["is_registered"]:
+                raise accounts.AuthError("حساب ثبت‌نام‌شده پیدا نشد")
+            if not accounts.verify_password(
+                    old_password, row["password_hash"], row["salt"], row["iterations"]):
+                raise accounts.AuthError("رمز عبور فعلی اشتباه است")
+            pw_hash, salt, iterations = accounts.hash_password(new_password)
+            now = _now_iso()
+            with db:
+                db.execute(
+                    "UPDATE users SET password_hash = ?, salt = ?, iterations = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (pw_hash, salt, iterations, now, int(user_id)))
+            return True
+
+    def rename_user(self, user_id: int, new_username: str) -> dict:
+        clean = accounts.validate_username(new_username)
+        new_key = accounts.username_key(clean)
+        now = _now_iso()
+        with self._lock:
+            db = self._require_account_db()
+            row = db.execute(
+                "SELECT %s FROM users WHERE id = ?" % self._USER_COLS,
+                (int(user_id),)).fetchone()
+            if row is None:
+                raise accounts.AccountError("کاربر پیدا نشد")
+            old_display = str(row["username"])
+            conflict = db.execute(
+                "SELECT id FROM users WHERE username_key = ? AND id <> ?",
+                (new_key, int(user_id))).fetchone()
+            if conflict is not None:
+                raise accounts.UsernameTaken("این نام کاربری قبلاً انتخاب شده است")
+            with db:
+                db.execute(
+                    "UPDATE users SET username = ?, username_key = ?, updated_at = ? "
+                    "WHERE id = ?", (clean, new_key, now, int(user_id)))
+            if clean != old_display:
+                self._rename_profiles_locked(old_display, clean, user_id=int(user_id))
+            return self.get_user(int(user_id))
+
+    def rename_guest(self, old_username: str, new_username: str,
+                     device_id: str = "", device_name: str = "",
+                     network: str = "") -> dict:
+        old = str(old_username or "").strip()
+        clean = accounts.validate_username(new_username)
+        new_key = accounts.username_key(clean)
+        now = _now_iso()
+        with self._lock:
+            db = self._require_account_db()
+            new_row = db.execute(
+                "SELECT %s FROM users WHERE username_key = ?" % self._USER_COLS,
+                (new_key,)).fetchone()
+            old_row = db.execute(
+                "SELECT %s FROM users WHERE username_key = ?" % self._USER_COLS,
+                (accounts.username_key(old),)).fetchone() if old else None
+            if old_row is not None and old_row["is_registered"]:
+                raise accounts.AccountError(
+                    "این نام کاربری حساب ثبت‌شده دارد؛ ابتدا وارد شوید")
+            if new_row is not None:
+                if old_row is not None and int(new_row["id"]) == int(old_row["id"]):
+                    user_id = int(new_row["id"])
+                    old_display = str(old_row["username"])
+                else:
+                    raise accounts.UsernameTaken("این نام کاربری قبلاً انتخاب شده است")
+            else:
+                if old_row is not None:
+                    user_id = int(old_row["id"])
+                    old_display = str(old_row["username"])
+                    with db:
+                        db.execute(
+                            "UPDATE users SET username = ?, username_key = ?, updated_at = ? "
+                            "WHERE id = ?", (clean, new_key, now, user_id))
+                else:
+                    old_display = old
+                    with db:
+                        cur = db.execute(
+                            "INSERT INTO users(username, username_key, is_registered, "
+                            "created_at, updated_at) VALUES(?, ?, 0, ?, ?)",
+                            (clean, new_key, now, now))
+                        user_id = int(cur.lastrowid)
+            if new_row is not None and old_row is not None and int(new_row["id"]) == int(old_row["id"]):
+                old_display = str(old_row["username"])
+                with db:
+                    db.execute(
+                        "UPDATE users SET username = ?, username_key = ?, updated_at = ? "
+                        "WHERE id = ?", (clean, new_key, now, user_id))
+            device = None
+            if device_id or device_name:
+                did = accounts.normalize_device_id(device_id, fallback_seed=device_name)
+                device = self._add_device_locked(user_id, did, device_name, network)
+            if old_display and old_display != clean:
+                self._rename_profiles_locked(
+                    old_display, clean, user_id=user_id,
+                    device_id=device["device_id"] if device else None,
+                    device_name=device["device_name"] if device else None)
+            user = self.get_user(user_id)
+            user["device"] = device
+            return user
+
+    def add_device(self, user_id: int, device_id: str, device_name: str = "",
+                   network: str = "") -> dict:
+        with self._lock:
+            if self.get_user(int(user_id)) is None:
+                raise accounts.AccountError("کاربر پیدا نشد")
+            return self._add_device_locked(int(user_id), device_id, device_name, network)
+
+    def list_devices(self, user_id: int) -> list[dict]:
+        with self._lock:
+            db = self._require_account_db()
+            rows = db.execute(
+                "SELECT device_id, device_name, created_at, last_seen_at, last_network "
+                "FROM user_devices WHERE user_id = ? ORDER BY last_seen_at DESC, id DESC",
+                (int(user_id),)).fetchall()
+            by_device: dict[str, dict] = {}
+            for entry in (self._state.get("local_clients") or {}).values():
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("user_id") != int(user_id):
+                    continue
+                did = str(entry.get("device_id") or "")
+                if not did:
+                    continue
+                bucket = by_device.setdefault(did, {"networks": set(), "counts": {}, "last_run": None})
+                net = networks.normalize_network(entry.get("network"))
+                bucket["networks"].add(net)
+                counts = self._local_counts(entry.get("results") or {})
+                for key, value in counts.items():
+                    bucket["counts"][key] = bucket["counts"].get(key, 0) + value
+                lr = entry.get("last_run")
+                try:
+                    if isinstance(lr, dict) and (
+                            bucket["last_run"] is None or
+                            float(lr.get("epoch") or 0) > float(bucket["last_run"].get("epoch") or 0)):
+                        bucket["last_run"] = lr
+                except (TypeError, ValueError):
+                    pass
+            out = []
+            for row in rows:
+                did = str(row["device_id"])
+                bucket = by_device.get(did) or {"networks": set(), "counts": {}, "last_run": None}
+                out.append({
+                    "device_id": did,
+                    "device_name": str(row["device_name"]),
+                    "created_at": row["created_at"],
+                    "last_seen_at": row["last_seen_at"],
+                    "last_network": str(row["last_network"] or ""),
+                    "networks": sorted(bucket["networks"]),
+                    "counts": dict(bucket["counts"]),
+                    "last_run": bucket["last_run"],
+                })
+            return out
+
+    def rename_device(self, user_id: int, device_id: str, new_name: str) -> dict | None:
+        did = accounts.normalize_device_id(device_id)
+        clean = accounts.normalize_device_name(new_name, fallback=did)
+        with self._lock:
+            db = self._require_account_db()
+            with db:
+                row = db.execute(
+                    "SELECT device_id FROM user_devices WHERE user_id = ? AND device_id = ?",
+                    (int(user_id), did)).fetchone()
+                if row is None:
+                    return None
+                db.execute(
+                    "UPDATE user_devices SET device_name = ? "
+                    "WHERE user_id = ? AND device_id = ?",
+                    (clean, int(user_id), did))
+            for device in self.list_devices(int(user_id)):
+                if device["device_id"] == did:
+                    return device
+            return None
+
+    def remove_device(self, user_id: int, device_id: str) -> bool:
+        did = accounts.normalize_device_id(device_id)
+        with self._lock:
+            db = self._require_account_db()
+            with db:
+                cur = db.execute(
+                    "DELETE FROM user_devices WHERE user_id = ? AND device_id = ?",
+                    (int(user_id), did))
+                return cur.rowcount > 0
+
+    def list_users(self) -> list[dict]:
+        with self._lock:
+            db = self._require_account_db()
+            rows = db.execute(
+                "SELECT %s FROM users ORDER BY is_registered DESC, updated_at DESC, id DESC "
+                "LIMIT 1000" % self._USER_COLS).fetchall()
+            devices_by_user: dict[int, list[dict]] = {}
+            for row in db.execute(
+                    "SELECT user_id, device_id, device_name, created_at, last_seen_at, "
+                    "last_network FROM user_devices ORDER BY last_seen_at DESC"):
+                devices_by_user.setdefault(int(row["user_id"]), []).append({
+                    "device_id": str(row["device_id"]),
+                    "device_name": str(row["device_name"]),
+                    "created_at": row["created_at"],
+                    "last_seen_at": row["last_seen_at"],
+                    "last_network": str(row["last_network"] or ""),
+                })
+            out = []
+            for row in rows:
+                user = self._user_public(row)
+                username = user["username"]
+                profiles = 0
+                totals = {"tested": 0, "ok": 0, "connected": 0, "fast": 0,
+                          "google": 0, "gemini": 0}
+                last_activity = None
+                for key, entry in (self._state.get("local_clients") or {}).items():
+                    if not isinstance(entry, dict):
+                        continue
+                    if not (key == username or key.startswith(username + "::")
+                            or entry.get("client") == username):
+                        continue
+                    profiles += 1
+                    counts = self._local_counts(entry.get("results") or {})
+                    for k in totals:
+                        totals[k] += counts.get(k, 0)
+                    lr = entry.get("last_run")
+                    try:
+                        if isinstance(lr, dict) and (
+                                last_activity is None or lr.get("at") > last_activity):
+                            last_activity = lr.get("at")
+                    except TypeError:
+                        pass
+                user["devices"] = devices_by_user.get(user["id"], [])
+                user["profiles"] = profiles
+                user["counts"] = totals
+                user["last_activity"] = last_activity
+                out.append(user)
+            return out
 
     def cf_ips(self) -> list[dict]:
         with self._lock:

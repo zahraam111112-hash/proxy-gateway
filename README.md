@@ -100,6 +100,72 @@ Wi-Fi, Irancell, MCI and other connections:
   device • operator) and each profile's exports only include that profile's
   working configs.
 
+## User accounts, unique usernames and cross-device sync
+
+The local-probe profile key is the **username** (`<username>::<network>`), so
+both guest and registered identities live in the same per-profile result
+storage. Accounts are persisted in SQLite (`state.db`) in three additional
+tables alongside the existing local result tables:
+
+- `users` — display username, unique case-folded `username_key` (Unicode
+  usernames such as Persian are accepted), PBKDF2-HMAC-SHA256 password hash +
+  random salt + iterations, `is_registered` flag (0 = guest, 1 = password set).
+- `user_devices` — one row per `(user_id, device_id)` with device name,
+  last-seen time and last network; results also carry `device_id`/`device_name`
+  metadata so the panel can show which machine tested each config.
+- `user_sessions` — SHA-256 hashes of random bearer tokens (never plaintext)
+  with expiry (30 days); tokens are revoked on logout/expiry.
+
+**Guest mode is the default.** Every installation gets a generated default
+username (`user-xxxxxx`, stored in `<data_dir>/identity.json`) and can use the
+system without any password. The username can be changed from the Windows GUI
+(`تغییر نام کاربری`) or CLI; the server validates it against the database so a
+duplicate username is rejected (HTTP 409, case-insensitive) and migrates the
+old profile's results to the new username.
+
+**Registering a password enables sync.** Setting a password on the default
+username upgrades that guest row in place (`is_registered=1`) and keeps its
+existing results. Setting `--account-password` / entering a password in the
+GUI turns the username into an account; logging in with the same username and
+password on a phone or another PC registers that device and accesses the same
+`<username>::<network>` profiles, so successful configs, cached/dead memory and
+exports are shared across devices. The phone-facing page is
+`/local-client/account/` (linked from `/local-client/`): login/register, device
+list/rename, synced successful-config table, network filter and base64/plain
+exports. `GET /api/users` (panel admin only) lists users, devices and counts.
+
+| API (`/api/local/account/...`) | Auth | Purpose |
+|---|---|---|
+| `GET available?username=` | probe token/admin | DB uniqueness check |
+| `POST guest` | probe token/admin | ensure unique guest identity `{username, device_id, device_name, network}` |
+| `POST guest/rename` | probe token/admin | rename a guest username (409 on collision, migrates profiles) |
+| `POST register` | probe token/admin | upgrade/create registered account `{username, password, device_id, device_name, network}` → session token |
+| `POST login` | probe token/admin | verify password, add device → session token |
+| `POST logout` | user token | revoke current session |
+| `GET me`, `GET devices` | user token | account + device list |
+| `GET results`, `GET export`, `GET export-items` | user token | all synced profiles across devices/networks |
+| `POST rename`, `POST password` | user token | change username (migrates profiles) / password |
+| `POST device`, `POST device/rename`, `POST device/remove` | user token | add/rename/remove device metadata |
+
+App/CLI requests send the session token as `X-User-Token` (or
+`Authorization: Bearer …`). Registered usernames are protected: the public
+probe token alone can no longer read/write a registered profile (`401`); the
+Windows GUI, `local_probe.py` and the public account page attach the session
+token automatically. Passwords are never stored in GUI settings or the
+identity file; only the revocable session token is kept in the local
+`identity.json` so a device stays logged in. CLI:
+
+```bash
+# default guest identity (auto-generated username from identity.json)
+python local_probe.py --server https://<domain>/proxgate --token <probe-token> --network wifi
+# register the default username once, then log in from any other device
+python local_probe.py --server https://<domain>/proxgate --token <probe-token> \
+  --network wifi --register --account-password 'my-secret-pass'
+# another PC/phone: same username + password, existing account
+python local_probe.py --server https://<domain>/proxgate --token <probe-token> \
+  --network irancell --username user-abc123 --account-password 'my-secret-pass'
+```
+
 **Location classification (exit IP):** the server's tester makes a best-effort
 Cloudflare `/cdn-cgi/trace` request through each passing config's tunnel and
 records the exit country code (`loc`) and colo. Local probe results already
@@ -223,18 +289,19 @@ What it does:
 - **Actions** — Refresh now, restart cores, test egress (a real request
   through the live HTTP inbound).
 
-The panel writes `sources.yaml` to the state volume
-(`/var/lib/proxgate/sources.yaml`, seeded from the image default on first
-start) plus `status.json` (history, pool metadata, blacklist, source reports,
-local-probe results), `candidates.json` (raw harvested links for the local
-probe), `health.json` and `bin/` (cached sing-box binary for local agents).
+The panel writes `sources.yaml` and `state.db` (SQLite WAL database: history,
+pool metadata, blacklist, source reports, local-probe results, users/devices/
+sessions) to the state volume, and `health.json` and `bin/` (cached sing-box
+binary for local agents); legacy `status.json`/`candidates.json` are migrated.
 Credentials are not exposed in the status JSON that the UI polls.
 
 All state-changing POST endpoints require the `X-Requested-With:
 proxgate-panel` header (the UI sends it), and all routes require Basic Auth,
-except `/local-client/*` (public download page/executable) and `/api/local/*`
-which also accept the `X-Probe-Token` header (a probe-only token that cannot
-read or change panel settings). Every GET route also answers `HEAD` with the
+except `/local-client/*` (public download page/executable and the public
+account/sync page `/local-client/account/`) and `/api/local/*` which also
+accept the `X-Probe-Token` header (a probe-only token that cannot read or
+change panel settings, and cannot access registered users' profiles without
+that account's session token). Every GET route also answers `HEAD` with the
 same status and headers (including `Content-Length`, `Content-Type` and
 `Content-Disposition`) but no body, so download managers and link checkers can
 inspect the page and installers cheaply. The public `/local-client/` page uses
@@ -568,13 +635,16 @@ without a terminal or SSH tunnel:
    cross-site origins and non-JSON POSTs, so other websites or LAN devices
    cannot drive it or read results from it. The local server also refuses
    `--host` values outside loopback.
-5. Results are saved per device/client (`laptop-a`, friends' PCs, ...) and
-   the panel has a device selector; each category can be downloaded as `.txt`
+5. Results are saved per username/profile (`user-xxxxxx::wifi`, ...) and
+   the panel has a profile selector; each category can be downloaded as `.txt`
    or `-sub.txt` (base64 subscription) or all at once as a ZIP for v2rayN, or
    viewed in the «متن» popup (ordered, numbered, per-item copy + download of
-   the full previous-success list as plain, base64, or ZIP). The default client
-   label is `local` — the computer hostname is not sent automatically; enter a
-   name in the form if you want one.
+   the full previous-success list as plain, base64, or ZIP). Each installation
+   gets a generated default username in `identity.json` (editable, DB-checked
+   for uniqueness). The GUI's account card registers a password for optional
+   cross-device sync with `/local-client/account/` on a phone; normal use
+   stays in guest mode. The device name (`device_name`) is stored separately
+   for the account device list.
 
 The admin panel tab also shows/copies the public link and probe token, offers
 the Setup exe (`GET /api/local/setup`), portable ZIP (`/api/local/portable`)
@@ -584,7 +654,8 @@ keeps the stdlib-only `local_probe.py` as an optional CLI alternative
 
 ```bash
 python local_probe.py --server https://<your-domain>/proxgate \
-  --token <probe-token> --limit 60 --concurrency 3 --min-speed 0.5 --fast-mbps 2
+  --token <probe-token> --network wifi --limit 60 --concurrency 3 --min-speed 0.5 --fast-mbps 2
+# optional account: --username user-abc123 --account-password 'secret' (add --register first time)
 ```
 
 Without a token, `--user admin --password <panel password>` also works.

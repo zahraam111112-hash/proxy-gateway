@@ -1,5 +1,6 @@
 """Persistent panel state tests."""
 import json
+import sqlite3
 
 from proxgate.collector import CycleResult
 from proxgate.store import Store, pool_from_config_file
@@ -76,6 +77,33 @@ def test_local_results_are_persisted_and_pruned(tmp_path):
     assert snap["local_last_run"]["client"] == "laptop"
     assert snap["local_last_run"]["ok"] == 1
 
+
+def test_local_last_run_is_recomputed_from_clients_on_reload(tmp_path):
+    path = str(tmp_path / "status.json")
+    store = Store(path)
+    store.record_local_results("laptop-a", [{"tag": "a1", "ok": True, "connected": True}], "wifi")
+    store.record_local_results("laptop-b", [{"tag": "b1", "ok": True, "connected": True}], "wifi")
+    store.close()
+    # Simulate a stale pointer left in meta core by an older version/cleanup.
+    db = sqlite3.connect(str(tmp_path / "status.db"))
+    row = db.execute("SELECT value FROM meta WHERE key='core'").fetchone()
+    core = json.loads(row[0])
+    core["local_last_run"] = {"client": "ghost-profile", "epoch": 9e9}
+    with db:
+        db.execute("UPDATE meta SET value=? WHERE key='core'", (json.dumps(core),))
+    db.close()
+    reloaded = Store(path)
+    assert reloaded.last_local_run()["client"] == "laptop-b"
+    assert list(reloaded.local_results()) == ["b1"]
+    # Removing the newest profile row must fall back to the next latest row.
+    db = sqlite3.connect(str(tmp_path / "status.db"))
+    with db:
+        db.execute("DELETE FROM local_clients WHERE profile_key='laptop-b::wifi'")
+        db.execute("DELETE FROM local_results WHERE profile_key='laptop-b::wifi'")
+    db.close()
+    reloaded2 = Store(path)
+    assert reloaded2.last_local_run()["client"] == "laptop-a"
+    assert list(reloaded2.local_results()) == ["a1"]
 
 def test_local_results_are_kept_per_client(tmp_path):
     path = str(tmp_path / "status.json")

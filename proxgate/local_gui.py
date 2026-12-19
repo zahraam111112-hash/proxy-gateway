@@ -34,7 +34,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import local_probe, resources
+from . import accounts, local_probe, resources
 
 try:
     import qrcode
@@ -52,7 +52,7 @@ CATEGORIES = local_probe.CATEGORIES
 USER_AGENT = "proxgate-local-gui/1"
 SETTINGS_FILENAME = "settings.json"
 SAVED_SETTING_KEYS = (
-    "server", "client", "network", "limit", "offset", "concurrency",
+    "server", "client", "device_name", "network", "limit", "offset", "concurrency",
     "min_speed", "fast_mbps", "timeout", "speed_bytes", "speed_timeout",
     "goal", "goal_count", "max_total",
 )
@@ -848,7 +848,17 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
             raise ValueError("دریافت خودکار کد دسترسی تست ناموفق بود: %s" % str(exc)[:140]) from None
     if not token and not password:
         raise ValueError("کد دسترسی تست (توکن) یا نام کاربری/رمز پنل را وارد کنید")
-    client = str(body.get("client") or "local").strip()[:64] or "local"
+    raw_username = str(body.get("username") or body.get("client") or "local").strip()[:64] or "local"
+    try:
+        client = accounts.validate_username(raw_username)
+    except accounts.AccountError as exc:
+        raise ValueError(str(exc)) from None
+    device_name = accounts.normalize_device_name(
+        body.get("device_name") or ((body.get("client") or "") if body.get("username") else ""),
+        fallback="دستگاه")
+    device_id = accounts.normalize_device_id(
+        body.get("device_id"), fallback_seed=device_name or client)
+    account_token = str(body.get("account_token") or "").strip()
     network_raw = str(body.get("network") or "").strip()
     if not network_raw:
         raise ValueError("شبکه/اپراتور فعلی را مشخص کنید (وای‌فای / ایرانسل / همراه اول / سایر)")
@@ -866,6 +876,9 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
     params = {
         "server": server,
         "client": client,
+        "username": client,
+        "device_id": device_id,
+        "device_name": device_name,
         "network": network,
         "goal": goal,
         "goal_count": goal_count,
@@ -882,7 +895,8 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
         "min_speed_mbps": _clamp_float(body.get("min_speed", 0.5), "min_speed", 0.0, 100.0, 0.5),
         "fast_mbps": _clamp_float(body.get("fast_mbps", 2.0), "fast_mbps", 0.0, 200.0, 2.0),
     }
-    creds = {"server": server, "token": token, "user": user, "password": password}
+    creds = {"server": server, "token": token, "user": user, "password": password,
+             "account_token": account_token}
     return params, creds
 
 
@@ -891,6 +905,9 @@ def run_job(params: dict, creds: dict) -> None:
     token = creds["token"]
     user = creds["user"]
     password = creds["password"]
+    account_token = str(creds.get("account_token") or "")
+    device_id = str(params.get("device_id") or "")
+    device_name = str(params.get("device_name") or "")
     client = params["client"]
     network = params.get("network") or "unknown"
     goal = params.get("goal") or DEFAULT_GOAL
@@ -951,7 +968,8 @@ def run_job(params: dict, creds: dict) -> None:
                     server,
                     "/api/local/results?only=success&client=%s&network=%s" % (
                         urllib.parse.quote(client), urllib.parse.quote(network)),
-                    user=user, password=password, token=token, timeout=60)
+                    user=user, password=password, token=token, timeout=60,
+                    user_token=account_token)
             except Exception as exc:               # noqa: BLE001
                 STATE.update(running=False, phase="failed",
                              message="دریافت لیست موفق‌های قبلی ناموفق بود",
@@ -1025,7 +1043,7 @@ def run_job(params: dict, creds: dict) -> None:
                     batch_limit, offset if rounds == 1 else 0, urllib.parse.quote(client),
                     urllib.parse.quote(network))
             data = local_probe.api_request(server, query, user=user, password=password,
-                                           token=token, timeout=60)
+                                           token=token, timeout=60, user_token=account_token)
             raw_candidates = data.get("candidates") or []
             if data.get("cf_ips"):
                 cf_ips = data.get("cf_ips") or cf_ips
@@ -1077,7 +1095,8 @@ def run_job(params: dict, creds: dict) -> None:
                 STATE.update(phase="binary",
                              message="دریافت sing-box (%d کاندیدا)…" % len(candidates))
                 binary = local_probe.download_binary(
-                    server, user, password, cache_dir, None, token=token)
+                    server, user, password, cache_dir, None, token=token,
+                    user_token=account_token)
                 if STOP_EVENT.is_set():
                     STATE.update(running=False, phase="stopped", message="تست متوقف شد")
                     return
@@ -1184,9 +1203,11 @@ def run_job(params: dict, creds: dict) -> None:
                 STATE.update(phase="reporting",
                              message="ثبت نتایج دور %d در پنل…" % rounds)
                 reply = local_probe.api_request(
-                    server, "/api/local/results", user=user, password=password, token=token,
+                    server, "/api/local/results", user=user, password=password, token=token, user_token=account_token,
                     timeout=60, method="POST",
-                    body={"client": client, "network": network, "results": batch_results},
+                    body={"client": client, "username": client,
+                          "device_id": device_id, "device_name": device_name,
+                          "network": network, "results": batch_results},
                 )
                 STATE.update(last_run=reply.get("last_run"))
             if retest:
@@ -1226,7 +1247,8 @@ def _fetch_local_link(creds: dict, params: dict, tag: str) -> str:
     path = "/api/local/link?tag=" + urllib.parse.quote(tag)
     res = local_probe.api_request(
         creds["server"], path, user=creds.get("user", ""),
-        password=creds.get("password", ""), token=creds.get("token", ""), timeout=60)
+        password=creds.get("password", ""), token=creds.get("token", ""), timeout=60,
+        user_token=creds.get("account_token", ""))
     raw = str(res.get("raw") or "").strip()
     if not raw:
         raise RuntimeError("کانفیگ پیدا نشد")
@@ -1441,7 +1463,8 @@ def _local_export(creds: dict, params: dict, category: str, fmt: str,
         urllib.parse.quote(fmt), urllib.parse.quote(category), client, network, region_q)
     return local_probe.api_request(
         creds["server"], path, user=creds.get("user", ""),
-        password=creds.get("password", ""), token=creds.get("token", ""), timeout=60)
+        password=creds.get("password", ""), token=creds.get("token", ""), timeout=60,
+        user_token=creds.get("account_token", ""))
 
 def _local_export_items(creds: dict, params: dict, category: str,
                         region: str | None = None) -> dict:
@@ -1452,7 +1475,8 @@ def _local_export_items(creds: dict, params: dict, category: str,
         urllib.parse.quote(category), client, network, region_q)
     return local_probe.api_request(
         creds["server"], path, user=creds.get("user", ""),
-        password=creds.get("password", ""), token=creds.get("token", ""), timeout=60)
+        password=creds.get("password", ""), token=creds.get("token", ""), timeout=60,
+        user_token=creds.get("account_token", ""))
 
 
 PAGE_TEMPLATE = r"""<!doctype html>
@@ -2048,8 +2072,13 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
             <div id="tokenHint" style="font-size:10.5px;color:var(--dim);line-height:1.6;font-weight:500"></div>
           </label>
           <label class="field">
-            <span>نام این سیستم <small class="opt">برای نمایش در پنل</small></span>
-            <input type="text" id="client" dir="ltr" value="__DEFAULT_CLIENT__" autocomplete="off" spellcheck="false">
+            <span>نام کاربری <small class="opt">پیش‌فرض این نصب — در دیتابیس یکتاست</small></span>
+            <input type="text" id="client" dir="ltr" value="__DEFAULT_CLIENT__" autocomplete="off" spellcheck="false" aria-describedby="usernameHint">
+            <div id="usernameHint" style="font-size:10.5px;color:var(--dim);line-height:1.6;font-weight:500"></div>
+          </label>
+          <label class="field">
+            <span>نام دستگاه <small class="opt">برای نمایش در فهرست دستگاه‌های حساب</small></span>
+            <input type="text" id="device_name" value="__DEFAULT_DEVICE_NAME__" autocomplete="off" spellcheck="false">
           </label>
           <label class="field" id="networkField">
             <span>شبکه / اپراتور فعلی <small class="opt">الزامی</small></span>
@@ -2061,6 +2090,31 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
               <option value="other">سایر</option>
             </select>
           </label>
+        </div>
+
+        <div class="section-label" style="margin-top:16px">حساب کاربری و همگام‌سازی بین دستگاه‌ها <small class="opt">اختیاری — استفادهٔ عادی مهمان است</small></div>
+        <div id="accountCard" style="border:1px solid var(--line);border-radius:14px;padding:12px;background:rgba(45,212,191,.04);margin-bottom:12px">
+          <div id="accountStatus" style="font-size:12px;line-height:1.9;color:var(--muted)">در حال خواندن وضعیت حساب…</div>
+          <div class="form-grid" style="margin-top:10px">
+            <label class="field">
+              <span>رمز حساب کاربری <small class="opt">برای ثبت‌نام/ورود — هرگز ذخیره نمی‌شود</small></span>
+              <span class="input-wrap">
+                <input type="password" id="accountPassword" dir="ltr" autocomplete="new-password" placeholder="حداقل ۶ نویسه">
+                <button type="button" class="input-action" id="toggleAccountPassword" title="نمایش / پنهان کردن رمز" aria-label="نمایش رمز حساب"></button>
+              </span>
+            </label>
+            <div class="field">
+              <span>عملیات حساب <small class="opt">برای همگام‌سازی روی گوشی و سیستم‌های دیگر</small></span>
+              <div class="row" style="gap:6px;flex-wrap:wrap">
+                <button type="button" id="btnAccountRegister" class="small primary">ثبت‌نام و فعال‌سازی رمز</button>
+                <button type="button" id="btnAccountLogin" class="small">ورود به حساب</button>
+                <button type="button" id="btnChangeUsername" class="small">تغییر نام کاربری</button>
+                <button type="button" id="btnAccountLogout" class="small" disabled>خروج از حساب</button>
+              </div>
+            </div>
+          </div>
+          <div id="accountDevices" style="font-size:11.5px;color:var(--dim);line-height:1.8;margin-top:8px"></div>
+          <div id="accountMessage" style="font-size:11.5px;color:var(--muted);line-height:1.8;margin-top:6px"></div>
         </div>
 
         <div class="section-label" style="margin-top:16px">هدف تست — ادامهٔ خودکار تا رسیدن به هدف</div>
@@ -3580,7 +3634,9 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     const payload = {
       server: server, token: token, user: $('user').value.trim(), password: password,
       auto_token: true,
-      client: $('client').value.trim(), network: network,
+      client: $('client').value.trim(), username: $('client').value.trim(),
+      device_name: ($('device_name') ? $('device_name').value.trim() : ''),
+      network: network,
       goal: $('goal').value, goal_count: $('goal_count').value, max_total: $('max_total').value,
       retest_previous: retest,
       limit: $('limit').value, offset: $('offset').value, concurrency: $('concurrency').value,
@@ -4206,6 +4262,75 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     });
   }
 
+  const escapeHtml = (v) => String(v === null || v === undefined ? '' : v)
+    .replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+
+  function renderAccountStatus(data){
+    data = data || {};
+    const status = $('accountStatus');
+    const devicesBox = $('accountDevices');
+    const logged = !!data.logged_in;
+    if (status) {
+      status.innerHTML = logged
+        ? 'وضعیت: <b style="color:var(--ok)">حساب ثبت‌شده — وارد شده</b> • نام کاربری: <span class="mono">' + escapeHtml(data.account_username || data.username || '') + '</span><br>همگام‌سازی بین دستگاه‌ها فعال است؛ کانفیگ‌های موفق این دستگاه در همان حساب ذخیره و با گوشی/سیستم‌های دیگر به اشتراک گذاشته می‌شود.'
+        : 'وضعیت: <b style="color:var(--warn)">حالت مهمان</b> • نام کاربری پیش‌فرض: <span class="mono">' + escapeHtml(data.username || '') + '</span><br>استفادهٔ عادی بدون ثبت‌نام ممکن است. اگر می‌خواهید روی گوشی یا سیستم دیگری با همین حساب وارد شوید و لیست موفق‌ها همگام شود، یک رمز بگذارید و «ثبت‌نام» را بزنید.';
+    }
+    const logoutBtn = $('btnAccountLogout');
+    if (logoutBtn) logoutBtn.disabled = !logged;
+    const loginBtn = $('btnAccountLogin');
+    if (loginBtn) loginBtn.disabled = false;
+    if (devicesBox) {
+      const devices = data.devices || [];
+      if (!logged) devicesBox.textContent = '';
+      else if (data.devices_error) devicesBox.textContent = 'فهرست دستگاه‌ها دریافت نشد: ' + data.devices_error;
+      else if (!devices.length) devicesBox.textContent = 'هنوز دستگاهی ثبت نشده است.';
+      else devicesBox.innerHTML = 'دستگاه‌های این حساب (' + faNum(devices.length) + '): ' +
+        devices.map(d => '<span class="mono">' + escapeHtml(d.device_name || d.device_id || '') + '</span>' +
+          (d.device_id ? ' <small>' + escapeHtml(d.device_id) + '</small>' : '')).join(' • ');
+    }
+  }
+
+  async function loadAccountStatus(){
+    try {
+      const res = await fetch('/api/account/status', {cache:'no-store'});
+      const data = await res.json();
+      if ($('client') && data.username && !(state.data && state.data.running)) {
+        $('client').value = data.username;
+      }
+      renderAccountStatus(data);
+      return data;
+    } catch (e) {
+      renderAccountStatus({});
+      return {};
+    }
+  }
+
+  async function accountAction(path, payload, okMessage){
+    const msg = $('accountMessage');
+    if (msg) { msg.style.color = 'var(--muted)'; msg.textContent = 'در حال ارتباط با سرور…'; }
+    try {
+      const res = await fetch(path, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload || {})
+      });
+      const data = await res.json();
+      if (!data.ok) {
+        if (msg) { msg.style.color = 'var(--bad)'; msg.textContent = data.error || ('HTTP ' + res.status); }
+        toast(data.error || 'عملیات حساب ناموفق بود', 'bad');
+        return null;
+      }
+      if (msg) { msg.style.color = 'var(--ok)'; msg.textContent = okMessage || 'انجام شد'; }
+      if (data.identity) renderAccountStatus(Object.assign({devices: data.devices || []}, data.identity));
+      if (data.identity && data.identity.username && $('client')) $('client').value = data.identity.username;
+      toast(okMessage || 'انجام شد', 'ok');
+      return data;
+    } catch (e) {
+      if (msg) { msg.style.color = 'var(--bad)'; msg.textContent = (e && e.message) || String(e); }
+      toast('خطا در ارتباط با سرور محلی: ' + ((e && e.message) || e), 'bad');
+      return null;
+    }
+  }
+
   async function loadSavedSettings(){
     try {
       const res = await fetch('/api/settings', {cache:'no-store'});
@@ -4225,6 +4350,38 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     } catch (e) { /* ignore */ }
   }
 
+  if ($('btnAccountRegister')) $('btnAccountRegister').addEventListener('click', () => accountAction(
+    '/api/account/register',
+    {username: $('client').value.trim(), password: $('accountPassword').value,
+     network: $('network').value, server: $('server').value.trim()},
+    'حساب ثبت شد؛ همگام‌سازی بین دستگاه‌ها فعال است و رمز ذخیره نشد.'));
+  if ($('btnAccountLogin')) $('btnAccountLogin').addEventListener('click', () => accountAction(
+    '/api/account/login',
+    {username: $('client').value.trim(), password: $('accountPassword').value,
+     network: $('network').value, server: $('server').value.trim()},
+    'با موفقیت وارد حساب شدید؛ کانفیگ‌های موفق این حساب همگام شد.'));
+  if ($('btnAccountLogout')) $('btnAccountLogout').addEventListener('click', async () => {
+    const res = await accountAction('/api/account/logout', {},
+      'از حساب خارج شدید؛ اکنون در حالت مهمان هستید.');
+    if (res && res.identity) $('accountPassword').value = '';
+    loadAccountStatus();
+  });
+  if ($('btnChangeUsername')) $('btnChangeUsername').addEventListener('click', async () => {
+    const newName = ($('client').value || '').trim();
+    if (!newName) { toast('نام کاربری جدید را وارد کنید', 'bad'); return; }
+    const res = await accountAction('/api/identity/username',
+      {username: newName, network: $('network').value, server: $('server').value.trim()},
+      'نام کاربری در دیتابیس ذخیره و بررسی یکتایی شد.');
+    if (res) loadPrevious(false);
+  });
+  if ($('device_name')) $('device_name').addEventListener('change', () => accountAction(
+    '/api/identity/device-name',
+    {device_name: $('device_name').value.trim(), server: $('server').value.trim()},
+    'نام دستگاه ذخیره شد.'));
+  if ($('toggleAccountPassword')) $('toggleAccountPassword').addEventListener('click', () => {
+    const inp = $('accountPassword');
+    if (inp) inp.type = inp.type === 'password' ? 'text' : 'password';
+  });
   setIcons();
   setupToggles();
   setupPresets();
@@ -4232,6 +4389,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
   setupEvents();
   setupProxyEvents();
   loadSavedSettings().then(async () => {
+    await loadAccountStatus();
     await autoFetchToken(false);
     await loadPrevious(false);
   });
@@ -4264,10 +4422,44 @@ def asset_path(name: str) -> str | None:
     return None
 
 
-def build_page(default_server: str, default_client: str) -> str:
+def build_page(default_server: str, default_client: str,
+               default_device_name: str = "") -> str:
     return (PAGE_TEMPLATE
             .replace("__DEFAULT_SERVER__", html.escape(default_server, quote=True))
-            .replace("__DEFAULT_CLIENT__", html.escape(default_client, quote=True)))
+            .replace("__DEFAULT_CLIENT__", html.escape(default_client, quote=True))
+            .replace("__DEFAULT_DEVICE_NAME__",
+                     html.escape(default_device_name or "دستگاه", quote=True)))
+
+
+def public_identity(ident: dict) -> dict:
+    active = accounts.active_username(ident)
+    logged_in = bool(ident.get("account_token") and ident.get("account_username"))
+    return {
+        "ok": True,
+        "username": active,
+        "guest_username": str(ident.get("guest_username") or active),
+        "account_username": str(ident.get("account_username") or ""),
+        "logged_in": logged_in,
+        "device_id": str(ident.get("device_id") or ""),
+        "device_name": str(ident.get("device_name") or ""),
+    }
+
+
+def _account_http_status(exc: Exception) -> int:
+    text = str(exc)
+    for code in (409, 401, 403, 404, 400):
+        if "HTTP %d" % code in text:
+            return code
+    return 502
+
+
+def _panel_account_call(server: str, path: str, *, body: dict | None = None,
+                        user_token: str = "", method: str = "GET",
+                        timeout: float = 30.0) -> dict:
+    token = _public_proxy_token(server)
+    return local_probe.api_request(
+        server, path, user="admin", password="", token=token,
+        method=method, body=body, timeout=timeout, user_token=user_token)
 
 
 class LocalHandler(BaseHTTPRequestHandler):
@@ -4375,6 +4567,96 @@ class LocalHandler(BaseHTTPRequestHandler):
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _identity(self) -> dict:
+        ident = getattr(self.server, "identity", None)
+        if isinstance(ident, dict):
+            return ident
+        ident_dir = getattr(self.server, "identity_dir", "") or ""
+        if ident_dir:
+            ident = accounts.load_identity(ident_dir)
+        else:
+            ident = accounts.empty_identity()
+        self.server.identity = ident
+        return ident
+
+    def _identity_dir(self) -> str:
+        ident_dir = getattr(self.server, "identity_dir", "") or ""
+        if ident_dir:
+            return ident_dir
+        runtime = getattr(self.server, "runtime_info", {}) or {}
+        return str(runtime.get("data_dir") or "")
+
+    def _save_identity(self, ident: dict, server: str | None = None) -> None:
+        self.server.identity = ident
+        ident_dir = self._identity_dir()
+        if ident_dir:
+            try:
+                accounts.save_identity(ident_dir, ident)
+                saved = load_saved_settings(ident_dir)
+                saved["client"] = accounts.active_username(ident)
+                if server and _is_secure_update_url(str(server)):
+                    saved["server"] = str(server).strip().rstrip("/")
+                save_saved_settings(ident_dir, saved)
+            except OSError:
+                pass
+
+    def _account_server(self, body: dict | None = None) -> str:
+        raw = str((body or {}).get("server") or "").strip().rstrip("/")
+        if not raw:
+            ident_dir = self._identity_dir()
+            if ident_dir:
+                raw = str(load_saved_settings(ident_dir).get("server") or "")
+        if not raw:
+            raw = str(getattr(self.server, "default_server", DEFAULT_SERVER))
+        raw = raw.strip().rstrip("/")
+        if not raw or not _is_secure_update_url(raw):
+            raise ValueError("آدرس پنل معتبر نیست")
+        return raw
+
+    def _account_token_for(self, server: str, client: str) -> str:
+        """Session token for a logged-in account, only for its own profile/server.
+
+        The panel protects registered profiles; every local GUI endpoint that
+        reads/exports them must forward this token instead of falling back to
+        the public probe token (which intentionally gets HTTP 401).
+        """
+        ident = self._identity()
+        token = str(ident.get("account_token") or "").strip()
+        account = str(ident.get("account_username") or "").strip()
+        if not token or not account or not client:
+            return ""
+        try:
+            if accounts.username_key(client) != accounts.username_key(account):
+                return ""
+        except accounts.AccountError:
+            return ""
+        requested_server = str(server or "").strip().rstrip("/")
+        account_server = str(ident.get("account_server") or "").strip().rstrip("/")
+        if not account_server:
+            try:
+                account_server = self._account_server()
+            except ValueError:
+                account_server = ""
+        if not account_server:
+            return ""
+        if requested_server and requested_server != account_server:
+            return ""
+        return token
+
+    def _with_account_token(self, creds: dict, params: dict) -> dict:
+        """Return a copy of creds with the account session token restored."""
+        out = dict(creds or {})
+        server = str(out.get("server") or (params or {}).get("server") or "").strip().rstrip("/")
+        client = str((params or {}).get("client") or out.get("client") or "").strip()
+        token = str(out.get("account_token") or "").strip()
+        if not token and server and client:
+            token = self._account_token_for(server, client)
+        if token:
+            out["account_token"] = token
+        if server and not out.get("server"):
+            out["server"] = server
+        return out
+
     def do_GET(self):                              # noqa: N802
         if not self._guard_request():
             return
@@ -4382,7 +4664,13 @@ class LocalHandler(BaseHTTPRequestHandler):
         if parsed.path in ("/", "/index.html"):
             client_name = getattr(self.server, "default_client", "local")
             default_server = getattr(self.server, "default_server", DEFAULT_SERVER)
-            return self._send_html(build_page(default_server, client_name))
+            ident = getattr(self.server, "identity", None)
+            if isinstance(ident, dict):
+                client_name = accounts.active_username(ident) or client_name
+                device_name = str(ident.get("device_name") or "")
+            else:
+                device_name = ""
+            return self._send_html(build_page(default_server, client_name, device_name))
         if parsed.path in ("/favicon.ico", "/logo.png"):
             name = "proxgate.ico" if parsed.path == "/favicon.ico" else "proxgate.png"
             path = asset_path(name)
@@ -4450,11 +4738,29 @@ class LocalHandler(BaseHTTPRequestHandler):
             except Exception as exc:               # noqa: BLE001
                 return self._send_json(500, {"ok": False, "error": str(exc)[:200]})
             return self._send_json(200, report)
+        if parsed.path in ("/api/identity", "/api/account/status"):
+            ident = self._identity()
+            data = public_identity(ident)
+            data["devices"] = []
+            if parsed.path.endswith("/status") and data["logged_in"]:
+                try:
+                    server = self._account_server()
+                    res = _panel_account_call(
+                        server, "/api/local/account/devices",
+                        user_token=str(ident.get("account_token") or ""))
+                    data["devices"] = res.get("devices") or []
+                except Exception as exc:           # noqa: BLE001
+                    data["devices_error"] = str(exc)[:180]
+            return self._send_json(200, data)
         if parsed.path == "/api/state":
             with GEMINI_LOCK:
                 gem = dict(GEMINI_INFO)
             snap = STATE.snapshot()
             snap["gemini"] = gem
+            try:
+                snap["identity"] = public_identity(self._identity())
+            except Exception:                  # noqa: BLE001
+                pass
             serv = dict(getattr(self.server, "runtime_info", {}) or {})
             snap["runtime"] = {
                 "mode": serv.get("mode"),
@@ -4499,20 +4805,27 @@ class LocalHandler(BaseHTTPRequestHandler):
             if not token and not password:
                 return self._send_json(400, {"ok": False,
                                              "error": "کد دسترسی تست در دسترس نیست؛ اتصال را بررسی کنید"})
+            account_token = self._account_token_for(server, client)
+            if not account_token and same_server:
+                account_token = str(creds.get("account_token") or "")
             query = "/api/local/results?only=success&client=%s&network=%s" % (
                 urllib.parse.quote(client), urllib.parse.quote(network))
             try:
                 res = local_probe.api_request(
-                    server, query, user=user, password=password, token=token, timeout=60)
+                    server, query, user=user, password=password, token=token, timeout=60,
+                    user_token=account_token)
             except Exception as exc:               # noqa: BLE001
                 return self._send_json(502, {"ok": False,
                                              "error": "دریافت موفق‌های قبلی ناموفق بود: %s" % str(exc)[:180]})
             if not STATE.running:
                 with STATE.lock:
                     STATE.creds = {"server": server, "token": token,
-                                   "user": user, "password": password}
+                                   "user": user, "password": password,
+                                   "account_token": account_token}
                     merged = dict(STATE.params)
                     merged.update({"server": server, "client": client, "network": network})
+                    if not merged.get("device_id"):
+                        merged["device_id"] = str(creds.get("device_id") or "")
                     STATE.params = merged
             return self._send_json(200, {
                 "ok": True,
@@ -4528,6 +4841,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             with STATE.lock:
                 creds = dict(STATE.creds)
                 params = dict(STATE.params)
+            creds = self._with_account_token(creds, params)
             if not creds.get("server"):
                 return self._send_json(400, {"ok": False, "error": "ابتدا تست را شروع کنید یا موفق‌های قبلی را بارگذاری کنید"})
             if not tag:
@@ -4554,6 +4868,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             with STATE.lock:
                 creds = dict(STATE.creds)
                 params = dict(STATE.params)
+            creds = self._with_account_token(creds, params)
             if not creds.get("server"):
                 return self._send_json(400, {"ok": False,
                                              "error": "ابتدا تست را شروع کنید یا موفق‌های قبلی را بارگذاری کنید"})
@@ -4566,6 +4881,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             with STATE.lock:
                 creds = dict(STATE.creds)
                 params = dict(STATE.params)
+            creds = self._with_account_token(creds, params)
             if not creds.get("server"):
                 return self._send_json(400, {"ok": False,
                                              "error": "ابتدا تست را شروع کنید یا موفق‌های قبلی را بارگذاری کنید"})
@@ -4588,6 +4904,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             with STATE.lock:
                 creds = dict(STATE.creds)
                 params = dict(STATE.params)
+            creds = self._with_account_token(creds, params)
             if not creds.get("server"):
                 return self._send_json(400, {"ok": False, "error": "ابتدا تست را شروع کنید"})
             try:
@@ -4603,6 +4920,7 @@ class LocalHandler(BaseHTTPRequestHandler):
             with STATE.lock:
                 creds = dict(STATE.creds)
                 params = dict(STATE.params)
+            creds = self._with_account_token(creds, params)
             if not creds.get("server"):
                 return self._send_json(400, {"ok": False, "error": "ابتدا تست را شروع کنید"})
             buffer = io.BytesIO()
@@ -4618,7 +4936,8 @@ class LocalHandler(BaseHTTPRequestHandler):
                             "/api/local/results?client=" + urllib.parse.quote(str(params.get("client") or ""))
                             + "&network=" + urllib.parse.quote(str(params.get("network") or "unknown")),
                             user=creds.get("user", ""), password=creds.get("password", ""),
-                            token=creds.get("token", ""), timeout=60)
+                            token=creds.get("token", ""), timeout=60,
+                            user_token=creds.get("account_token", ""))
                         regions = ((info.get("summary") or {}).get("regions") or {})
                     except Exception:              # noqa: BLE001
                         regions = {}
@@ -4681,16 +5000,138 @@ class LocalHandler(BaseHTTPRequestHandler):
             return self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
         parsed = urllib.parse.urlsplit(self.path)
         body = self._read_json()
+        if parsed.path in ("/api/account/register", "/api/account/login",
+                           "/api/account/logout", "/api/identity/username",
+                           "/api/identity/device-name"):
+            try:
+                server = self._account_server(body)
+                ident = self._identity()
+                if parsed.path in ("/api/account/register", "/api/account/login"):
+                    username = str(body.get("username") or accounts.active_username(ident)).strip()
+                    password = str(body.get("password") or "")
+                    endpoint = ("/api/local/account/register"
+                                if parsed.path.endswith("register") else "/api/local/account/login")
+                    resp = _panel_account_call(
+                        server, endpoint, method="POST",
+                        body={"username": username, "password": password,
+                              "device_id": ident.get("device_id") or "",
+                              "device_name": ident.get("device_name") or "",
+                              "network": str(body.get("network") or "unknown")})
+                    ident["account_username"] = str(
+                        (resp.get("user") or {}).get("username") or username)
+                    ident["account_token"] = str(resp.get("token") or "")
+                    ident["account_server"] = server
+                    self._save_identity(ident, server=server)
+                    return self._send_json(200, {
+                        "ok": True, "identity": public_identity(ident),
+                        "user": resp.get("user") or {},
+                        "devices": resp.get("devices") or [],
+                    })
+                if parsed.path == "/api/account/logout":
+                    if ident.get("account_token"):
+                        try:
+                            _panel_account_call(
+                                server, "/api/local/account/logout", method="POST",
+                                body={}, user_token=str(ident.get("account_token") or ""))
+                        except Exception:          # noqa: BLE001
+                            pass
+                    old_account = str(ident.get("account_username") or "")
+                    ident["account_username"] = ""
+                    ident["account_token"] = ""
+                    ident["account_server"] = ""
+                    if (not ident.get("guest_username") or accounts.username_key(
+                            str(ident.get("guest_username") or "")) == accounts.username_key(old_account)):
+                        ident["guest_username"] = accounts.default_username()
+                    self._save_identity(ident, server=server)
+                    return self._send_json(200, {"ok": True,
+                                                 "identity": public_identity(ident)})
+                if parsed.path == "/api/identity/username":
+                    new_name = str(body.get("username") or body.get("new_username") or "").strip()
+                    if ident.get("account_token") and ident.get("account_username"):
+                        resp = _panel_account_call(
+                            server, "/api/local/account/rename", method="POST",
+                            body={"username": new_name},
+                            user_token=str(ident.get("account_token") or ""))
+                        ident["account_username"] = str(
+                            (resp.get("user") or {}).get("username") or new_name)
+                        ident["account_server"] = server
+                    else:
+                        resp = _panel_account_call(
+                            server, "/api/local/account/guest/rename", method="POST",
+                            body={"old_username": ident.get("guest_username") or "",
+                                  "new_username": new_name,
+                                  "device_id": ident.get("device_id") or "",
+                                  "device_name": ident.get("device_name") or "",
+                                  "network": str(body.get("network") or "unknown")})
+                        ident["guest_username"] = str(
+                            (resp.get("user") or {}).get("username") or new_name)
+                    self._save_identity(ident, server=server)
+                    return self._send_json(200, {"ok": True,
+                                                 "identity": public_identity(ident)})
+                if parsed.path == "/api/identity/device-name":
+                    new_device_name = accounts.normalize_device_name(
+                        body.get("device_name") or "", fallback=ident.get("device_name") or "")
+                    ident["device_name"] = new_device_name
+                    if ident.get("account_token") and ident.get("account_username"):
+                        try:
+                            _panel_account_call(
+                                server, "/api/local/account/device/rename", method="POST",
+                                body={"device_id": ident.get("device_id") or "",
+                                      "device_name": new_device_name},
+                                user_token=str(ident.get("account_token") or ""))
+                        except Exception:          # noqa: BLE001
+                            pass
+                    self._save_identity(ident, server=server)
+                    return self._send_json(200, {"ok": True,
+                                                 "identity": public_identity(ident)})
+            except accounts.AccountError as exc:
+                return self._send_json(400, {"ok": False, "error": str(exc)})
+            except ValueError as exc:
+                return self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:               # noqa: BLE001
+                return self._send_json(_account_http_status(exc),
+                                       {"ok": False, "error": str(exc)[:240]})
         if parsed.path == "/api/start":
             with STATE.lock:
                 if STATE.running:
                     return self._send_json(409, {"ok": False, "error": "یک تست در حال اجراست"})
+            ident = self._identity()
+            request_body = dict(body)
+            if not request_body.get("username") and not request_body.get("client"):
+                request_body["username"] = accounts.active_username(ident)
+            if not request_body.get("device_id"):
+                request_body["device_id"] = ident.get("device_id") or ""
+            if not request_body.get("device_name"):
+                request_body["device_name"] = ident.get("device_name") or ""
+            requested = str(request_body.get("username") or request_body.get("client") or "").strip()
+            if not str(request_body.get("account_token") or "").strip():
+                account_token = self._account_token_for(
+                    str(request_body.get("server") or "").strip().rstrip("/"), requested)
+                if account_token:
+                    request_body["account_token"] = account_token
             try:
-                params, creds = parse_start_request(body)
+                params, creds = parse_start_request(request_body)
             except ValueError as exc:
                 return self._send_json(400, {"ok": False, "error": str(exc)})
+            if not creds.get("account_token"):
+                try:
+                    local_probe.api_request(
+                        params["server"], "/api/local/account/guest",
+                        user=creds["user"], password=creds["password"],
+                        token=creds["token"], timeout=20, method="POST",
+                        body={"username": params["username"],
+                              "device_id": params["device_id"],
+                              "device_name": params["device_name"],
+                              "network": params["network"]})
+                except Exception as exc:           # noqa: BLE001
+                    status = _account_http_status(exc)
+                    return self._send_json(status, {
+                        "ok": False,
+                        "error": "ثبت نام کاربری این دستگاه ناموفق بود: %s" % str(exc)[:220]})
             runtime = getattr(self.server, "runtime_info", {}) or {}
-            save_saved_settings(runtime.get("data_dir") or local_probe.default_data_dir(), body)
+            request_body.setdefault("client", params["client"])
+            save_saved_settings(runtime.get("data_dir") or local_probe.default_data_dir(),
+                                request_body)
             STOP_EVENT.clear()
             STATE.update(running=True, phase="starting", message="در حال شروع…", error="",
                          results=[], done=0, total=0, summary={}, last_run=None,
@@ -4778,11 +5219,13 @@ class LocalServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address, handler, *, default_server: str, default_client: str,
-                 runtime_info: dict | None = None):
+                 runtime_info: dict | None = None, identity: dict | None = None):
         super().__init__(address, handler)
         self.default_server = default_server
         self.default_client = default_client
         self.runtime_info = runtime_info or {}
+        self.identity = dict(identity) if isinstance(identity, dict) else None
+        self.identity_dir = str((self.runtime_info or {}).get("data_dir") or "")
 
 
 def _relaunch_args(raw_args: list, host: str, port: int) -> list:
@@ -4978,15 +5421,16 @@ def main(argv=None) -> int:
             saved_server = load_saved_settings(data_dir).get("server") or args.server
             threading.Thread(target=_auto_update_loop,
                              args=(str(saved_server), data_dir), daemon=True).start()
-        client_name = args.client or "local"
+        identity = accounts.load_identity(data_dir)
+        client_name = args.client or accounts.active_username(identity)
         try:
             server = LocalServer((args.host, args.port), LocalHandler,
                                  default_server=args.server, default_client=client_name,
-                                 runtime_info=runtime)
+                                 runtime_info=runtime, identity=identity)
         except OSError:
             server = LocalServer((args.host, 0), LocalHandler,
                                  default_server=args.server, default_client=client_name,
-                                 runtime_info=runtime)
+                                 runtime_info=runtime, identity=identity)
         port = server.server_address[1]
         runtime["launch_args"] = _relaunch_args(raw_args, args.host, port)
         write_instance_info(data_dir, {"pid": os.getpid(), "host": args.host,

@@ -448,6 +448,15 @@ pre.logs{font-size:12px;line-height:1.7}
       <div id="localLast"></div>
       <div class="tablewrap"><table id="localTable"></table></div>
     </div>
+    <div class="panel">
+      <h2>کاربران، نام‌های کاربری و دستگاه‌ها <span class="count" id="usersSummary"></span></h2>
+      <p class="muted" style="font-size:12px;margin-top:0">
+        هر نصب یک نام کاربری پیش‌فرض در دیتابیس دارد. نام کاربری یکتاست (بدون حساسیت به بزرگی/کوچکی حروف)؛
+        کاربر می‌تواند نام کاربری را تغییر دهد یا با گذاشتن رمز آن را ثبت‌نام کند تا دستگاه‌های دیگر (مثل گوشی) با همان حساب وارد شوند.
+        <a href="local-client/account/" target="_blank" rel="noopener">صفحهٔ عمومی حساب و همگام‌سازی موبایل ↗</a>
+      </p>
+      <div class="tablewrap"><table id="usersTable"></table></div>
+    </div>
   </div>
 
   <div id="tab-proxy" class="hidden">
@@ -1418,6 +1427,48 @@ pre.logs{font-size:12px;line-height:1.7}
     finally { state.loadingConfig = false; }
   }
 
+  async function loadUsers(){
+    try {
+      const data = await api('/api/users');
+      const table = $('usersTable');
+      if (!table) return;
+      table.innerHTML = '<thead><tr><th>نام کاربری</th><th>وضعیت</th><th>دستگاه‌ها</th><th>پروفایل‌ها</th><th>تست / سالم / متصل</th><th>آخرین فعالیت</th></tr></thead>';
+      const tbody = document.createElement('tbody');
+      const users = data.users || [];
+      for (const u of users) {
+        const tr = document.createElement('tr');
+        const tdName = document.createElement('td'); tdName.className = 'mono'; tdName.textContent = u.username || '';
+        const tdType = document.createElement('td');
+        const badge = document.createElement('span'); badge.className = 'badge ' + (u.is_registered ? 'ok' : '');
+        badge.textContent = u.is_registered ? 'ثبت‌شده (رمزدار)' : 'مهمان';
+        tdType.appendChild(badge);
+        const tdDevices = document.createElement('td');
+        const devices = u.devices || [];
+        tdDevices.textContent = devices.length
+          ? devices.map(d => (d.device_name || d.device_id) + ' (' + d.device_id + ')').join(' • ')
+          : '—';
+        const tdProfiles = document.createElement('td'); tdProfiles.textContent = String(u.profiles || 0);
+        const c = u.counts || {};
+        const tdCounts = document.createElement('td');
+        tdCounts.textContent = (c.tested || 0) + ' / ' + (c.ok || 0) + ' / ' + (c.connected || 0);
+        const tdLast = document.createElement('td'); tdLast.className = 'muted';
+        tdLast.textContent = u.last_activity || u.updated_at || '—';
+        tr.append(tdName, tdType, tdDevices, tdProfiles, tdCounts, tdLast);
+        tbody.appendChild(tr);
+      }
+      if (!users.length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td'); td.colSpan = 6; td.className = 'muted';
+        td.textContent = 'هنوز کاربری ثبت نشده است.';
+        tr.appendChild(td); tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      const counts = data.counts || {};
+      const sum = $('usersSummary');
+      if (sum) sum.textContent = (counts.total || 0) + ' کاربر • ' + (counts.registered || 0) + ' ثبت‌شده • ' + (counts.guest || 0) + ' مهمان • ' + (counts.devices || 0) + ' دستگاه';
+    } catch (e) { /* keep previous table on poll errors */ }
+  }
+
   async function loadLogs(){
     try {
       const res = await api('/api/logs?lines=300');
@@ -1460,7 +1511,7 @@ pre.logs{font-size:12px;line-height:1.7}
     if (name === 'config' && !state.loadingConfig) loadConfig();
     if (name === 'logs') loadLogs();
     if (name === 'pool') refreshStatus();
-    if (name === 'local') loadLocalResults(false);
+    if (name === 'local') { loadLocalResults(false); loadUsers(); }
   }
 
   $('tabs').addEventListener('click', (ev) => {
@@ -1550,7 +1601,7 @@ pre.logs{font-size:12px;line-height:1.7}
   $('btnCopyPublicUrl').addEventListener('click', () => copyText($('sharePublicUrl').textContent, 'لینک عمومی کپی شد'));
   $('btnCopyToken').addEventListener('click', () => copyText($('shareToken').textContent, 'توکن تست کپی شد'));
 
-  $('btnLocalRefresh').addEventListener('click', () => loadLocalResults(true, state.localClient));
+  $('btnLocalRefresh').addEventListener('click', () => { loadLocalResults(true, state.localClient); loadUsers(); });
 
   $('btnAddSource').addEventListener('click', () => {
     const c = readConfigForm();
@@ -2512,6 +2563,7 @@ code{
     </div>
     <div class="secondary">
       <span class="lbl">گزینه‌های دیگر:</span>
+      <a class="btn small" href="__PREFIX__/local-client/account/">حساب کاربری و همگام‌سازی موبایل</a>
       <a class="btn small" href="__PREFIX__/local-client/local_probe.py">اسکریپت پایتون برای خط فرمان</a>
       <a class="btn small" href="__PREFIX__/local-client/update.json">اطلاعات آخرین نسخه</a>
       <a class="btn small" href="__PREFIX__/">ورود مدیر به پنل</a>
@@ -2597,6 +2649,328 @@ code{
     <span>نسخهٔ <span class="mono">v__VERSION__</span> • مسیر پنل: <span class="mono">__PREFIX__/</span></span>
   </footer>
 </div>
+</body>
+</html>
+"""
+
+
+ACCOUNT_PAGE = r"""<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>حساب کاربری و همگام‌سازی — ProxGate</title>
+<link rel="icon" href="__PREFIX__/local-client/favicon.ico">
+<link rel="preload" href="__PREFIX__/local-client/fonts/Vazirmatn-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:"Vazirmatn";src:url("__PREFIX__/local-client/fonts/Vazirmatn-Variable.woff2") format("woff2");font-weight:100 900;font-style:normal;font-display:swap}
+:root{--bg:#070c12;--bg2:#0c141e;--panel:#101a26;--line:rgba(125,168,200,.18);--text:#e9f1fa;--muted:#8ba0b8;--accent:#2dd4bf;--ok:#34d399;--bad:#f87171;--warn:#fbbf24;--mono:ui-monospace,"Cascadia Code",Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;color:var(--text);font-family:"Vazirmatn","Segoe UI",Tahoma,sans-serif;font-size:14px;line-height:1.8;background:radial-gradient(900px 500px at 88% -10%,rgba(45,212,191,.16),transparent 55%),radial-gradient(700px 420px at 5% 0%,rgba(56,189,248,.12),transparent 52%),var(--bg);background-attachment:fixed}
+a{color:var(--accent);text-decoration:none}
+.wrap{max-width:880px;margin:0 auto;padding:22px 14px 50px}
+.hero{display:flex;gap:12px;align-items:center;margin-bottom:14px}
+.hero img{width:54px;height:54px;border-radius:14px}
+h1{font-size:20px;margin:0}
+.sub{color:var(--muted);font-size:12px}
+.card{background:linear-gradient(180deg,var(--panel),var(--bg2));border:1px solid var(--line);border-radius:16px;padding:16px;margin-bottom:14px;box-shadow:0 14px 36px rgba(0,0,0,.25)}
+h2{font-size:15px;margin:0 0 10px}
+.muted{color:var(--muted);font-size:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+input,select{width:100%;padding:10px;border-radius:10px;border:1px solid var(--line);background:#0b131d;color:var(--text);font-family:inherit;font-size:14px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button,.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 13px;border-radius:10px;border:1px solid var(--line);background:#132133;color:var(--text);font-family:inherit;font-size:13px;cursor:pointer;min-height:40px}
+button.primary,.btn.primary{background:linear-gradient(135deg,#14b8a6,#0ea5e9);border-color:transparent;color:#04121a;font-weight:700}
+button.danger{border-color:rgba(248,113,113,.4);color:#fecaca;background:rgba(248,113,113,.08)}
+button:disabled{opacity:.55;cursor:not-allowed}
+.msg{margin-top:10px;font-size:12.5px;min-height:20px}
+.msg.bad{color:var(--bad)}.msg.ok{color:var(--ok)}
+.pill{display:inline-block;padding:2px 9px;border-radius:999px;border:1px solid var(--line);font-size:11px;color:var(--muted)}
+.devices{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.device{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:rgba(255,255,255,.02);font-size:12px}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th,td{padding:8px 7px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th{color:var(--muted);font-weight:600}
+.mono{font-family:var(--mono);direction:ltr;unicode-bidi:embed}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+.hidden{display:none!important}
+.stat{display:inline-flex;gap:6px;align-items:center;padding:5px 9px;border:1px solid var(--line);border-radius:10px;font-size:12px;margin:2px}
+.guide{font-size:12px;color:var(--muted);line-height:1.9}
+code{font-family:var(--mono);direction:ltr;unicode-bidi:embed;background:#0b131d;padding:2px 6px;border-radius:6px;border:1px solid var(--line);font-size:11.5px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <img src="__PREFIX__/local-client/logo.png" alt="ProxGate">
+    <div>
+      <h1>حساب کاربری و همگام‌سازی بین دستگاه‌ها</h1>
+      <div class="sub">استفادهٔ عادی بدون ثبت‌نام (حالت مهمان) است • نسخهٔ <span class="mono">__VERSION__</span></div>
+    </div>
+  </div>
+
+  <section class="card" id="authCard">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">ورود / ثبت‌نام حساب</h2>
+      <span class="pill" id="sessionBadge">در حال بررسی…</span>
+    </div>
+    <p class="guide" style="margin:8px 0 12px">
+      اگر روی لپ‌تاپ یا کامپیوتر نام کاربری خود را با گذاشتن رمز ثبت‌نام کنید، می‌توانید همین نام کاربری و رمز را در این صفحه روی گوشی وارد کنید
+      تا لیست کانفیگ‌های موفق تست‌شده روی هر دو دستگاه همگام شود. رمز شما هش‌شده در دیتابیس سرور نگهداری می‌شود.
+    </p>
+    <div class="grid">
+      <div><label for="username">نام کاربری</label><input id="username" dir="ltr" autocomplete="username" placeholder="user-xxxxxx" spellcheck="false"></div>
+      <div><label for="password">رمز عبور</label><input id="password" dir="ltr" type="password" autocomplete="current-password" placeholder="حداقل ۶ نویسه"></div>
+      <div><label for="deviceName">نام این دستگاه</label><input id="deviceName" placeholder="مثلاً گوشی من" autocomplete="off"></div>
+      <div><label for="network">شبکه / اپراتور فعلی</label>
+        <select id="network">
+          <option value="wifi">وای‌فای (WiFi)</option>
+          <option value="irancell">ایرانسل</option>
+          <option value="mci">همراه اول (MCI)</option>
+          <option value="other">سایر</option>
+        </select>
+      </div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="btnLogin">ورود به حساب</button>
+      <button id="btnRegister">ثبت‌نام با همین نام کاربری</button>
+      <button id="btnCheck" class="small">بررسی یکتایی نام کاربری</button>
+      <button id="btnLogout" class="danger hidden">خروج از حساب</button>
+    </div>
+    <div id="authMsg" class="msg"></div>
+    <div class="muted" style="font-size:11.5px;margin-top:6px">کاربر مهمان: با وارد کردن نام کاربری دلخواه و زدن «ثبت‌نام» رمز بگذارید، یا از نوار پایین همین صفحه برنامهٔ ویندوز را روی کامپیوتر نصب کنید تا نام کاربری پیش‌فرض ساخته شود.</div>
+  </section>
+
+  <section class="card hidden" id="accountCard">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">حساب <span class="mono" id="accountName"></span></h2>
+      <span class="pill" id="accountMode"></span>
+    </div>
+    <div class="row" style="margin-top:8px" id="summaryRow"></div>
+    <h2 style="margin-top:16px">دستگاه‌های متصل به این حساب</h2>
+    <div class="devices" id="devicesBox"></div>
+    <div class="grid" style="margin-top:10px">
+      <div><label for="newDeviceName">تغییر نام این دستگاه</label><div class="row"><input id="newDeviceName" placeholder="نام جدید دستگاه" style="flex:1"><button id="btnRenameDevice" class="small">ذخیره</button></div></div>
+    </div>
+    <div id="accountMsg" class="msg"></div>
+  </section>
+
+  <section class="card hidden" id="resultsCard">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">کانفیگ‌های موفق همگام‌شده</h2>
+      <button id="btnReloadResults" class="small">↻ بروزرسانی</button>
+    </div>
+    <div class="row" style="margin:10px 0">
+      <label style="margin:0">شبکه:</label>
+      <select id="filterNetwork" style="width:auto">
+        <option value="">همه شبکه‌ها</option>
+        <option value="wifi">وای‌فای</option>
+        <option value="irancell">ایرانسل</option>
+        <option value="mci">همراه اول</option>
+        <option value="other">سایر</option>
+      </select>
+      <button id="btnExport" class="small">⬇ دانلود خروجی base64 (متصل‌ها)</button>
+      <button id="btnExportFast" class="small">⬇ خروجی سریع</button>
+    </div>
+    <div id="resultsMsg" class="msg"></div>
+    <div class="tablewrap"><table id="resultsTable"></table></div>
+  </section>
+
+  <section class="card">
+    <h2>راهنمای سریع</h2>
+    <div class="guide">
+      <div>۱) روی کامپیوتر، در برنامهٔ <b>ProxGateLocal</b> در بخش «حساب کاربری» یک رمز بگذارید و «ثبت‌نام» را بزنید تا نام کاربری پیش‌فرض همان نصب، حساب ثبت‌شده شود.</div>
+      <div>۲) در همین صفحه روی گوشی، همان نام کاربری و رمز را وارد کنید و «ورود به حساب» را بزنید. نام کاربری در دیتابیس یکتاست؛ دو نفر نمی‌توانند یک نام کاربری را ثبت کنند.</div>
+      <div>۳) کانفیگ‌هایی که روی کامپیوتر یا گوشی تست و موفق می‌شوند در همان حساب ذخیره می‌شوند و در هر دو دستگاه دیده و خروجی گرفته می‌شوند. هر دستگاه با نام خودش در فهرست دستگاه‌ها ثبت می‌شود.</div>
+      <div>۴) اگر رمز نگذارید، برنامه در «حالت مهمان» کار می‌کند و نتایج فقط با همان نام کاربری پیش‌فرض همان نصب ذخیره می‌شود.</div>
+    </div>
+    <div class="row" style="margin-top:12px">
+      <a class="btn" href="__PREFIX__/local-client/">دانلود برنامهٔ ویندوز</a>
+      <a class="btn" href="__PREFIX__/local-client/local_probe.py">اسکریپت خط فرمان</a>
+      <a class="btn" href="__PREFIX__/">ورود مدیر به پنل</a>
+    </div>
+  </section>
+</div>
+
+<script>
+(function(){
+  const PREFIX = "__PREFIX__";
+  const API = PREFIX + "/api/local/account";
+  let probeToken = "";
+  let userToken = "";
+  let deviceId = localStorage.getItem("pg_device_id") || "";
+  if (!deviceId) {
+    const rand = (crypto && crypto.getRandomValues) ? Array.from(crypto.getRandomValues(new Uint8Array(6))).map(b => b.toString(16).padStart(2,"0")).join("") : String(Date.now()).slice(-10);
+    deviceId = "phone-" + rand;
+    localStorage.setItem("pg_device_id", deviceId);
+  }
+  userToken = localStorage.getItem("pg_user_token") || "";
+  const $ = (id) => document.getElementById(id);
+  function msg(id, text, kind) {
+    const el = $(id); if (!el) return;
+    el.textContent = text || "";
+    el.className = "msg" + (kind ? " " + kind : "");
+  }
+  async function loadConfig() {
+    if (probeToken) return;
+    const res = await fetch(PREFIX + "/local-client/config.json", {cache:"no-store"});
+    if (!res.ok) throw new Error("دریافت تنظیمات پنل ناموفق بود");
+    const data = await res.json();
+    probeToken = data.probe_token || "";
+  }
+  async function call(path, opts) {
+    opts = opts || {};
+    await loadConfig();
+    const headers = {"X-Probe-Token": probeToken};
+    if (userToken) headers["X-User-Token"] = userToken;
+    if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; headers["X-Requested-With"] = "proxgate-panel"; }
+    const res = await fetch(API + path, {method: opts.method || (opts.body !== undefined ? "POST" : "GET"),
+      headers, body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined, cache: "no-store"});
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {}; }
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || ("HTTP " + res.status));
+    }
+    return data;
+  }
+  function networkLabel(n) { return ({wifi:"وای‌فای", irancell:"ایرانسل", mci:"همراه اول", other:"سایر"})[n] || n || "—"; }
+  function esc(v) { return String(v === null || v === undefined ? "" : v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+  function num(v) { try { return Number(v || 0).toLocaleString("fa-IR"); } catch (e) { return String(v || 0); } }
+  function deviceInfo() {
+    return {device_id: deviceId, device_name: ($("deviceName").value || "").trim() || "گوشی", network: $("network").value || "wifi"};
+  }
+  function showLogged(data) {
+    $("authCard").classList.add("hidden");
+    $("accountCard").classList.remove("hidden");
+    $("resultsCard").classList.remove("hidden");
+    $("sessionBadge").textContent = "وارد شده";
+    $("accountName").textContent = data.user ? data.user.username : "";
+    $("accountMode").textContent = "حساب ثبت‌شده — همگام‌سازی فعال";
+    renderDevices(data.devices || []);
+  }
+  function showGuest() {
+    $("authCard").classList.remove("hidden");
+    $("accountCard").classList.add("hidden");
+    $("resultsCard").classList.add("hidden");
+    $("sessionBadge").textContent = "خارج از حساب";
+    $("btnLogout").classList.add("hidden");
+  }
+  function renderDevices(devices) {
+    const box = $("devicesBox"); box.innerHTML = "";
+    if (!devices.length) { box.textContent = "هنوز دستگاهی ثبت نشده است."; return; }
+    for (const d of devices) {
+      const row = document.createElement("div"); row.className = "device";
+      const left = document.createElement("span");
+      left.innerHTML = "<b>" + esc(d.device_name || d.device_id) + "</b> <span class='mono muted'>" + esc(d.device_id) + "</span>";
+      const right = document.createElement("span"); right.className = "muted";
+      const nets = (d.networks || []).map(networkLabel).join("، ");
+      right.textContent = (nets ? "شبکه‌ها: " + nets + " • " : "") + (d.last_seen_at ? "آخرین فعالیت: " + esc(d.last_seen_at) : "");
+      row.appendChild(left); row.appendChild(right); box.appendChild(row);
+    }
+  }
+  async function refreshAccount() {
+    if (!userToken) { showGuest(); return; }
+    try {
+      const me = await call("/me");
+      $("btnLogout").classList.remove("hidden");
+      showLogged({user: me.user, devices: me.devices || []});
+      await loadResults();
+    } catch (e) {
+      userToken = ""; localStorage.removeItem("pg_user_token"); localStorage.removeItem("pg_username");
+      showGuest(); msg("authMsg", "نشست منقضی شده است؛ دوباره وارد شوید.", "bad");
+    }
+  }
+  async function doAuth(path, okText) {
+    const info = deviceInfo();
+    msg("authMsg", "در حال ارتباط با سرور…");
+    try {
+      const data = await call(path, {body: {username: $("username").value.trim(), password: $("password").value, device_id: deviceId, device_name: info.device_name, network: info.network}});
+      userToken = data.token || ""; localStorage.setItem("pg_user_token", userToken);
+      localStorage.setItem("pg_username", (data.user || {}).username || $("username").value.trim());
+      $("password").value = "";
+      msg("authMsg", okText, "ok");
+      if (data.device && data.device.device_name) localStorage.setItem("pg_device_name", data.device.device_name);
+      await refreshAccount();
+    } catch (e) { msg("authMsg", e.message || String(e), "bad"); }
+  }
+  $("btnLogin").addEventListener("click", () => doAuth("/login", "ورود موفق بود."));
+  $("btnRegister").addEventListener("click", () => doAuth("/register", "حساب ساخته شد و همگام‌سازی فعال است."));
+  $("btnCheck").addEventListener("click", async () => {
+    try {
+      await loadConfig();
+      const res = await fetch(API + "/available?username=" + encodeURIComponent($("username").value.trim()), {headers: {"X-Probe-Token": probeToken}, cache:"no-store"});
+      const data = await res.json();
+      if (data.error) { msg("authMsg", data.error, "bad"); return; }
+      msg("authMsg", data.available ? "این نام کاربری آزاد است و در دیتابیس تکراری نیست." : "این نام کاربری قبلاً ثبت شده است؛ نام دیگری انتخاب کنید یا وارد شوید.", data.available ? "ok" : "bad");
+    } catch (e) { msg("authMsg", e.message || String(e), "bad"); }
+  });
+  $("btnLogout").addEventListener("click", async () => {
+    try { await call("/logout", {body: {}}); } catch (e) {}
+    userToken = ""; localStorage.removeItem("pg_user_token"); localStorage.removeItem("pg_username");
+    showGuest(); msg("authMsg", "از حساب خارج شدید.", "ok");
+  });
+  $("btnRenameDevice").addEventListener("click", async () => {
+    const name = ($("newDeviceName").value || "").trim();
+    if (!name) { msg("accountMsg", "نام جدید دستگاه را وارد کنید.", "bad"); return; }
+    try {
+      const data = await call("/device/rename", {body: {device_id: deviceId, device_name: name}});
+      msg("accountMsg", "نام دستگاه ذخیره شد.", "ok");
+      renderDevices(data.devices || []);
+      $("newDeviceName").value = "";
+    } catch (e) { msg("accountMsg", e.message || String(e), "bad"); }
+  });
+  async function loadResults() {
+    const net = $("filterNetwork").value || "";
+    msg("resultsMsg", "در حال دریافت لیست همگام‌شده…");
+    try {
+      const data = await call("/results?only=success" + (net ? "&network=" + encodeURIComponent(net) : ""));
+      const results = data.results || [];
+      const summary = data.summary || {};
+      $("summaryRow").innerHTML = "";
+      for (const [label, val] of [["تست‌شده", summary.tested], ["سالم", summary.ok], ["متصل", summary.connected], ["سریع", summary.fast], ["گوگل", summary.google], ["جمینای", summary.gemini]]) {
+        const s = document.createElement("span"); s.className = "stat";
+        s.innerHTML = esc(label) + ": <b>" + esc(num(val || 0)) + "</b>"; $("summaryRow").appendChild(s);
+      }
+      const table = $("resultsTable"); table.innerHTML = "<thead><tr><th>#</th><th>تگ</th><th>سرور</th><th>شبکه</th><th>پینگ</th><th>سرعت</th><th>کشور</th><th>وضعیت</th><th>دستگاه</th></tr></thead>";
+      const tb = document.createElement("tbody");
+      results.forEach((r, idx) => {
+        const tr = document.createElement("tr");
+        const bad = !r.ok;
+        tr.innerHTML = "<td>" + esc(num(idx + 1)) + "</td><td class='mono'>" + esc(r.tag || "") + "</td><td class='mono'>" + esc((r.server || "") + (r.port ? ":" + r.port : "")) + "</td><td>" + esc(networkLabel(r.network)) + "</td><td>" + (r.latency_ms != null ? esc(Math.round(r.latency_ms)) + " ms" : "—") + "</td><td>" + (r.speed_mbps != null ? esc(Number(r.speed_mbps).toFixed(2)) + " Mbps" : "—") + "</td><td>" + esc(r.country || "—") + "</td><td class='" + (bad ? "bad" : "ok") + "'>" + (bad ? "ناموفق" : "سالم") + "</td><td>" + esc(r.device_name || r.client || "—") + "</td>";
+        tb.appendChild(tr);
+      });
+      table.appendChild(tb);
+      if (!results.length) $("resultsTable").innerHTML = "<tbody><tr><td class='muted'>هنوز کانفیگ موفقی در این حساب ثبت نشده است. یک تست روی کامپیوتر یا گوشی اجرا کنید.</td></tr></tbody>";
+      msg("resultsMsg", (data.profile ? "پروفایل: " + data.profile + " • " : "") + num(results.length) + " کانفیگ موفق همگام‌شده", "ok");
+    } catch (e) { msg("resultsMsg", e.message || String(e), "bad"); }
+  }
+  async function exportCats(category) {
+    try {
+      const net = $("filterNetwork").value || "";
+      const data = await call("/export?format=base64&category=" + encodeURIComponent(category) + (net ? "&network=" + encodeURIComponent(net) : ""));
+      const blob = new Blob([data.content || ""], {type: "text/plain;charset=utf-8"});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a"); a.href = url;
+      a.download = "proxgate-account-" + category + "-sub.txt";
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      msg("resultsMsg", "خروجی " + category + " آماده شد (" + num(data.count || 0) + " کانفیگ).", "ok");
+    } catch (e) { msg("resultsMsg", e.message || String(e), "bad"); }
+  }
+  $("btnExport").addEventListener("click", () => exportCats("connected"));
+  $("btnExportFast").addEventListener("click", () => exportCats("fast"));
+  $("btnReloadResults").addEventListener("click", loadResults);
+  $("filterNetwork").addEventListener("change", loadResults);
+  $("btnLogout").classList.add("hidden");
+  const savedName = localStorage.getItem("pg_username") || "";
+  if (savedName) $("username").value = savedName;
+  const savedDeviceName = localStorage.getItem("pg_device_name") || "";
+  if (savedDeviceName) $("deviceName").value = savedDeviceName;
+  refreshAccount();
+})();
+</script>
 </body>
 </html>
 """
