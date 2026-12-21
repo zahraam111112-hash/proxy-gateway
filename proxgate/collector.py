@@ -130,7 +130,7 @@ async def run_cycle(
     result.harvest = [
         {"tag": link.tag, "raw": link.raw}
         for link in links if link.raw
-    ][:4000]
+    ][:10000]
     logger.info("fetched %d unique links (%d parse problems, %d blacklisted)",
                 len(links), len(problems), result.blacklisted)
 
@@ -190,16 +190,22 @@ async def run_cycle(
             result.skipped_dead, len(cached_results), len(due_links))
 
     # Cheap first cut so a huge harvest does not mean a huge process count.
+    # New/unseen links get first claim on the budget (up to 75% of it): once
+    # server memory fills with cached ok tags, an all-due-first budget would
+    # revalidate old configs forever and never try freshly harvested links.
     budget = max(0, int(max_test))
-    if len(due_links) > budget:
-        due_links = due_links[:budget]
-    fresh_budget = max(0, budget - len(due_links))
     exclude = set(blacklist) | dead_tags | cached_tags | due_tags
-    fresh = sample_fairly(fetch, fresh_budget, exclude=exclude) if fresh_budget else []
-    candidates = due_links + fresh
-    if due_links:
-        logger.info("revalidating %d cached config(s); %d new candidate(s)",
-                    len(due_links), len(fresh))
+    fresh_cap = max(1, int(budget * 0.75)) if budget else 0
+    fresh = sample_fairly(fetch, fresh_cap, exclude=exclude) if fresh_cap else []
+    # Prefer due configs that are still in the current harvest, then older
+    # remembered winners, for whatever budget remains.
+    due_links.sort(key=lambda l: 0 if l.tag in links_by_tag else 1)
+    remaining = max(0, budget - len(fresh))
+    due_selected = due_links[:remaining]
+    candidates = fresh + due_selected
+    if fresh or due_selected:
+        logger.info("testing %d new candidate(s) + %d due cached config(s) (%d due available)",
+                    len(fresh), len(due_selected), len(due_links))
     if not candidates and not cached_results:
         logger.error("no candidates left after memory filtering; keeping the previous config")
         return result

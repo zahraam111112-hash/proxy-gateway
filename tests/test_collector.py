@@ -348,3 +348,29 @@ async def test_cached_only_cycle_does_not_retest_or_restart(tmp_path, wired, mon
     assert result.tested == 0
     assert result.working == 1
     assert result.written is False
+
+
+async def test_fresh_links_are_not_starved_by_due_cached_memory(tmp_path, wired, monkeypatch):
+    wired["fetch"] = "\n".join([LINK.raw, LINK2.raw])
+    tested = []
+
+    async def fake_test_many(links, **kw):
+        tested.extend(link.tag for link in links)
+        return []
+
+    monkeypatch.setattr(collector, "test_many", fake_test_many)
+    old = time.time() - 500 * 60
+    memory = {}
+    for i in range(12):
+        raw = "vless://u@9.9.9.%d:443?security=tls&sni=old%d.com#o%d" % (i + 1, i, i)
+        link = parse_link(raw)
+        memory[link.tag] = {
+            "status": "ok", "epoch": old, "latency_ms": 10.0,
+            "raw": raw, "country": "US", "region": "north-america",
+        }
+    result = await _cycle(tmp_path, test_memory=memory, retest_ok_minutes=1,
+                          max_test=4, cf_rescue=False)
+    assert LINK.tag in tested and LINK2.tag in tested
+    assert len(tested) <= 4
+    # 75% of the budget may go to fresh links; the rest to due revalidation.
+    assert len(tested) <= 4 and any(t not in (LINK.tag, LINK2.tag) for t in tested)

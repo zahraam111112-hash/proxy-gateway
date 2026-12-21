@@ -5,6 +5,21 @@
 # The management panel edits this file (the copy on the state volume).
 
 sources:
+  # High-quality auto-updated feeds recommended by Gemini-Config-Checker
+  # (0xRadikal tiers, refreshed about every 15 minutes). Listed first so the
+  # sampler and the local-probe candidate order prefer them.
+  - name: r0x-top100
+    url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/top100.txt
+
+  - name: r0x-google
+    url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/google/configs.txt
+
+  - name: r0x-secure
+    url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/secure/configs.txt
+
+  - name: r0x-verified
+    url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs.txt
+
   - name: barry-far-sub1
     url: https://raw.githubusercontent.com/barry-far/V2ray-config/main/Sub1.txt
 

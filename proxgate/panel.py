@@ -403,15 +403,21 @@ class PanelController:
             if tag and raw and tag not in seen:
                 seen.add(tag)
                 ordered.append({"tag": tag, "raw": raw, "in_pool": True})
-        for tag, raw in self.store.server_ok_raw():
-            if tag and raw and tag not in seen:
-                seen.add(tag)
-                ordered.append({"tag": tag, "raw": raw, "in_pool": tag in pool_meta})
-        for item in self.store.candidates():
+        # Current harvest first. Historical server-test winners that are no
+        # longer in any subscription used to be listed here too (2380+ stale
+        # rows vs ~1200 current links); that crowded fresh links out of every
+        # local probe run. Keep them only as a fallback when no harvest exists.
+        harvest = self.store.candidates()
+        for item in harvest:
             tag, raw = item.get("tag"), item.get("raw")
             if tag and raw and tag not in seen:
                 seen.add(tag)
                 ordered.append({"tag": tag, "raw": raw, "in_pool": tag in pool_meta})
+        if not harvest:
+            for tag, raw in self.store.server_ok_raw():
+                if tag and raw and tag not in seen:
+                    seen.add(tag)
+                    ordered.append({"tag": tag, "raw": raw, "in_pool": tag in pool_meta})
         return ordered, pool_meta
 
     def _local_effective_client(self, client: str | None,

@@ -544,7 +544,7 @@ class Store:
                     {"tag": str(i.get("tag")), "raw": str(i.get("raw"))}
                     for i in harvest
                     if isinstance(i, dict) and i.get("tag") and i.get("raw")
-                ][:4000]
+                ][:10000]
                 self._persist_candidates_diff_locked(clean_harvest)
                 self._candidates = clean_harvest
             pool_raw = dict(getattr(result, "pool_raw", {}) or {})
@@ -627,7 +627,7 @@ class Store:
             {"tag": str(i.get("tag")), "raw": str(i.get("raw"))}
             for i in items
             if isinstance(i, dict) and i.get("tag") and i.get("raw")
-        ][:4000]
+        ][:10000]
         with self._lock:
             self._persist_candidates_diff_locked(clean)
             self._candidates = clean
@@ -852,12 +852,12 @@ class Store:
                 if entry["ok"]:
                     ok_count += 1
             pruned_profile = False
-            if len(stored) > 2000:
+            if len(stored) > 10000:
                 keep = sorted(
                     stored.items(),
                     key=lambda kv: float(kv[1].get("tested_epoch", 0) or 0),
                     reverse=True,
-                )[:2000]
+                )[:10000]
                 stored = dict(keep)
                 changed = stored
                 pruned_profile = True
@@ -1775,12 +1775,12 @@ class Store:
                 if Store._proxy_working(entry):
                     ok_count += 1
             replace_all = False
-            if len(stored) > 2000:
+            if len(stored) > 10000:
                 stored = dict(sorted(
                     stored.items(),
                     key=lambda kv: float(kv[1].get("tested_epoch", 0) or 0),
                     reverse=True,
-                )[:2000])
+                )[:10000])
                 changed = stored
                 replace_all = True
             last = {

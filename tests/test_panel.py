@@ -359,6 +359,26 @@ def test_local_results_post_requires_auth_and_header(panel_env):
         assert res.status_code == 403
 
 
+def test_local_candidates_prefer_current_harvest_over_stale_server_memory(panel_env):
+    controller, base, _config_path, store, _ = panel_env
+    stale_raw = "vless://u@9.9.9.9:443?security=tls&sni=old.example#old"
+    result = CycleResult(
+        sources_ok=1, tested=1, working=1, written=False, xray_written=False,
+        server_updates=[{
+            "tag": "stale-old", "status": "ok", "latency_ms": 12.0,
+            "epoch": 1.0, "tested_at": "t0", "raw": stale_raw,
+            "country": "US", "colo": "IAD", "region": "north-america",
+        }],
+    )
+    store.record_cycle(result, started_at="t0", duration_s=1.0,
+                       swap_ok=None, xray_swap_ok=None)
+    data = controller.local_candidates(limit=50, force=True)
+    tags = [c["tag"] for c in data["candidates"]]
+    assert "stale-old" not in tags
+    assert "vless-2" in tags                    # current harvest candidate
+    assert data["total"] >= 2
+
+
 def test_local_candidates_parse_cache_avoids_reparsing(panel_env, monkeypatch):
     controller, base, *_ = panel_env
     from proxgate import panel as panel_module
