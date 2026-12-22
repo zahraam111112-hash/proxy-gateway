@@ -821,9 +821,18 @@ Everything lives in `sources.yaml`:
 | `proxy_sources` | optional list of `{name, url, format: text|0xradikal-json, verified}` feeds (defaults to the five built-in feeds) |
 
 Adding a source is a YAML line (or an add button in the panel), not a code
-change. Currently configured feeds: `barry-far/V2ray-config/Sub1.txt`,
-`ermaozi/get_subscribe`, `mahdibland/ShadowsocksAggregator/Eternity.txt`.
+change. Currently configured feeds: the auto-updated 0xRadikal tiers used by
+Gemini-Config-Checker (`top100.txt`, `google/configs.txt`, `secure/configs.txt`,
+`verified/configs.txt`, refreshed about every 15 minutes), plus
+`barry-far/V2ray-config/Sub1.txt`, `ermaozi/get_subscribe` and
+`mahdibland/ShadowsocksAggregator/Eternity.txt`.
 The previous `Delta-Kronecker/V2ray-Config` feed was removed (repo returns 404).
+
+Fresh/unseen harvest links get first claim on the per-cycle test budget (up to
+75% of `max_test`), and the remaining budget revalidates due cached winners, so
+new subscriptions cannot be starved by old `server_tests` memory. Local-probe
+candidates are ordered pool → current harvest → (fallback only) historical
+server winners, and large stale server-memory rows are pruned automatically.
 
 ## Verify
 
