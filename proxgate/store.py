@@ -550,6 +550,7 @@ class Store:
             pool_raw = dict(getattr(result, "pool_raw", {}) or {})
             if pool_raw and result.written and swap_ok is not False:
                 self._state["pool_raw"] = pool_raw
+            harvest_tags = {item["tag"] for item in clean_harvest} if harvest and clean_harvest else set()
             updates = list(getattr(result, "server_updates", []) or [])
             pruned_all = False
             changed_tags: dict = {}
@@ -577,6 +578,15 @@ class Store:
                         record["colo"] = ""
                     tests[tag] = record
                     changed_tags[tag] = record
+                # Bound memory: once the memory is large, drop records that
+                # are neither in the current harvest nor in the published pool.
+                if harvest_tags and len(tests) > 5000:
+                    keep_tags = harvest_tags | set(self._state.get("pool_raw") or {})
+                    stale = [tag for tag in tests if tag not in keep_tags]
+                    if stale:
+                        for tag in stale:
+                            tests.pop(tag, None)
+                        pruned_all = True
                 if len(tests) > 10000:
                     keep = sorted(
                         tests.items(),

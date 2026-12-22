@@ -143,6 +143,7 @@ class PanelController:
         self._health_hint_cb = health_hint_cb
         self._fallback_settings = initial_settings
         self.ring = ring
+        self._link_cache: collections.OrderedDict[str, object] = collections.OrderedDict()
         self._asset_lock = threading.Lock()
         self._sha_cache: dict = {}
         self._parse_cache: dict[str, dict] = {}
@@ -343,12 +344,16 @@ class PanelController:
     # -- local (Iran / laptop) probe -----------------------------------
 
     def _cached_link_info(self, raw: str) -> dict:
-        """Parse + render a share link once; cached across panel requests."""
+        """Lightweight parse metadata (no outbound/profile payloads).
+
+        Profiles are built only for the batch actually returned to a local
+        agent; caching 4000+ full profiles here cost ~100MB RSS.
+        """
         with self._parse_lock:
             cached = self._parse_cache.get(raw)
         if cached is not None:
             return cached
-        info: dict = {}
+        info: dict
         try:
             link = parse_link(raw)
         except Exception:                          # noqa: BLE001 — bad raw line in harvest
@@ -358,35 +363,93 @@ class PanelController:
                 info = {"skip": "blocked"}
             else:
                 try:
-                    outbound = link.to_singbox()
+                    link.to_singbox()              # validation only; discard profile
                 except Exception:                  # noqa: BLE001 — xray-only (xhttp etc.)
                     info = {"skip": "xray"}
                 else:
-                    xray_profile = None
-                    if xray_builder.can_render(link):
-                        try:
-                            xray_profile = xray_builder.to_xray(link)
-                        except Exception:          # noqa: BLE001
-                            xray_profile = None
                     info = {
                         "scheme": link.scheme,
                         "server": link.server,
                         "port": link.port,
                         "transport": link.transport,
                         "tls": bool(link.tls),
-                        "profile": outbound,
-                        "xray_profile": xray_profile,
                         "raw": link.raw,
-                        "link": link,
                         "sni": link.sni or "",
                         "host": link.host or "",
                         "cf_fronted": cloudflare.is_cf_fronted(link),
                     }
         with self._parse_lock:
-            if len(self._parse_cache) > 8000:
+            if len(self._parse_cache) > 6000:
                 self._parse_cache.clear()
             self._parse_cache[raw] = info
         return info
+
+    def _link_for_render(self, raw: str):
+        """Small LRU of parsed Link objects used to render returned batches."""
+        with self._parse_lock:
+            link = self._link_cache.get(raw)
+            if link is not None:
+                self._link_cache.move_to_end(raw)
+                return link
+        try:
+            link = parse_link(raw)
+        except Exception:                          # noqa: BLE001
+            return None
+        with self._parse_lock:
+            if len(self._link_cache) >= 512:
+                self._link_cache.popitem(last=False)
+            self._link_cache[raw] = link
+        return link
+
+    def _render_profiles(self, raw: str) -> tuple[dict | None, dict | None]:
+        link = self._link_for_render(raw)
+        if link is None:
+            return None, None
+        try:
+            profile = link.to_singbox()
+        except Exception:                          # noqa: BLE001
+            return None, None
+        xray_profile = None
+        if xray_builder.can_render(link):
+            try:
+                xray_profile = xray_builder.to_xray(link)
+            except Exception:                      # noqa: BLE001
+                xray_profile = None
+        return profile, xray_profile
+
+    def _render_variant_meta(self, item: dict, info: dict,
+                             clean_values: list[str]) -> list[dict]:
+        """Metadata for clean-IP variants of one Cloudflare-fronted item."""
+        if not info.get("cf_fronted") or not clean_values:
+            return []
+        link = self._link_for_render(item["raw"])
+        if link is None:
+            return []
+        out = []
+        for ip in clean_values:
+            variant = cloudflare.make_cf_link(link, ip)
+            try:
+                variant.to_singbox()               # validate, discard heavy dict
+            except Exception:                      # noqa: BLE001
+                continue
+            out.append({
+                "tag": variant.tag,
+                "scheme": variant.scheme,
+                "server": variant.server,
+                "port": variant.port,
+                "transport": variant.transport,
+                "tls": bool(variant.tls),
+                "in_server_pool": False,
+                "server_latency_ms": None,
+                "raw": variant.raw,
+                "sni": variant.sni or "",
+                "host": variant.host or "",
+                "cf_fronted": True,
+                "cf_variant": True,
+                "variant_of": item["tag"],
+                "clean_ip": ip,
+            })
+        return out
 
     def _candidate_entries(self) -> tuple[list[dict], dict]:
         pool = self.store.pool()
@@ -472,6 +535,8 @@ class PanelController:
         entries, pool_meta = self._candidate_entries()
         cf_ips = self.store.cf_ips()
         clean_values = cloudflare.clean_ip_values(cf_ips, limit=2)
+        # Metadata-only pass (cheap, no profiles); profiles are rendered only
+        # for the returned batch below.
         valid: list[dict] = []
         variant_count = 0
         skipped_xray = 0
@@ -497,7 +562,7 @@ class PanelController:
                 skipped_xray += 1
                 continue
             meta = pool_meta.get(tag) or {}
-            base = {
+            valid.append({
                 "tag": tag,
                 "scheme": info["scheme"],
                 "server": info["server"],
@@ -506,8 +571,6 @@ class PanelController:
                 "tls": info["tls"],
                 "in_server_pool": bool(item.get("in_pool")),
                 "server_latency_ms": meta.get("latency_ms"),
-                "profile": info["profile"],
-                "xray_profile": info.get("xray_profile"),
                 "raw": info["raw"],
                 "sni": info.get("sni") or "",
                 "host": info.get("host") or "",
@@ -515,57 +578,30 @@ class PanelController:
                 "cf_variant": False,
                 "variant_of": "",
                 "clean_ip": "",
-            }
-            valid.append(base)
-            if not info.get("cf_fronted") or not clean_values:
-                continue
-            link = info.get("link")
-            if link is None:
-                continue
-            for ip in clean_values:
-                variant = cloudflare.make_cf_link(link, ip)
-                if client_key and variant.tag in client_dead:
+            })
+            for vmeta in self._render_variant_meta(item, info, clean_values):
+                if client_key and vmeta["tag"] in client_dead:
                     skipped_client_dead += 1
                     continue
-                if client_key and variant.tag in client_cached:
+                if client_key and vmeta["tag"] in client_cached:
                     skipped_client_cached += 1
                     continue
-                try:
-                    profile = variant.to_singbox()
-                except Exception:              # noqa: BLE001
-                    continue
-                xray_profile = None
-                if xray_builder.can_render(variant):
-                    try:
-                        xray_profile = xray_builder.to_xray(variant)
-                    except Exception:          # noqa: BLE001
-                        xray_profile = None
-                valid.append({
-                    "tag": variant.tag,
-                    "scheme": variant.scheme,
-                    "server": variant.server,
-                    "port": variant.port,
-                    "transport": variant.transport,
-                    "tls": bool(variant.tls),
-                    "in_server_pool": False,
-                    "server_latency_ms": None,
-                    "profile": profile,
-                    "xray_profile": xray_profile,
-                    "raw": variant.raw,
-                    "sni": variant.sni or "",
-                    "host": variant.host or "",
-                    "cf_fronted": True,
-                    "cf_variant": True,
-                    "variant_of": tag,
-                    "clean_ip": ip,
-                })
+                valid.append(vmeta)
                 variant_count += 1
         if client_key and client_due:
             due = [v for v in valid if v["tag"] in client_due]
             valid = due + [v for v in valid if v["tag"] not in client_due]
         offset = max(0, int(offset))
         limit = max(1, min(500, int(limit)))
-        batch = valid[offset:offset + limit]
+        batch: list[dict] = []
+        for meta_item in valid[offset:offset + limit]:
+            profile, xray_profile = self._render_profiles(meta_item["raw"])
+            if profile is None:
+                continue
+            entry = dict(meta_item)
+            entry["profile"] = profile
+            entry["xray_profile"] = xray_profile
+            batch.append(entry)
         return {
             "ok": True,
             "test_url": test_url,
@@ -663,7 +699,7 @@ class PanelController:
                 "tls": bool(info["tls"]),
                 "in_server_pool": False,
                 "server_latency_ms": None,
-                "profile": copy.deepcopy(info["profile"]),
+                "profile": (self._render_profiles(info.get("raw") or raw)[0] or {}),
                 "raw": info.get("raw") or raw,
                 "sni": info.get("sni") or "",
                 "host": info.get("host") or "",
@@ -932,8 +968,10 @@ class PanelController:
         if clean_values:
             for item in entries:
                 info = self._cached_link_info(item["raw"])
-                link = info.get("link")
-                if not link or not info.get("cf_fronted"):
+                if not info.get("cf_fronted"):
+                    continue
+                link = self._link_for_render(item["raw"])
+                if link is None:
                     continue
                 for ip in clean_values:
                     variant = cloudflare.make_cf_link(link, ip)
