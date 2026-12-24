@@ -925,7 +925,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-387 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
+388 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
 Telegram proxy parsing/collection/catalog refresh/SSRF guards and local proxy mode (panel + ProxGate Local),
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,

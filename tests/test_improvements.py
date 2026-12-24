@@ -329,3 +329,12 @@ def test_legacy_ping_only_local_record_is_retested_not_dead(tmp_path):
             dead.add(tag)
     assert due == {"ping-only"} and dead == {"really-dead"}
     assert entry["ok"] is True
+
+
+def test_sample_cf_ips_uses_random_module_and_returns_distinct_ipv4():
+    import ipaddress
+    ips = local_probe.sample_cf_ips(12)
+    assert len(ips) == 12 and len(set(ips)) == 12
+    for ip in ips:
+        addr = ipaddress.ip_address(ip)
+        assert addr.version == 4
