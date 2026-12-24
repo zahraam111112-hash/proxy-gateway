@@ -62,6 +62,22 @@ GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models?pageSi
 GEMINI_WEB_URL = "https://gemini.google.com/app"
 TRACE_URL = "https://speed.cloudflare.com/cdn-cgi/trace"
 DEFAULT_SPEED_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
+# Published Cloudflare edge ranges (same source as the server-side scanner).
+CF_V4_RANGES = (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22",
+    "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22",
+    "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+)
+CF_HTTPS_PORTS = frozenset({443, 2053, 2083, 2087, 2096, 8443})
+LOCAL_CF_PROBE_COUNT = 24
+LOCAL_CF_PROBE_CONCURRENCY = 8
+LOCAL_CF_PROBE_TIMEOUT_S = 2.0
+LOCAL_CF_VARIANTS = 2
+GOOD_MIN_SPEED_MBPS = 1.0
+GOOD_SAMPLE_BYTES = 262144
+GOOD_MAX_JITTER_MS = 500.0
 
 NETWORK_LABELS_FA = {
     "wifi": "وای‌فای",
@@ -91,7 +107,7 @@ def normalize_network(value) -> str:
     if compact in NETWORK_LABELS_FA:
         return compact
     return "other"
-CATEGORIES = ("connected", "fast", "google", "gemini", "clean_ip", "stable")
+CATEGORIES = ("connected", "fast", "google", "gemini", "clean_ip", "stable", "good")
 LOCAL_BATCH_SIZE = 8
 LOCAL_SPEED_SAMPLE_S = 2.0
 STABILITY_ATTEMPTS = 3
@@ -1283,6 +1299,220 @@ def _apply_sni_diagnosis(result: dict, candidate: dict,
     return result
 
 
+_CF_SAMPLE_RANGES = tuple((int(ipaddress.ip_network(r).network_address),
+                            ipaddress.ip_network(r).num_addresses)
+                           for r in CF_V4_RANGES)
+
+
+def sample_cf_ips(count: int, rng: random.Random | None = None) -> list[str]:
+    """Weighted random sample of Cloudflare IPv4 edges for local probing."""
+    rng = rng or random.Random()
+    count = max(0, int(count))
+    if not count:
+        return []
+    total = sum(size for _base, size in _CF_SAMPLE_RANGES)
+    out: list[str] = []
+    seen: set[str] = set()
+    attempts = 0
+    while len(out) < count and attempts < count * 20:
+        attempts += 1
+        pick = rng.randrange(total)
+        cursor = 0
+        for base, size in _CF_SAMPLE_RANGES:
+            if pick < cursor + size:
+                offset = pick - cursor
+                ip = str(ipaddress.IPv4Address(base + 1 + offset % max(1, size - 2)))
+                if ip not in seen:
+                    seen.add(ip)
+                    out.append(ip)
+                break
+            cursor += size
+    return out
+
+
+def _local_cf_probe(ip: str, timeout_s: float = LOCAL_CF_PROBE_TIMEOUT_S) -> dict | None:
+    """One direct TLS + /cdn-cgi/trace probe from this laptop/network."""
+    started = time.perf_counter()
+    conn = None
+    raw = None
+    try:
+        raw = socket.create_connection((ip, 443), timeout=timeout_s)
+        conn = _edge_ssl_context().wrap_socket(raw, server_hostname=EDGE_TRACE_HOST)
+        conn.settimeout(timeout_s)
+        conn.sendall((
+            "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\n"
+            "Accept: */*\r\nConnection: close\r\n\r\n"
+            % (EDGE_TRACE_PATH, EDGE_TRACE_HOST, USER_AGENT)).encode("ascii", "ignore"))
+        data = b""
+        while len(data) < 8192:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        first = head.split(b"\r\n", 1)[0].split(b" ")
+        if len(first) < 2 or first[1] != b"200":
+            return None
+        colo = ""
+        for line in body.decode("utf-8", "ignore").splitlines():
+            if line.startswith("colo="):
+                colo = line.split("=", 1)[1].strip().upper()[:8]
+        if not colo:
+            return None
+        return {"ip": ip, "colo": colo,
+                "latency_ms": round((time.perf_counter() - started) * 1000.0, 1)}
+    except Exception:                              # noqa: BLE001 — dead edge is normal
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        elif raw is not None:
+            try:
+                raw.close()
+            except OSError:
+                pass
+
+
+def scan_local_clean_ips(count: int = LOCAL_CF_PROBE_COUNT,
+                         concurrency: int = LOCAL_CF_PROBE_CONCURRENCY,
+                         timeout_s: float = LOCAL_CF_PROBE_TIMEOUT_S) -> list[dict]:
+    """Find live Cloudflare edges from THIS network (Iran/laptop), fastest first."""
+    count = max(0, int(count))
+    if count <= 0:
+        return []
+    ips = sample_cf_ips(count)
+    workers = max(1, min(int(concurrency or 1), len(ips) or 1))
+    alive: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_local_cf_probe, ip, float(timeout_s or LOCAL_CF_PROBE_TIMEOUT_S))
+                   for ip in ips]
+        for fut in concurrent.futures.as_completed(futures):
+            try:
+                res = fut.result()
+            except Exception:                      # noqa: BLE001
+                res = None
+            if res:
+                alive.append(res)
+    alive.sort(key=lambda r: float(r.get("latency_ms") or 1e9))
+    return alive
+
+
+def _uri_host_value(host: str) -> str:
+    value = str(host or "").strip()
+    if ":" in value and not value.startswith("["):
+        return "[%s]" % value
+    return value
+
+
+def rewrite_local_endpoint_raw(raw: str, host: str, port: int) -> str:
+    """Return the share link with only the endpoint replaced (vless/trojan/vmess)."""
+    line = str(raw or "").strip()
+    if not line or "://" not in line:
+        return line
+    scheme = line.split("://", 1)[0].lower()
+    if scheme == "vmess":
+        body = line[len("vmess://"):]
+        cut = len(body)
+        for marker in ("#", "?"):
+            idx = body.find(marker)
+            if idx != -1:
+                cut = min(cut, idx)
+        tail = body[cut:]
+        try:
+            data = json.loads(base64.b64decode(body[:cut]).decode("utf-8"))
+        except Exception:                          # noqa: BLE001
+            return line
+        if not isinstance(data, dict):
+            return line
+        data["add"] = host
+        data["port"] = int(port)
+        enc = base64.b64encode(json.dumps(data, ensure_ascii=False,
+                                          separators=(",", ":")).encode("utf-8")).decode("ascii")
+        return "vmess://" + enc + tail
+    if scheme in ("vless", "trojan"):
+        parts = urllib.parse.urlsplit(line)
+        userinfo = parts.netloc.rsplit("@", 1)[0] if "@" in parts.netloc else ""
+        netloc = _uri_host_value(host) + ":%d" % int(port)
+        if userinfo:
+            netloc = userinfo + "@" + netloc
+        return urllib.parse.urlunsplit(
+            (parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return line
+
+
+def cf_variant_tag(original_tag: str, ip: str, scheme: str) -> str:
+    digest = hashlib.sha256(("%s|%s" % (original_tag, ip)).encode("utf-8")).hexdigest()[:8]
+    return "%s-cf-%s" % (scheme or "cf", digest)
+
+
+def expand_local_clean_variants(candidates: list[dict], clean_ips: list,
+                                max_variants: int = LOCAL_CF_VARIANTS) -> list[dict]:
+    """Add CF-fronted Worker/Pages candidates re-pointed at locally-found clean edges."""
+    ips: list[str] = []
+    for entry in clean_ips or []:
+        value = str(entry.get("ip") if isinstance(entry, dict) else entry or "").strip()
+        if value and value not in ips:
+            ips.append(value)
+    if not ips or max_variants <= 0:
+        return list(candidates)
+    out: list[dict] = []
+    seen_tags = {str(c.get("tag") or "") for c in candidates if isinstance(c, dict)}
+    for cand in candidates:
+        out.append(cand)
+        if not isinstance(cand, dict):
+            continue
+        if not cand.get("cf_fronted") or cand.get("cf_variant"):
+            continue
+        profile = cand.get("profile")
+        raw = str(cand.get("raw") or "")
+        tag = str(cand.get("tag") or "")
+        scheme = str(cand.get("scheme") or "")
+        if not isinstance(profile, dict) or not raw or not tag or not scheme:
+            continue
+        try:
+            orig_port = int(cand.get("port") or 443)
+        except (TypeError, ValueError):
+            orig_port = 443
+        port = orig_port if orig_port in CF_HTTPS_PORTS else 443
+        added = 0
+        for ip in ips:
+            if added >= int(max_variants):
+                break
+            vtag = cf_variant_tag(tag, ip, scheme)
+            if vtag in seen_tags:
+                continue
+            raw2 = rewrite_local_endpoint_raw(raw, ip, port)
+            if not raw2:
+                continue
+            prof = copy.deepcopy(profile)
+            prof["server"] = ip
+            prof["server_port"] = port
+            if isinstance(prof.get("tag"), str):
+                prof["tag"] = vtag
+            variant = dict(cand)
+            variant.update({
+                "tag": vtag,
+                "raw": raw2,
+                "profile": prof,
+                "server": ip,
+                "port": port,
+                "cf_variant": True,
+                "cf_fronted": True,
+                "variant_of": tag,
+                "clean_ip": ip,
+                "in_server_pool": False,
+                "server_latency_ms": None,
+                "server_dead": False,
+            })
+            seen_tags.add(vtag)
+            out.append(variant)
+            added += 1
+    return out
+
+
 def _empty_candidate_result(candidate: dict) -> dict:
     return {
         "tag": str(candidate.get("tag") or ""),
@@ -1302,6 +1532,11 @@ def _empty_candidate_result(candidate: dict) -> dict:
         "connected": False,
         "fast": False,
         "stable": False,
+        "good": False,
+        "good_speed_mbps": None,
+        "good_sample_bytes": 0,
+        "good_cycle2_ok": False,
+        "good_jitter_ms": None,
         "stability_attempts": 0,
         "stability_success": 0,
         "stability_ratio": 0.0,
@@ -1467,6 +1702,35 @@ def _run_checks_on_port(candidate: dict, port: int, *,
         result["connected"] = connected
         result["fast"] = bool(connected and measured_mbps >= max(float(fast_mbps or 0.0),
                                                                   connected_floor))
+        # 2c) quality tier "good": a second independent full payload sample
+        # (>=256 KiB) must complete at >=1 Mbps, stability probes must pass
+        # and jitter must stay low. Only candidates already connected at
+        # >=1 Mbps pay for this extra confirmation download.
+        result["good"] = False
+        result["good_cycle2_ok"] = False
+        result["good_sample_bytes"] = 0
+        result["good_speed_mbps"] = None
+        result["good_jitter_ms"] = None
+        if (connected and measured_mbps is not None
+                and measured_mbps >= GOOD_MIN_SPEED_MBPS
+                and stable_enough and result.get("stability_jitter_ms") is not None
+                and float(result.get("stability_jitter_ms") or 0.0) <= GOOD_MAX_JITTER_MS):
+            confirm_timeout = max(2.0, min(float(speed_timeout_s or 12.0), 6.0))
+            confirm = proxy_fetch(
+                "127.0.0.1", port, speed_url, confirm_timeout,
+                max_bytes=GOOD_SAMPLE_BYTES, max_time_s=min(confirm_timeout, 4.0),
+            )
+            c_code = confirm["status"]
+            c_bytes = int(confirm["bytes"])
+            c_elapsed = float(confirm["elapsed_s"] or 0.0)
+            c_mbps = (c_bytes * 8.0 / c_elapsed / 1_000_000.0
+                      if c_elapsed > 0 else 0.0)
+            result["good_sample_bytes"] = c_bytes
+            if c_code in (200, 206) and c_bytes >= GOOD_SAMPLE_BYTES and c_elapsed > 0:
+                result["good_speed_mbps"] = round(c_mbps, 3)
+                result["good_cycle2_ok"] = bool(c_mbps >= GOOD_MIN_SPEED_MBPS)
+                result["good_jitter_ms"] = result.get("stability_jitter_ms")
+                result["good"] = bool(result["good_cycle2_ok"])
         if not connected:
             return result
 
@@ -2358,6 +2622,7 @@ def summarize(results: list[dict]) -> dict:
         "connected": sum(1 for r in results if r.get("connected")),
         "fast": sum(1 for r in results if r.get("fast")),
         "stable": sum(1 for r in results if r.get("stable")),
+        "good": sum(1 for r in results if r.get("good")),
         "google": sum(1 for r in results if r.get("google_ok")),
         "gemini": sum(1 for r in results if r.get("gemini_ok")),
         "sni_blocked": sum(1 for r in results if r.get("sni_blocked")),
@@ -2374,6 +2639,7 @@ def run_probe(args, password: str) -> int:
     network = normalize_network(getattr(args, "network", None))
     client_q = urllib.parse.quote(client_name)
     network_q = urllib.parse.quote(network)
+    include_server_dead_q = "&include_server_dead=1" if getattr(args, "include_server_dead", False) else ""
     effective_min_speed = float(getattr(args, "min_speed", 0.5))
     effective_fast_speed = float(getattr(args, "fast_mbps", 2.0))
     effective_sample_s = float(getattr(args, "speed_sample_s", LOCAL_SPEED_SAMPLE_S))
@@ -2466,8 +2732,8 @@ def run_probe(args, password: str) -> int:
         while wanted:
             page = api_request(
                 server,
-                "/api/local/candidates?limit=500&offset=%d&client=%s&network=%s&force=1" % (
-                    offset, client_q, network_q),
+                "/api/local/candidates?limit=500&offset=%d&client=%s&network=%s&force=1%s" % (
+                    offset, client_q, network_q, include_server_dead_q),
                 user=args.user, password=password, timeout=60, token=token, user_token=account_token)
             batch = page.get("candidates") or []
             if page.get("cf_ips") and not cf_ips:
@@ -2486,9 +2752,10 @@ def run_probe(args, password: str) -> int:
             test_url = d.get("test_url") or test_url
             cf_ips = d.get("cf_ips") or cf_ips
     else:
-        query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s%s" % (
+        query = "/api/local/candidates?limit=%d&offset=%d&client=%s&network=%s%s%s" % (
             args.limit, args.offset, client_q, network_q,
-            "&force=1" if getattr(args, "force", False) else "")
+            "&force=1" if getattr(args, "force", False) else "",
+            include_server_dead_q)
         data = api_request(server, query, user=args.user, password=password, timeout=60, token=token, user_token=account_token)
         candidates = data.get("candidates") or []
         cf_ips = data.get("cf_ips") or []
@@ -2503,6 +2770,28 @@ def run_probe(args, password: str) -> int:
         return 0
     print("got %d candidate(s) from %s available; test_url=%s" % (
         len(candidates), total, test_url), flush=True)
+
+    local_clean_ips: list[dict] = []
+    cf_probe_n = int(getattr(args, "local_cf_probe_count", LOCAL_CF_PROBE_COUNT) or 0)
+    if cf_probe_n > 0 and any(c.get("cf_fronted") and not c.get("cf_variant") for c in candidates):
+        print("scanning Cloudflare edges from this network (%d probes)…" % cf_probe_n, flush=True)
+        local_clean_ips = scan_local_clean_ips(
+            count=cf_probe_n,
+            concurrency=int(getattr(args, "local_cf_concurrency", LOCAL_CF_PROBE_CONCURRENCY) or LOCAL_CF_PROBE_CONCURRENCY),
+            timeout_s=float(getattr(args, "local_cf_timeout", LOCAL_CF_PROBE_TIMEOUT_S) or LOCAL_CF_PROBE_TIMEOUT_S),
+        )
+        if local_clean_ips:
+            print("local clean edges: " + ", ".join(
+                "%s(%s,%.0fms)" % (x["ip"], x.get("colo", "?"), float(x.get("latency_ms") or 0))
+                for x in local_clean_ips[:6]), flush=True)
+            before_n = len(candidates)
+            candidates = expand_local_clean_variants(
+                candidates, local_clean_ips,
+                max_variants=int(getattr(args, "local_cf_variants", LOCAL_CF_VARIANTS) or 0))
+            print("added %d local clean-IP variant(s) from %d live edge(s)" % (
+                len(candidates) - before_n, len(local_clean_ips)), flush=True)
+        else:
+            print("no reachable Cloudflare edge from this network; keeping server edges", flush=True)
 
     cache_dir = args.cache_dir or default_data_dir()
     binary = download_binary(server, args.user, password, cache_dir, args.binary, token=token, user_token=account_token)
@@ -2533,6 +2822,8 @@ def run_probe(args, password: str) -> int:
         ms = (" %6.0fms" % res["latency_ms"]) if res["latency_ms"] is not None else "        "
         sp = (" %6.2fMbps" % res["speed_mbps"]) if res["speed_mbps"] is not None else "          "
         tags = []
+        if res.get("good"):
+            tags.append("GOOD")
         if res.get("stable"):
             tags.append("STABLE")
         if res.get("fast"):
@@ -2671,6 +2962,16 @@ def main(argv=None) -> int:
     parser.add_argument("--offset", type=int, default=0, help="skip the first N candidates")
     parser.add_argument("--force", action="store_true",
                         help="ignore this client's cached/dead results and retest the selection")
+    parser.add_argument("--include-server-dead", action="store_true",
+                        help="also test candidates the server marked dead (may still work on this network)")
+    parser.add_argument("--local-cf-probe-count", type=int, default=LOCAL_CF_PROBE_COUNT,
+                        help="Cloudflare edges to probe from this network for Worker variants (0 disables; default 24)")
+    parser.add_argument("--local-cf-variants", type=int, default=LOCAL_CF_VARIANTS,
+                        help="local clean-IP variants per Worker candidate (default 2)")
+    parser.add_argument("--local-cf-timeout", type=float, default=LOCAL_CF_PROBE_TIMEOUT_S,
+                        help="per-edge probe timeout in seconds (default 2.0)")
+    parser.add_argument("--local-cf-concurrency", type=int, default=LOCAL_CF_PROBE_CONCURRENCY,
+                        help="parallel local edge probes (default 8)")
     parser.add_argument("--concurrency", type=int, default=3,
                         help="parallel sing-box processes (keep low on a laptop)")
     parser.add_argument("--timeout", type=float, default=8.0, help="per-request timeout (s)")

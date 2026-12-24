@@ -243,6 +243,27 @@ The refresh cycle is built to be cheap rather than just fast:
 - **Idle/panel cost** — the UI polls every 8 s and pauses while the tab is
   hidden; raw candidates are written as compact JSON; the Python process
   collects cycles explicitly.
+- **Fresh-first, yield-weighted testing** — 75% of the server test budget goes
+  to unseen links; proportional source quotas are multiplied by a smoothed
+  per-source success rate and candidate selection is biased by per-scheme
+  yield. Aggregated source/scheme yields are persisted in SQLite
+  (`source_yield`) and shown in the panel's sources table (ok / tested / rate).
+- **Ping-only migration & server-dead option** — legacy local records with
+  `ok=true` but no completed payload sample are no longer treated as permanent
+  dead tags: they become due for a real retest after the TTL. The local agent
+  has `--include-server-dead` (and the panel API
+  `include_server_dead=1`) to retest configs whose server-side TCP probe
+  failed but may still work on this network.
+- **Quality tier `good`** — beyond `connected`/`stable`: ≥1.0 Mbps, a second
+  independent ≥256 KiB payload sample at ≥1.0 Mbps, all stability probes
+  successful and latency jitter ≤500 ms. Exposed as the `good` panel/export
+  category (`good.txt` / `good-sub.txt`) and the «کانفیگ خوب» goal in the
+  Windows app. `stable`/`connected` view filters reject stale ping-only rows.
+- **Laptop-side Cloudflare edge scan** — the local agent probes ~24 Cloudflare
+  edge IPs directly from the user's network (Iran ISP), picks live edges by
+  latency and builds up to 2 local clean-IP variants per Worker/Pages
+  candidate (same SNI/Host/path, deterministic `-cf-` tags); variants are
+  tested and exported alongside the server-side clean-IP variants.
 
 Before → after on the live container: memory peak **370 MiB → 118 MiB**
 (idle container ~147 → ~80 MiB, Python RSS 110 → ~67 MiB), CPU usage per cycle
@@ -904,7 +925,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-372 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
+387 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
 Telegram proxy parsing/collection/catalog refresh/SSRF guards and local proxy mode (panel + ProxGate Local),
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,

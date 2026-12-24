@@ -72,6 +72,7 @@ GOAL_LABELS = {
     "fast_gemini": "کانفیگ جمینای سریع (سرعت بالا)",
     "clean_ip": "کانفیگ متصل با IP تمیز Cloudflare",
     "stable": "کانفیگ پایدار (انتقال واقعی داده، حتی با سرعت کم)",
+    "good": "کانفیگ خوب (≥۱Mbps + نمونهٔ ۲۵۶KiB تأییدشده + پایدار)",
 }
 DEFAULT_GOAL = "connected"
 DEFAULT_GOAL_COUNT = 10
@@ -101,6 +102,10 @@ def result_matches_goal(result: dict, goal: str) -> bool:
         return bool(connected and (result.get("cf_variant") or result.get("clean_ip")))
     if goal == "stable":
         return bool(result.get("stable")) and result.get("speed_ok") is True
+    if goal == "good":
+        return (bool(result.get("good")) and connected
+                and result.get("good_cycle2_ok") is True
+                and result.get("speed_ok") is True)
     return connected
 
 
@@ -1066,6 +1071,8 @@ def run_job(params: dict, creds: dict) -> None:
         seen_tags: set[str] = set()
         test_url = "https://www.gstatic.com/generate_204"
         cf_ips: list = []
+        local_clean_ips: list = []
+        local_clean_scanned = False
         total_tested = 0
         rounds = 0
         offset = int(params.get("offset") or 0)
@@ -1114,6 +1121,25 @@ def run_job(params: dict, creds: dict) -> None:
             total_available = data.get("total", len(raw_candidates))
             candidates = [c for c in raw_candidates
                           if c.get("tag") and c.get("tag") not in seen_tags]
+            if (not local_clean_scanned
+                    and any(c.get("cf_fronted") and not c.get("cf_variant") for c in candidates)):
+                local_clean_scanned = True
+                try:
+                    local_clean_ips = local_probe.scan_local_clean_ips(
+                        count=local_probe.LOCAL_CF_PROBE_COUNT,
+                        concurrency=local_probe.LOCAL_CF_PROBE_CONCURRENCY,
+                        timeout_s=local_probe.LOCAL_CF_PROBE_TIMEOUT_S,
+                    )
+                except Exception:              # noqa: BLE001
+                    local_clean_ips = []
+                if local_clean_ips:
+                    STATE.update(message="%d لبهٔ تمیز Cloudflare از شبکهٔ فعلی پیدا شد" % len(local_clean_ips))
+            if local_clean_ips and candidates:
+                candidates = local_probe.expand_local_clean_variants(
+                    candidates, local_clean_ips,
+                    max_variants=local_probe.LOCAL_CF_VARIANTS)
+                candidates = [c for c in candidates
+                              if c.get("tag") and c.get("tag") not in seen_tags]
             remaining_budget = max_total - total_tested
             if remaining_budget <= 0:
                 STATE.update(
@@ -2199,6 +2225,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
               <option value="fast_gemini">کانفیگ جمینای سریع (سرعت بالا)</option>
               <option value="clean_ip">کانفیگ متصل با IP تمیز Cloudflare</option>
               <option value="stable">کانفیگ پایدار (انتقال واقعی داده، حتی با سرعت کم)</option>
+              <option value="good">کانفیگ خوب (≥۱Mbps + نمونهٔ ۲۵۶KiB تأییدشده + پایدار)</option>
             </select>
           </label>
           <label class="field">
@@ -2904,6 +2931,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       ['total', ICONS.results, 'تست‌شده', tested, 'کل کاندیداهای بررسی‌شده'],
       ['conn', ICONS.shield, 'متصل با اسپید', s.connected || 0, 'اتصال ۲xx + دانلود موفق'],
       ['stable', ICONS.shield, 'پایدار', s.stable || 0, 'تکرار موفق اتصال + نمونهٔ دادهٔ واقعی (حداقل ۶۴KiB و ۰٫۲Mbps)'],
+      ['good', ICONS.shield, 'خوب', s.good || 0, '≥۱Mbps + نمونهٔ دوم ۲۵۶KiB + جیتر کم'],
       ['fast', ICONS.speed, 'سریع', s.fast || 0, 'بالای آستانهٔ سرعت سریع'],
       ['google', ICONS.google, 'گوگل', s.google || 0, 'دسترسی google.com'],
       ['gemini', ICONS.gem, 'جمینای', s.gemini || 0, 'باز شدن صفحهٔ چت جمینای']
@@ -2931,6 +2959,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       ['google', ICONS.google, 'کانفیگ‌های گوگل', 'متصل + دسترسی سالم به google.com'],
       ['gemini', ICONS.gem, 'کانفیگ‌های جمینای', 'متصل + باز شدن صفحهٔ چت جمینای (بدون نیاز به ورود)'],
       ['stable', ICONS.shield, 'کانفیگ‌های پایدار', 'اتصال تکرارشوندهٔ موفق + انتقال واقعی حداقل ۶۴KiB با سرعت ۰٫۲Mbps؛ مناسب سرعت کم'],
+      ['good', ICONS.shield, 'کانفیگ‌های خوب (تأیید دو مرحله‌ای)', '≥۱Mbps + نمونهٔ دوم ۲۵۶KiB تأییدشده + جیتر کمتر از ۵۰۰ms'],
       ['clean_ip', ICONS.shield, 'نسخه‌های IP تمیز', 'کانفیگ‌های متصل با IP جایگزین Cloudflare (همان SNI/Host)']
     ];
     const box = $('exportCards');
@@ -2961,7 +2990,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 
   function setupResultsTools(){
     const defs = [
-      ['all','همه'], ['connected','متصل'], ['stable','پایدار'], ['fast','سریع'], ['google','گوگل'], ['gemini','جمینای'], ['failed','ناموفق']
+      ['all','همه'], ['connected','متصل'], ['stable','پایدار'], ['good','خوب'], ['fast','سریع'], ['google','گوگل'], ['gemini','جمینای'], ['failed','ناموفق']
     ];
     const box = $('filterChips');
     box.innerHTML = '';
@@ -2980,10 +3009,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 
   function filteredResults(st){
     let results = Array.isArray(st.results) ? st.results.slice() : [];
-    const counts = {all: results.length, connected:0, stable:0, fast:0, google:0, gemini:0, failed:0};
+    const counts = {all: results.length, connected:0, stable:0, good:0, fast:0, google:0, gemini:0, failed:0};
     for (const r of results) {
       if (r.connected) counts.connected++;
       if (r.stable) counts.stable++;
+      if (r.good) counts.good++;
       if (r.fast) counts.fast++;
       if (r.google_ok) counts.google++;
       if (r.gemini_ok) counts.gemini++;
@@ -2999,6 +3029,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     state._counts = counts;
     if (state.filter === 'connected') results = results.filter(r => r.connected);
     else if (state.filter === 'stable') results = results.filter(r => r.stable);
+    else if (state.filter === 'good') results = results.filter(r => r.good);
     else if (state.filter === 'fast') results = results.filter(r => r.fast);
     else if (state.filter === 'google') results = results.filter(r => r.google_ok);
     else if (state.filter === 'gemini') results = results.filter(r => r.gemini_ok);
@@ -3038,7 +3069,8 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       if (r.connected) stBadge = badge('متصل با اسپید', 'ok', true);
       else if (r.ok) stBadge = badge('اسپید ناکافی', 'warn', true);
       else stBadge = badge('ناموفق', 'bad', true);
-      if (r.stable) stBadge = badge('پایدار', 'ok', true);
+      if (r.good) stBadge = badge('خوب (دو مرحله‌ای)', 'ok', true);
+      else if (r.stable) stBadge = badge('پایدار', 'ok', true);
       const speedVal = (r.speed_mbps !== null && r.speed_mbps !== undefined) ? Number(r.speed_mbps) : null;
       const speedCell = el('td', {}, [el('div', {cls:'speed-cell'}, [
         el('span', {cls:'speed-val', text: speedVal !== null ? (speedVal.toFixed(2) + ' Mbps') : '—'}),

@@ -33,7 +33,8 @@ from .links import blocked_target_reason, parse_link
 from .local_probe import proxy_fetch
 from . import xray as xray_builder
 from .panel_ui import ACCOUNT_PAGE, LOCAL_CLIENT_PAGE, PAGE
-from .store import Store, local_result_connected, local_result_stable, pool_from_config_file
+from .store import (Store, local_result_connected, local_result_good,
+                    local_result_stable, pool_from_config_file)
 from .tester import response_ok
 
 logger = logging.getLogger("proxgate.panel")
@@ -82,6 +83,7 @@ def _local_category_counts(stored: dict) -> dict:
         "connected": sum(1 for e in entries if _local_base_connected(e)),
         "fast": sum(1 for e in entries if e.get("fast")),
         "stable": sum(1 for e in entries if local_result_stable(e)),
+        "good": sum(1 for e in entries if local_result_good(e)),
         "google": sum(1 for e in entries if _local_base_connected(e) and e.get("google_ok")),
         "gemini": sum(1 for e in entries if _local_base_connected(e) and e.get("gemini_ok")),
         "success": sum(1 for e in entries if e.get("ok")),
@@ -191,6 +193,8 @@ class PanelController:
                 self.xray.config_path, "xray")]
 
         reports = snap.get("sources") or []
+        yield_stats = self.store.yield_stats()
+        source_yield = yield_stats.get("sources") or {}
         sources: list[dict] = []
         matched: set[str] = set()
         for src in settings.get("sources", []):
@@ -200,17 +204,28 @@ class PanelController:
             )
             if report:
                 matched.add(str(report.get("url") or report.get("name")))
+            src_name = src.get("name") or src.get("url")
+            yrow = source_yield.get(src_name) or {}
             sources.append({
-                "name": src.get("name") or src.get("url"),
+                "name": src_name,
                 "url": src.get("url"),
                 "ok": report.get("ok") if report else None,
                 "links": report.get("links") if report else None,
                 "error": report.get("error") if report else "",
+                "tested": yrow.get("tested", 0),
+                "yield_ok": yrow.get("ok", 0),
+                "yield_dead": yrow.get("dead", 0),
+                "yield_rate": yrow.get("rate"),
             })
         for report in reports:
             key = str(report.get("url") or report.get("name"))
             if key not in matched:
-                sources.append({**report, "configured": False})
+                yrow = source_yield.get(str(report.get("name") or "")) or {}
+                sources.append({**report, "configured": False,
+                                "tested": yrow.get("tested", 0),
+                                "yield_ok": yrow.get("ok", 0),
+                                "yield_dead": yrow.get("dead", 0),
+                                "yield_rate": yrow.get("rate")})
 
         last = snap.get("last_cycle")
         next_in = None
@@ -265,6 +280,7 @@ class PanelController:
             "local_clients": local_clients,
             "proxy_state": self.store.meta_get("proxy_state", {}) or {},
             "server_memory": server_memory,
+            "yield": yield_stats,
             "region_summary": _region_counts(singbox_pool),
             "probe_token": self.probe_token,
             "public_url": self.public_url,
@@ -556,7 +572,8 @@ class PanelController:
                          client: str | None = None, force: bool = False,
                          network: str | None = None,
                          account_user: dict | None = None,
-                         admin: bool = False) -> dict:
+                         admin: bool = False,
+                         include_server_dead: bool = False) -> dict:
         settings = self._settings()
         test_url = str(settings.get("test_url") or "https://www.gstatic.com/generate_204")
         retest_minutes = max(1, int(settings.get("retest_ok_minutes", 180)))
@@ -574,12 +591,27 @@ class PanelController:
         for tag, entry in local_map.items():
             if not isinstance(entry, dict):
                 continue
-            if not _local_base_connected(entry):
-                client_dead.add(tag)
-            elif now - float(entry.get("tested_epoch") or 0) < retest_minutes * 60:
-                client_cached.add(tag)
+            try:
+                tested_epoch = float(entry.get("tested_epoch") or 0)
+            except (TypeError, ValueError):
+                tested_epoch = 0.0
+            recent = now - tested_epoch < retest_minutes * 60
+            if _local_base_connected(entry):
+                if recent:
+                    client_cached.add(tag)
+                else:
+                    client_due.add(tag)
+            elif entry.get("ok"):
+                # Legacy ping-only / incomplete speed records are not dead:
+                # keep them eligible for a real payload retest instead of
+                # permanently hiding them. Old ones (tested_epoch=0 or older
+                # than the normal TTL) are due immediately.
+                if recent and tested_epoch > 0:
+                    client_cached.add(tag)
+                else:
+                    client_due.add(tag)
             else:
-                client_due.add(tag)
+                client_dead.add(tag)
         entries, pool_meta = self._candidate_entries()
         server_dead = self.store.server_dead_tags()
         cf_ips = self.store.cf_ips()
@@ -593,6 +625,7 @@ class PanelController:
         skipped_client_dead = 0
         skipped_client_cached = 0
         skipped_server_dead = 0
+        included_server_dead = 0
         for item in entries:
             tag = item["tag"]
             if client_key and tag in client_dead:
@@ -611,9 +644,11 @@ class PanelController:
             if skip == "xray":
                 skipped_xray += 1
                 continue
-            if tag in server_dead:
+            if tag in server_dead and not include_server_dead:
                 skipped_server_dead += 1
             else:
+                if tag in server_dead:
+                    included_server_dead += 1
                 meta = pool_meta.get(tag) or {}
                 valid.append({
                     "tag": tag,
@@ -631,11 +666,16 @@ class PanelController:
                     "cf_variant": False,
                     "variant_of": "",
                     "clean_ip": "",
+                    "server_dead": bool(tag in server_dead),
                 })
             for vmeta in self._render_variant_meta(item, info, clean_values):
-                if vmeta["tag"] in server_dead:
+                if vmeta["tag"] in server_dead and not include_server_dead:
                     skipped_server_dead += 1
                     continue
+                if vmeta["tag"] in server_dead:
+                    included_server_dead += 1
+                    vmeta = dict(vmeta)
+                    vmeta["server_dead"] = True
                 if client_key and vmeta["tag"] in client_dead:
                     skipped_client_dead += 1
                     continue
@@ -675,6 +715,8 @@ class PanelController:
             "skipped_client_dead": skipped_client_dead,
             "skipped_client_cached": skipped_client_cached,
             "skipped_server_dead": skipped_server_dead,
+            "include_server_dead": bool(include_server_dead),
+            "included_server_dead": included_server_dead,
             "cf_ips": cf_ips[:6],
             "clean_ip_variants": variant_count,
             "candidates": batch,
@@ -686,7 +728,8 @@ class PanelController:
                                 before: str | float | None = None,
                                 limit: int = 50, offset: int = 0,
                                 account_user: dict | None = None,
-                                admin: bool = False) -> dict:
+                                admin: bool = False,
+                                include_server_dead: bool = False) -> dict:
         """Return previously successful local configs for a re-test run.
 
         Only entries with ``tested_epoch`` older than ``before`` are returned,
@@ -731,7 +774,7 @@ class PanelController:
                 tested_epoch = 0.0
             if before_val is not None and tested_epoch >= before_val:
                 continue
-            if tag in server_dead:
+            if tag in server_dead and not include_server_dead:
                 skipped_server_dead += 1
                 continue
             raw = raw_by_tag.get(tag)
@@ -877,6 +920,11 @@ class PanelController:
                 "connected": item.get("connected"),
                 "fast": item.get("fast"),
                 "stable": item.get("stable"),
+                "good": item.get("good"),
+                "good_speed_mbps": item.get("good_speed_mbps"),
+                "good_sample_bytes": item.get("good_sample_bytes"),
+                "good_cycle2_ok": item.get("good_cycle2_ok"),
+                "good_jitter_ms": item.get("good_jitter_ms"),
                 "stability_attempts": item.get("stability_attempts"),
                 "stability_success": item.get("stability_success"),
                 "stability_ratio": item.get("stability_ratio"),
@@ -1011,6 +1059,7 @@ class PanelController:
             "connected": counts["connected"],
             "fast": counts["fast"],
             "stable": counts.get("stable", 0),
+            "good": counts.get("good", 0),
             "google": counts["google"],
             "gemini": counts["gemini"],
             "success": counts["ok"],
@@ -1107,9 +1156,9 @@ class PanelController:
         if raw_category in ("previous", "successful"):
             raw_category = "success"
         if raw_category not in ("all", "success", "connected", "fast",
-                                "stable", "google", "gemini", "clean_ip"):
+                                "stable", "good", "google", "gemini", "clean_ip"):
             raise ValueError(
-                "category must be all, success, connected, fast, stable, google, gemini or clean_ip")
+                "category must be all, success, connected, fast, stable, good, google, gemini or clean_ip")
         region_filter = None
         if region:
             region_filter = geo.normalize_region(region)
@@ -1139,6 +1188,8 @@ class PanelController:
                 # sample are NOT stable. Old entries that only have probe
                 # counts must be re-tested before they can be exported again.
                 base_ok = local_result_stable(entry)
+            elif raw_category == "good":
+                base_ok = local_result_good(entry)
             else:
                 base = _local_base_connected(entry)
                 if raw_category == "connected":
@@ -1205,6 +1256,11 @@ class PanelController:
                 "connected": bool(entry.get("connected")),
                 "fast": bool(entry.get("fast")),
                 "stable": bool(entry.get("stable")),
+                "good": bool(entry.get("good")),
+                "good_speed_mbps": entry.get("good_speed_mbps"),
+                "good_sample_bytes": entry.get("good_sample_bytes"),
+                "good_cycle2_ok": entry.get("good_cycle2_ok"),
+                "good_jitter_ms": entry.get("good_jitter_ms"),
                 "speed_ok": bool(entry.get("speed_ok")),
                 "speed_bytes": entry.get("speed_bytes"),
                 "speed_error": entry.get("speed_error") or "",
@@ -3045,9 +3101,12 @@ class PanelHandler(BaseHTTPRequestHandler):
                 client = (qs.get("client") or [None])[0]
                 network = (qs.get("network") or [None])[0]
                 force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
+                include_server_dead = (
+                    (qs.get("include_server_dead") or ["0"])[0] in ("1", "true", "yes"))
                 return self._send_json(200, controller.local_candidates(
                     limit, offset, client, force, network,
-                    account_user=account_user, admin=is_admin))
+                    account_user=account_user, admin=is_admin,
+                    include_server_dead=include_server_dead))
             if parsed.path == "/api/local/results":
                 qs = parse_qs(parsed.query)
                 client = (qs.get("client") or [None])[0]
@@ -3068,9 +3127,12 @@ class PanelHandler(BaseHTTPRequestHandler):
                     offset = int((qs.get("offset") or ["0"])[0])
                 except ValueError:
                     raise ValueError("limit and offset must be integers") from None
+                include_server_dead = (
+                    (qs.get("include_server_dead") or ["0"])[0] in ("1", "true", "yes"))
                 return self._send_json(200, controller.local_retest_candidates(
                     client, network, profile, before, limit, offset,
-                    account_user=account_user, admin=is_admin))
+                    account_user=account_user, admin=is_admin,
+                    include_server_dead=include_server_dead))
             if parsed.path == "/api/local/export-items":
                 qs = parse_qs(parsed.query)
                 category = (qs.get("category") or ["connected"])[0]

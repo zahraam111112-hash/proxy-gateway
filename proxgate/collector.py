@@ -13,7 +13,9 @@ the chained outbound is too.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import math
 import os
 import time
 from dataclasses import dataclass, field, replace
@@ -112,6 +114,7 @@ async def run_cycle(
     cf_clean_ips: list | None = None,
     test_memory: dict | None = None,
     retest_ok_minutes: int = 180,
+    yield_stats: dict | None = None,
 ) -> CycleResult:
     result = CycleResult()
     blacklist = set(blacklist or ())
@@ -145,6 +148,18 @@ async def run_cycle(
     # ones are reused from cache until their TTL expires, and only unseen or
     # expired links consume the per-cycle test budget.
     links_by_tag = {link.tag: link for link in links}
+    tag_source: dict[str, str] = {}
+    fetch_sources = getattr(fetch, "sources", None) or []
+    for idx, text in enumerate(getattr(fetch, "texts", []) or []):
+        if idx >= len(fetch_sources):
+            break
+        name = str(getattr(fetch_sources[idx], "name", "") or "")
+        if not name or not text:
+            continue
+        src_links, _ = parse_many(text)
+        for src_link in src_links:
+            tag_source.setdefault(src_link.tag, name)
+    source_weights, scheme_weights = _yield_weights(yield_stats)
     memory = test_memory if isinstance(test_memory, dict) else {}
     now_epoch = time.time()
     iso_now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -185,14 +200,20 @@ async def run_cycle(
     if precheck_dead:
         logger.info("server TCP precheck rejected %d/%d link(s) before full test",
                     len(precheck_dead), len(precheck_targets))
-    precheck_updates = [{
-        "tag": tag,
-        "status": "dead",
-        "latency_ms": None,
-        "epoch": now_epoch,
-        "tested_at": iso_now,
-        "error": why[:160],
-    } for tag, why in precheck_dead.items()]
+    precheck_updates = []
+    for tag, why in precheck_dead.items():
+        plink = links_by_tag.get(tag)
+        precheck_updates.append({
+            "tag": tag,
+            "status": "dead",
+            "latency_ms": None,
+            "epoch": now_epoch,
+            "tested_at": iso_now,
+            "error": why[:160],
+            "source": tag_source.get(tag, ""),
+            "scheme": plink.scheme if plink is not None else "",
+            "transport": plink.transport if plink is not None else "",
+        })
     dead_tags = memory_dead | set(precheck_dead)
     ok_records = {
         tag: rec for tag, rec in memory.items()
@@ -242,7 +263,10 @@ async def run_cycle(
     budget = max(0, int(max_test))
     exclude = set(blacklist) | dead_tags | cached_tags | due_tags
     fresh_cap = max(1, int(budget * 0.75)) if budget else 0
-    fresh = sample_fairly(fetch, fresh_cap, exclude=exclude) if fresh_cap else []
+    fresh = sample_fairly(
+        fetch, fresh_cap, exclude=exclude,
+        source_weights=source_weights, scheme_weights=scheme_weights,
+    ) if fresh_cap else []
     # Prefer due configs that are still in the current harvest, then older
     # remembered winners, for whatever budget remains.
     due_links.sort(key=lambda l: 0 if l.tag in links_by_tag else 1)
@@ -322,6 +346,9 @@ async def run_cycle(
             "epoch": now_epoch,
             "tested_at": iso_now,
             "error": "" if r.ok else (r.error or "")[:160],
+            "source": tag_source.get(r.tag, ""),
+            "scheme": r.link.scheme,
+            "transport": r.link.transport,
         }
         if r.ok:
             rec["raw"] = r.link.raw
@@ -404,48 +431,142 @@ async def run_cycle(
     return result
 
 
-def sample_fairly(fetch, max_test: int, exclude: set[str] | None = None) -> list:
-    """`max_test` candidates, shared out between sources instead of sliced off
-    the front of the concatenated harvest.
+def _rate_of(row: dict) -> tuple[int, int]:
+    ok = int(row.get("ok") or 0)
+    tested = row.get("tested")
+    if tested is not None:
+        try:
+            tested = int(tested)
+        except (TypeError, ValueError):
+            tested = 0
+        return ok, max(0, tested - ok)
+    return ok, int(row.get("dead") or 0)
 
-    Slicing is what the first version did, and it quietly starved every source
-    but one: with a 490-link source listed first and a 920-link source second,
-    a 400-item cut tested only the first source plus one link of the second.
-    The pool came out 100% shadowsocks while 920 vless links were never even
-    tried — and the day the first source changed format, the pool would empty.
 
-    Proportional by source size, so a bigger source still gets more, plus a
-    guaranteed floor so a small source is never entirely excluded.
-    `exclude` is the panel's blacklist (by config tag).
+def _yield_weights(stats: dict | None) -> tuple[dict[str, float], dict[str, float]]:
+    """Smoothed yield-derived multipliers per source and base scheme.
+
+    Sources/schemes with no history stay neutral (1.0) until tested. Known
+    ones are compared with the global success rate, smoothed so a tiny sample
+    cannot dominate, and clamped to [0.3, 2.5] so a productive source still
+    contributes while a dead one stops eating the budget.
+    """
+    if not isinstance(stats, dict):
+        return {}, {}
+    sources_raw = stats.get("sources") if isinstance(stats.get("sources"), dict) else {}
+    schemes_raw = stats.get("schemes") if isinstance(stats.get("schemes"), dict) else {}
+
+    def totals(rows: dict) -> tuple[int, int]:
+        ok_total = dead_total = 0
+        for row in rows.values():
+            if isinstance(row, dict):
+                ok, dead = _rate_of(row)
+                ok_total += ok
+                dead_total += dead
+        return ok_total, dead_total
+
+    ok_all, dead_all = totals(sources_raw)
+    global_rate = (ok_all + 0.25 * 20.0) / (ok_all + dead_all + 20.0)
+    global_rate = max(0.05, min(0.95, global_rate))
+    prior_n = 10.0
+    prior_ok = global_rate * prior_n
+
+    def weight_for(row: dict | None) -> float:
+        if not isinstance(row, dict):
+            return 1.0
+        ok, dead = _rate_of(row)
+        total = ok + dead
+        if total <= 0:
+            return 1.0
+        rate = (ok + prior_ok) / (total + prior_n)
+        return max(0.3, min(2.5, rate / global_rate))
+
+    src_w = {name: weight_for(row) for name, row in sources_raw.items()}
+    # Aggregate transport-specific scheme keys ("vless/ws") into base scheme.
+    base: dict[str, dict] = {}
+    for key, row in schemes_raw.items():
+        if not isinstance(row, dict):
+            continue
+        base_scheme = str(key).split("/", 1)[0].lower()
+        ok, dead = _rate_of(row)
+        bucket = base.setdefault(base_scheme, {"ok": 0, "dead": 0})
+        bucket["ok"] += ok
+        bucket["dead"] += dead
+    sch_w = {name: weight_for(row) for name, row in base.items()}
+    return src_w, sch_w
+
+
+def _weighted_spread(group: list, count: int, scheme_weights: dict[str, float]) -> list:
+    """Deterministic Efraimidis-Spirakis weighted sample preserving order."""
+    if count <= 0:
+        return []
+    if count >= len(group):
+        return list(group)
+    scored = []
+    for idx, link in enumerate(group):
+        weight = float(scheme_weights.get(link.scheme, 1.0) or 1.0)
+        if not math.isfinite(weight) or weight <= 0:
+            weight = 1.0
+        digest = hashlib.sha256(link.tag.encode("utf-8")).digest()
+        u = (int.from_bytes(digest[:8], "big") + 0.5) / float(1 << 64)
+        key = -math.log(u) / weight
+        scored.append((key, idx, link))
+    scored.sort(key=lambda item: (item[0], item[1]))
+    picked = scored[:count]
+    picked.sort(key=lambda item: item[1])
+    return [item[2] for item in picked]
+
+
+def sample_fairly(fetch, max_test: int, exclude: set[str] | None = None,
+                  *, source_weights: dict[str, float] | None = None,
+                  scheme_weights: dict[str, float] | None = None) -> list:
+    """`max_test` candidates, shared out between sources by size × yield.
+
+    Proportional by source (size and smoothed yield score), with a guaranteed
+    floor so small sources are not starved. Within each source, a productive
+    scheme weight biases the deterministic selection toward protocols that
+    have historically passed real tests instead of fillers.
     """
     exclude = set(exclude or ())
+    source_weights = source_weights or {}
+    scheme_weights = scheme_weights or {}
     # Deduplicate across sources: the same link offered by two subscriptions is
     # one test, not two, and spending a slot on a repeat is a slot the harvest
     # never gets. `parse_many` only dedupes within a single body.
-    by_source: list[list] = []
+    raw_sources = getattr(fetch, "sources", None) or []
+    by_source: list[tuple[str, list]] = []
     seen: set[str] = set()
-    for text in fetch.texts:
+    for idx, text in enumerate(fetch.texts):
         links, _ = parse_many(text)
         unique = [link for link in links
                   if link.tag not in seen and link.tag not in exclude]
         seen.update(link.tag for link in unique)
         if unique:
-            by_source.append(unique)
+            name = ""
+            if idx < len(raw_sources):
+                name = str(getattr(raw_sources[idx], "name", "") or "")
+            if not name:
+                name = "source-%d" % idx
+            by_source.append((name, unique))
 
     if not by_source:
         return []
 
-    total = sum(len(group) for group in by_source)
+    total = sum(len(group) for _name, group in by_source)
     if total <= max_test:
-        return [link for group in by_source for link in group]
+        return [link for _name, group in by_source for link in group]
 
+    weights = [max(0.1, float(source_weights.get(name, 1.0) or 1.0))
+               for name, _group in by_source]
+    weighted_sizes = [len(group) * weight
+                      for (_name, group), weight in zip(by_source, weights)]
+    total_weighted = sum(weighted_sizes) or 1.0
     floor = max(1, min(10, max_test // (len(by_source) * 4)))
-    quota = {i: max(floor, int(max_test * len(g) / total))
-             for i, g in enumerate(by_source)}
+    quota = {i: max(floor, int(max_test * weighted_sizes[i] / total_weighted))
+             for i in range(len(by_source))}
 
-    # Proportional quotas overshoot once floored, and integer division leaves
-    # the budget a slot or two short. Trim from the largest, then top up from
-    # whichever groups still have untaken links.
+    # Fix overshoot once floored, then top up from whichever groups still have
+    # untaken links.
     while sum(quota.values()) > max_test:
         i = max(quota, key=lambda k: quota[k])
         if quota[i] <= floor:
@@ -454,19 +575,23 @@ def sample_fairly(fetch, max_test: int, exclude: set[str] | None = None) -> list
     for i in range(len(by_source)):
         if sum(quota.values()) >= max_test:
             break
-        if quota[i] < len(by_source[i]):
+        if quota[i] < len(by_source[i][1]):
             quota[i] += 1
 
+    use_scheme_weights = any(abs(float(w) - 1.0) > 0.01
+                             for w in scheme_weights.values())
     picked: list = []
-    for i, group in enumerate(by_source):
-        picked.extend(_spread(group, quota[i]))
+    for i, (_name, group) in enumerate(by_source):
+        if use_scheme_weights:
+            picked.extend(_weighted_spread(group, quota[i], scheme_weights))
+        else:
+            picked.extend(_spread(group, quota[i]))
 
     logger.info("testing %d links shared across %d sources (%s)",
                 len(picked), len(by_source),
                 ", ".join("%d/%d" % (quota[i], len(g))
-                          for i, g in enumerate(by_source)))
+                          for i, (_n, g) in enumerate(by_source)))
     return picked[:max_test]
-
 
 def _spread(group: list, count: int) -> list:
     """`count` links taken evenly through the source, not from its front.

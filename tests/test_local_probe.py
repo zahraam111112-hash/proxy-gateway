@@ -168,7 +168,7 @@ def test_summarize_counts_categories():
     ]
     assert local_probe.summarize(results) == {
         "tested": 3, "ok": 2, "connected": 1, "fast": 1, "stable": 0,
-        "google": 1, "gemini": 1,
+        "good": 0, "google": 1, "gemini": 1,
         "sni_blocked": 0, "sni_ok": 0, "cf_variant": 0, "cf_variant_ok": 0,
     }
 

@@ -238,6 +238,7 @@ def test_local_candidates_results_and_export(panel_env):
         view = client.get("/api/local/results", headers=_auth()).json()
         assert view["summary"] == {"tested": 2, "ok": 1, "failed": 1,
                                    "connected": 1, "fast": 1, "stable": 1,
+                                   "good": 0,
                                    "google": 1, "gemini": 0,
                                    "success": 1,
                                    "clean_ip": 0, "sni_blocked": 0, "sni_ok": 0,
@@ -1130,3 +1131,95 @@ def test_auth_throttle_uses_rightmost_forwarded_for(panel_env, monkeypatch):
         other = client.get("/api/status", headers={
             "Authorization": wrong, "X-Forwarded-For": "1.2.3.4, 10.9.9.10"})
         assert other.status_code == 401
+
+
+def test_local_candidates_include_server_dead_when_requested(panel_env):
+    controller, base, _, store, _ = panel_env
+    store.record_cycle(CycleResult(
+        sources_ok=1, written=False, xray_written=False,
+        server_updates=[{"tag": "ss-1", "status": "dead", "epoch": 1.0,
+                         "error": "tcp precheck: timeout"}],
+    ), started_at="t0", duration_s=1, swap_ok=None)
+    default = controller.local_candidates(limit=50, force=True)
+    assert "ss-1" not in [c["tag"] for c in default["candidates"]]
+    assert default["skipped_server_dead"] == 1
+
+    with httpx.Client(base_url=base) as client:
+        data = client.get(
+            "/api/local/candidates?limit=50&force=1&include_server_dead=1",
+            headers=_auth()).json()
+    tags = [c["tag"] for c in data["candidates"]]
+    assert "ss-1" in tags
+    assert data["include_server_dead"] is True
+    assert data["included_server_dead"] == 1
+    assert data["skipped_server_dead"] == 0
+    dead_entry = next(c for c in data["candidates"] if c["tag"] == "ss-1")
+    assert dead_entry["server_dead"] is True
+
+
+def test_legacy_ping_only_local_record_is_due_not_permanently_dead(panel_env):
+    controller, base, _, store, _ = panel_env
+    controller.local_record_results({
+        "client": "legacy-user", "network": "wifi",
+        "results": [
+            {"tag": "ss-1", "ok": True, "connected": False,
+             "speed_ok": False, "speed_mbps": None, "speed_bytes": 8192,
+             "error": "", "speed_error": "incomplete sample"},
+        ],
+    })
+    profile = store._state["local_clients"]["legacy-user::wifi"]["results"]
+    profile["ss-1"]["tested_epoch"] = 0
+    with httpx.Client(base_url=base) as client:
+        data = client.get(
+            "/api/local/candidates?client=legacy-user&network=wifi&limit=50",
+            headers=_auth()).json()
+    tags = [c["tag"] for c in data["candidates"]]
+    assert "ss-1" in tags
+    assert data["skipped_client_dead"] == 0
+    assert data["retest_due"] >= 1
+
+
+def test_good_tier_summary_and_export(panel_env):
+    controller, base, _, store, _ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    report = {
+        "client": "good-user", "network": "wifi",
+        "results": [{
+            "tag": "ss-1", "ok": True, "latency_ms": 40.0, "speed_mbps": 3.2,
+            "speed_bytes": 400000, "speed_ok": True, "connected": True, "fast": True,
+            "stable": True, "good": True, "good_cycle2_ok": True,
+            "good_speed_mbps": 2.8, "good_sample_bytes": 262144,
+            "stability_attempts": 3, "stability_success": 3,
+            "stability_ratio": 1.0, "stability_jitter_ms": 15.0,
+            "google_ok": True, "gemini_ok": True, "country": "DE",
+            "server": "5.6.7.8", "port": 8388, "scheme": "ss",
+        }],
+    }
+    with httpx.Client(base_url=base) as client:
+        res = client.post("/api/local/results", headers=headers, content=json.dumps(report))
+        assert res.status_code == 200
+        view = client.get("/api/local/results?client=good-user&network=wifi",
+                          headers=_auth()).json()
+        assert view["summary"]["good"] == 1
+        good = client.get(
+            "/api/local/export?format=plain&category=good&client=good-user&network=wifi",
+            headers=_auth()).json()
+        assert good["count"] == 1
+        assert "YWVzLTI1Ni1nY206cGFzcw==" in good["content"]
+
+
+def test_status_exposes_source_yield_metrics(panel_env):
+    controller, _, _, store, _ = panel_env
+    store.record_cycle(CycleResult(
+        sources_ok=1, written=False, xray_written=False,
+        server_updates=[
+            {"tag": "x1", "status": "ok", "source": "s1", "scheme": "vless"},
+            {"tag": "x2", "status": "dead", "source": "s1", "scheme": "ss"},
+        ],
+    ), started_at="t0", duration_s=1, swap_ok=None)
+    st = controller.status()
+    assert st["yield"]["sources"]["s1"]["ok"] == 1
+    assert st["yield"]["sources"]["s1"]["dead"] == 1
+    assert st["yield"]["sources"]["s1"]["rate"] == 0.5
+    src = next(s for s in st["sources"] if s["name"] == "s1")
+    assert src["tested"] == 2 and src["yield_ok"] == 1 and src["yield_rate"] == 0.5

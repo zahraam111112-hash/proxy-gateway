@@ -50,6 +50,7 @@ DEFAULT_STATE: dict = {
     "local_clients": {},
     "local_last_run": None,
     "server_tests": {},
+    "source_yield": {"sources": {}, "schemes": {}, "updated_at": None},
 }
 
 HISTORY_LIMIT = 50
@@ -87,6 +88,46 @@ def local_result_stable(entry: dict) -> bool:
     if not isinstance(entry, dict):
         return False
     return bool(entry.get("stable")) and entry.get("speed_ok") is True
+
+
+GOOD_MIN_SPEED_MBPS = 1.0
+GOOD_MIN_SAMPLE_BYTES = 262144
+
+
+def local_result_good(entry: dict) -> bool:
+    """Strict quality tier: connected + fast payload + a second full sample.
+
+    ``good`` is recorded by the local agent only after the first speed sample
+    proved >= 1.0 Mbps, a second independent >= 256 KiB payload sample also
+    completed at >= 1.0 Mbps, all stability probes succeeded and latency
+    jitter stayed low. Old/stale entries cannot qualify by accident.
+    """
+    if not isinstance(entry, dict):
+        return False
+    if not local_result_connected(entry):
+        return False
+    if entry.get("good") is not True or entry.get("good_cycle2_ok") is not True:
+        return False
+    speed = entry.get("speed_mbps")
+    good_speed = entry.get("good_speed_mbps", speed)
+    try:
+        speed_val = float(speed if speed is not None else 0)
+        good_val = float(good_speed if good_speed is not None else 0)
+    except (TypeError, ValueError):
+        return False
+    try:
+        good_bytes = int(entry.get("good_sample_bytes") or 0)
+    except (TypeError, ValueError):
+        good_bytes = 0
+    jitter = entry.get("stability_jitter_ms")
+    try:
+        jitter_val = float(jitter) if jitter is not None else None
+    except (TypeError, ValueError):
+        jitter_val = None
+    return bool(speed_val >= GOOD_MIN_SPEED_MBPS
+                and good_val >= GOOD_MIN_SPEED_MBPS
+                and good_bytes >= GOOD_MIN_SAMPLE_BYTES
+                and jitter_val is not None and jitter_val <= 500.0)
 
 
 def atomic_write_json(path: str, data: dict, *, compact: bool = False) -> None:
@@ -629,6 +670,27 @@ class Store:
                     )[:10000]
                     self._state["server_tests"] = dict(keep)
                     pruned_all = True
+            if updates:
+                yld = self._state.setdefault("source_yield", {"sources": {}, "schemes": {}})
+                src_bucket = yld.setdefault("sources", {})
+                sch_bucket = yld.setdefault("schemes", {})
+                for upd in updates:
+                    if not isinstance(upd, dict):
+                        continue
+                    st = str(upd.get("status") or "")
+                    if st not in ("ok", "dead"):
+                        continue
+                    src = str(upd.get("source") or "").strip()
+                    if src:
+                        row = src_bucket.setdefault(src, {"ok": 0, "dead": 0})
+                        row[st] = int(row.get(st, 0)) + 1
+                    scheme = str(upd.get("scheme") or "").strip()
+                    transport = str(upd.get("transport") or "").strip()
+                    if scheme:
+                        key = scheme if not transport or transport in ("tcp", "") else "%s/%s" % (scheme, transport)
+                        row = sch_bucket.setdefault(key, {"ok": 0, "dead": 0})
+                        row[st] = int(row.get(st, 0)) + 1
+                yld["updated_at"] = _now_iso()
             self._persist_core_locked()
             if updates:
                 self._persist_server_tests_locked(changed_tags, replace_all=pruned_all)
@@ -644,6 +706,25 @@ class Store:
             ok = sum(1 for v in tests.values() if isinstance(v, dict) and v.get("status") == "ok")
             dead = sum(1 for v in tests.values() if isinstance(v, dict) and v.get("status") == "dead")
             return {"total": len(tests), "ok": ok, "dead": dead}
+
+    def yield_stats(self) -> dict:
+        """Aggregated per-source and per-scheme test yields (persistent)."""
+        with self._lock:
+            raw = copy.deepcopy(self._state.get("source_yield") or {})
+            out = {"sources": {}, "schemes": {},
+                   "updated_at": raw.get("updated_at")}
+            for field in ("sources", "schemes"):
+                for name, row in (raw.get(field) or {}).items():
+                    if not isinstance(row, dict):
+                        continue
+                    ok = int(row.get("ok") or 0)
+                    dead = int(row.get("dead") or 0)
+                    total = ok + dead
+                    out[field][name] = {
+                        "ok": ok, "dead": dead, "tested": total,
+                        "rate": round(ok / total, 3) if total else None,
+                    }
+            return out
 
     def server_dead_tags(self) -> set[str]:
         """Tags permanently rejected by the server (failed full test/precheck)."""
@@ -702,6 +783,7 @@ class Store:
             "connected": sum(1 for e in entries if local_result_connected(e)),
             "fast": sum(1 for e in entries if e.get("fast")),
             "stable": sum(1 for e in entries if local_result_stable(e)),
+            "good": sum(1 for e in entries if local_result_good(e)),
             "google": sum(1 for e in entries if local_result_connected(e) and e.get("google_ok")),
             "gemini": sum(1 for e in entries if local_result_connected(e) and e.get("gemini_ok")),
         }
@@ -868,7 +950,7 @@ class Store:
                     entry["speed_bytes"] = int(item.get("speed_bytes") or 0)
                 except (TypeError, ValueError):
                     entry["speed_bytes"] = 0
-                for key in ("connected", "fast", "stable"):
+                for key in ("connected", "fast", "stable", "good", "good_cycle2_ok"):
                     entry[key] = bool(item.get(key))
                 if item.get("speed_ok") is not None:
                     # Explicit evidence always wins (False means the payload
@@ -904,6 +986,16 @@ class Store:
                 errs = item.get("stability_errors")
                 entry["stability_errors"] = (
                     [str(x)[:100] for x in errs[:5]] if isinstance(errs, list) else [])
+                for key in ("good_speed_mbps", "good_jitter_ms"):
+                    value = item.get(key)
+                    try:
+                        entry[key] = round(float(value), 3) if value is not None else None
+                    except (TypeError, ValueError):
+                        entry[key] = None
+                try:
+                    entry["good_sample_bytes"] = int(item.get("good_sample_bytes") or 0)
+                except (TypeError, ValueError):
+                    entry["good_sample_bytes"] = 0
                 for key in ("google_ok", "gemini_ok", "gemini_api_ok", "gemini_web_ok"):
                     value = item.get(key)
                     entry[key] = value if isinstance(value, bool) else None

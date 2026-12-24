@@ -380,6 +380,7 @@ async def cycle(settings: dict, singbox: Core, xray: Core | None, *,
         cf_clean_ips=store.cf_ips() if store else None,
         test_memory=store.server_tests() if store else None,
         retest_ok_minutes=int(settings.get("retest_ok_minutes", 180)),
+        yield_stats=store.yield_stats() if store else None,
     )
     logger.info("cycle: %s", result.summary)
 

@@ -856,11 +856,11 @@ pre.logs{font-size:12px;line-height:1.7}
       el('div', {cls:'sub', text: 'شبکه: IP اصلی سرور • مرده‌ها دیگر تست یا منتشر نمی‌شوند'})
     ]);
 
-    const ls = st.local_summary || {ok:0, total:0, connected:0, fast:0, stable:0, google:0, gemini:0};
+    const ls = st.local_summary || {ok:0, total:0, connected:0, fast:0, stable:0, good:0, google:0, gemini:0};
     const localCard = el('div', {cls:'card'}, [
       el('h3', {text:'متصل در لوکال (ایران)'}),
       el('div', {cls:'big', text: (ls.connected || 0) + ' / ' + (ls.total || 0)}),
-      el('div', {cls:'sub', text: 'پایدار: ' + (ls.stable || 0) + ' • سریع: ' + (ls.fast || 0) + ' • گوگل: ' + (ls.google || 0) + ' • جمینای: ' + (ls.gemini || 0)}),
+      el('div', {cls:'sub', text: 'خوب: ' + (ls.good || 0) + ' • پایدار: ' + (ls.stable || 0) + ' • سریع: ' + (ls.fast || 0) + ' • گوگل: ' + (ls.google || 0) + ' • جمینای: ' + (ls.gemini || 0)}),
       el('div', {cls:'sub', text: (st.local_last_run && st.local_last_run.at) ? ('آخرین تست: ' + fmtTime(st.local_last_run.at) + ' • ' + escRaw(st.local_last_run.client || '')) : 'هنوز تست لوکالی ثبت نشده'})
     ]);
 
@@ -876,17 +876,23 @@ pre.logs{font-size:12px;line-height:1.7}
     stbl.innerHTML = '';
     stbl.appendChild(el('thead', {}, [el('tr', {}, [
       el('th', {text:'نام'}), el('th', {text:'آدرس'}), el('th', {text:'وضعیت'}),
-      el('th', {text:'لینک‌ها'}), el('th', {text:'خطا'})
+      el('th', {text:'لینک‌ها'}), el('th', {text:'بازده تست'}), el('th', {text:'خطا'})
     ])]));
     const tbody = el('tbody');
-    if (!(st.sources || []).length) tbody.appendChild(el('tr', {}, [el('td', {colspan:'5', cls:'empty', text:'منبعی ثبت نشده'})]));
+    if (!(st.sources || []).length) tbody.appendChild(el('tr', {}, [el('td', {colspan:'6', cls:'empty', text:'منبعی ثبت نشده'})]));
     for (const s of (st.sources || [])) {
       const stBadge = s.ok === true ? badge('سالم', 'ok') : (s.ok === false ? badge('خطا', 'bad') : badge('تست‌نشده', 'muted'));
+      const yTested = Number(s.tested || 0);
+      const yOk = Number(s.yield_ok || 0);
+      const yRate = (yTested > 0 && s.yield_rate !== null && s.yield_rate !== undefined)
+        ? (Math.round(Number(s.yield_rate) * 100) + '٪') : '—';
+      const yCell = yTested > 0 ? (yOk + ' / ' + yTested + ' (' + yRate + ')') : '—';
       tbody.appendChild(el('tr', {}, [
         el('td', {}, [el('strong', {text:escRaw(s.name)}), s.configured === false ? el('div', {cls:'muted', text:'(حذف‌شده از تنظیمات)'}) : null]),
         el('td', {}, [el('span', {cls:'mono', text:escRaw(s.url)})]),
         el('td', {}, [stBadge]),
         el('td', {text: s.links === null || s.links === undefined ? '—' : escRaw(s.links)}),
+        el('td', {text: yCell, title: 'سالم / کل تست‌شده‌های واقعی و نرخ موفقیت'}),
         el('td', {}, [el('span', {cls:'muted', text:escRaw((s.error || '').slice(0,120))})])
       ]));
     }
@@ -1117,6 +1123,7 @@ pre.logs{font-size:12px;line-height:1.7}
       {key:'google', title:'کانفیگ‌های گوگل', desc:'متصل + دسترسی google.com'},
       {key:'gemini', title:'کانفیگ‌های جمینای', desc:'متصل + Gemini API و وب'},
       {key:'stable', title:'کانفیگ‌های پایدار', desc:'اتصال تکرارشوندهٔ موفق حتی در سرعت کم'},
+      {key:'good', title:'کانفیگ‌های خوب (تأیید دو مرحله‌ای)', desc:'≥۱Mbps + نمونهٔ دوم ۲۵۶KiB + جیتر کم'},
       {key:'clean_ip', title:'نسخه‌های IP تمیز', desc:'کانفیگ‌های متصل با IP جایگزین Cloudflare (همان SNI/Host)'}
     ];
     for (const d of defs) {
@@ -1350,12 +1357,13 @@ pre.logs{font-size:12px;line-height:1.7}
       else if (r.ok) stBadge = badge('اتصال کند/ناموفق در اسپید', 'warn');
       else stBadge = badge('ناموفق', 'bad');
       const stableBadge = r.stable ? el('span', {cls:'badge ok', style:'margin-inline-start:5px', text:'پایدار'}) : null;
+      const goodBadge = r.good ? el('span', {cls:'badge ok', style:'margin-inline-start:5px', text:'خوب'}) : null;
       const speed = (r.speed_mbps !== null && r.speed_mbps !== undefined)
         ? (Number(r.speed_mbps).toFixed(2) + ' Mbps') : '—';
       const err = r.error || r.speed_error || (r.gemini_ok === null || r.gemini_ok === undefined ? (r.gemini_error || '') : '');
       const isVariant = r.cf_variant || /-cf-/.test(r.tag || '');
       tbody.appendChild(el('tr', {}, [
-        el('td', {}, [stBadge, stableBadge, r.fast ? el('span', {cls:'badge warn', style:'margin-inline-start:5px', text:'FAST'}) : null,
+        el('td', {}, [stBadge, goodBadge, stableBadge, r.fast ? el('span', {cls:'badge warn', style:'margin-inline-start:5px', text:'FAST'}) : null,
           isVariant ? el('span', {cls:'badge info', style:'margin-inline-start:5px', text:'IP تمیز'}) : null]),
         el('td', {}, [el('span', {cls:'mono', text:escRaw(r.tag || '')})]),
         el('td', {}, [badge(escRaw(r.scheme || '?'), 'info')]),
@@ -2933,7 +2941,7 @@ code{font-family:var(--mono);direction:ltr;unicode-bidi:embed;background:#0b131d
       const results = data.results || [];
       const summary = data.summary || {};
       $("summaryRow").innerHTML = "";
-      for (const [label, val] of [["تست‌شده", summary.tested], ["سالم", summary.ok], ["متصل", summary.connected], ["پایدار", summary.stable || 0], ["سریع", summary.fast], ["گوگل", summary.google], ["جمینای", summary.gemini]]) {
+      for (const [label, val] of [["تست‌شده", summary.tested], ["سالم", summary.ok], ["متصل", summary.connected], ["پایدار", summary.stable || 0], ["خوب", summary.good || 0], ["سریع", summary.fast], ["گوگل", summary.google], ["جمینای", summary.gemini]]) {
         const s = document.createElement("span"); s.className = "stat";
         s.innerHTML = esc(label) + ": <b>" + esc(num(val || 0)) + "</b>"; $("summaryRow").appendChild(s);
       }
