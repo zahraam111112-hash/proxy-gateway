@@ -5,14 +5,8 @@
 # The management panel edits this file (the copy on the state volume).
 
 sources:
-  # High-quality auto-updated feeds recommended by Gemini-Config-Checker
-  # (0xRadikal tiers, refreshed about every 15 minutes). Listed first so the
-  # sampler and the local-probe candidate order prefer them.
-  - name: r0x-top100
-    url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/top100.txt
-
-  # Smaller curated feeds listed next so their fresh links are tested and
-  # offered to local probes before the large aggregate lists below.
+  # Smaller curated active feeds listed first so their fresh links are tested
+  # and offered to local probes before the large aggregate lists below.
   - name: matin-super-sub
     url: https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/super-sub.txt
 
@@ -28,12 +22,9 @@ sources:
   - name: au1rxx-v2ray
     url: https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt
 
-  - name: r0x-google
-    url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/google/configs.txt
-
-  - name: r0x-secure
-    url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/secure/configs.txt
-
+  # 0xRadikal's superset tier (refreshed about every 15 minutes): top100,
+  # google and secure are strict subsets of verified, so only verified is
+  # harvested here.
   - name: r0x-verified
     url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs.txt
 

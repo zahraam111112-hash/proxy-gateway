@@ -860,15 +860,14 @@ Everything lives in `sources.yaml`:
 | `proxy_sources` | optional list of `{name, url, format: text|0xradikal-json, verified}` feeds (defaults to the five built-in feeds) |
 
 Adding a source is a YAML line (or an add button in the panel), not a code
-change. Currently configured feeds start with the auto-updated 0xRadikal
-`top100.txt` tier used by Gemini-Config-Checker, then smaller curated active
-feeds (`MatinGhanbari/v2ray-configs` `super-sub.txt`,
-`LalatinaHub/LatinaSub` `result/sub`, `iampedii/whitedns-sub` `base64.txt`,
-`MhdiTaheri/V2rayCollector` `sub/mix`, `Au1rxx/free-vpn-subscriptions`
-`output/v2ray-base64.txt`) placed early so their fresh links are prioritized
-for server tests and local probes, then the remaining 0xRadikal tiers
-(`google/configs.txt`, `secure/configs.txt`, `verified/configs.txt`, refreshed
-about every 15 minutes), plus `barry-far/V2ray-config/Sub1.txt`,
+change. Currently configured feeds start with smaller curated active feeds
+(`MatinGhanbari/v2ray-configs` `super-sub.txt`, `LalatinaHub/LatinaSub`
+`result/sub`, `iampedii/whitedns-sub` `base64.txt`, `MhdiTaheri/V2rayCollector`
+`sub/mix`, `Au1rxx/free-vpn-subscriptions` `output/v2ray-base64.txt`) placed
+early so their fresh links are prioritized for server tests and local probes,
+then 0xRadikal's `verified/configs.txt` superset tier (refreshed about every
+15 minutes; the `top100`, `google` and `secure` tiers are strict subsets and
+are not harvested separately), plus `barry-far/V2ray-config/Sub1.txt`,
 `ermaozi/get_subscribe` and `mahdibland/ShadowsocksAggregator/Eternity.txt`.
 The previous `Delta-Kronecker/V2ray-Config` feed was removed (repo returns 404).
 
