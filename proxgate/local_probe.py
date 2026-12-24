@@ -96,6 +96,13 @@ LOCAL_BATCH_SIZE = 8
 LOCAL_SPEED_SAMPLE_S = 2.0
 STABILITY_ATTEMPTS = 3
 STABILITY_INTERVAL_S = 0.8
+#: Absolute usability floor. A throttled tunnel can answer tiny 204 probes
+#: ("it pings") and still stall after a few kilobytes, so it must never be
+#: called connected/stable. Auto-speed may adapt to a slow line, but not below
+#: these values: a usable sample has to move at least 64 KiB and sustain
+#: 0.2 Mbps (~25 KiB/s); otherwise it only belongs in the reachable/raw list.
+MIN_USABLE_SPEED_MBPS = 0.2
+MIN_SPEED_SAMPLE_BYTES = 65536
 
 
 def _direct_http_get(url: str, timeout_s: float = 6.0, max_bytes: int = 0,
@@ -135,7 +142,9 @@ def adaptive_speed_targets(local_speed_mbps, *, goal: str = "connected") -> dict
     but working internet does not fail every config), the fast threshold is a
     realistic share of the same line (capped at 10 Mbps), and the speed sample
     window/minimum bytes shrink on slow links so the download probe itself can
-    finish. If speed could not be measured, use very conservative defaults.
+    finish. The usability floor is never lowered, though: a config that cannot
+    transfer a meaningful sample is reachable, not connected. If speed could
+    not be measured, use very conservative defaults.
     """
     try:
         speed = float(local_speed_mbps) if local_speed_mbps is not None else None
@@ -144,23 +153,24 @@ def adaptive_speed_targets(local_speed_mbps, *, goal: str = "connected") -> dict
     if speed is None or not math.isfinite(speed) or speed <= 0:
         return {
             "known": False, "local_speed_mbps": None, "goal": goal or "connected",
-            "min_speed_mbps": 0.05, "fast_mbps": 0.25,
-            "speed_sample_s": 4.0, "speed_min_bytes": 4096,
+            "min_speed_mbps": MIN_USABLE_SPEED_MBPS, "fast_mbps": 0.5,
+            "speed_sample_s": 4.0, "speed_min_bytes": MIN_SPEED_SAMPLE_BYTES,
         }
     speed = max(0.02, speed)
-    min_speed = max(0.01, min(0.5, speed * 0.15))
+    # Never ask for more than the measured line can carry (very slow links),
+    # but never fall below the absolute usability floor either.
+    usable_floor = min(speed, MIN_USABLE_SPEED_MBPS)
+    min_speed = max(usable_floor, min(0.5, speed * 0.15))
     fast = max(min_speed * 1.5, min(10.0, speed * 0.45))
-    fast = min(fast, max(min_speed * 1.1, speed * 0.9))
+    fast = min(fast, max(min_speed, speed * 0.9))
     sample_s = 4.0 if speed < 0.5 else (3.0 if speed < 1.0 else 2.0)
-    bytes_per_s = speed * 1_000_000.0 / 8.0
-    min_bytes = int(max(4096, min(65536, bytes_per_s * min(1.0, sample_s * 0.35))))
     return {
         "known": True, "local_speed_mbps": round(speed, 2),
         "goal": goal or "connected",
         "min_speed_mbps": round(min_speed, 3),
         "fast_mbps": round(fast, 3),
         "speed_sample_s": sample_s,
-        "speed_min_bytes": min_bytes,
+        "speed_min_bytes": MIN_SPEED_SAMPLE_BYTES,
     }
 
 
@@ -1388,19 +1398,31 @@ def _run_checks_on_port(candidate: dict, port: int, *,
         s_bytes = int(speed["bytes"])
         result["speed_bytes"] = s_bytes
         s_elapsed = float(speed["elapsed_s"] or 0.0)
-        if s_code in (200, 206) and s_bytes >= min(speed_min_bytes, speed_bytes) and s_elapsed > 0:
+        required_bytes = max(1, min(int(speed_min_bytes), int(speed_bytes)))
+        if s_code in (200, 206) and s_bytes >= required_bytes and s_elapsed > 0:
             mbps = s_bytes * 8.0 / s_elapsed / 1_000_000.0
             result["speed_mbps"] = round(mbps, 3)
             result["speed_ok"] = True
             if speed["partial"] and not speed["capped"]:
                 result["speed_error"] = "partial sample"
         else:
-            result["speed_error"] = speed["error"] or (
-                "HTTP %d (%d bytes)" % (s_code, s_bytes) if s_code else "no speed data")
+            if s_code in (200, 206) and s_bytes > 0:
+                # The classic false positive: headers + a few kilobytes arrive,
+                # then the tunnel stalls. This is not a successful speed test.
+                got_mbps = s_bytes * 8.0 / s_elapsed / 1_000_000.0 if s_elapsed > 0 else 0.0
+                detail = ("incomplete sample: %d/%d bytes in %.1fs (%.3f Mbps)"
+                          % (s_bytes, required_bytes, s_elapsed, got_mbps))
+                if speed["error"]:
+                    detail += " - " + str(speed["error"])
+                result["speed_error"] = detail
+            else:
+                result["speed_error"] = speed["error"] or (
+                    "HTTP %d (%d bytes)" % (s_code, s_bytes) if s_code else "no speed data")
         # 2b) connection stability: repeated tiny 2xx requests through the
-        # same tunnel, spaced over time. Low-speed configs still qualify:
-        # stability only needs the base page + any real downloaded bytes, not
-        # the full min_speed threshold.
+        # same tunnel, spaced over time. A genuinely slow config (below the
+        # connected threshold but above the usability floor) can still be
+        # stable; one that stalls mid-transfer or pings but moves no real
+        # payload cannot.
         attempts_n = max(1, min(8, int(stability_attempts or 1)))
         extra_ok = 0
         stability_lats = [round(float(result["latency_ms"]), 1)] if result["latency_ms"] is not None else []
@@ -1423,7 +1445,11 @@ def _run_checks_on_port(candidate: dict, port: int, *,
                 stability_errors.append(str(msg)[:100])
         stability_success = 1 + extra_ok
         stable_enough, _required = stability_verdict(stability_success, attempts_n)
-        data_ok = bool(result["speed_ok"] or (s_code in (200, 206) and s_bytes > 0))
+        measured_mbps = result["speed_mbps"] if result["speed_ok"] else None
+        # A healthy payload sample is mandatory. Tiny 204s say nothing about
+        # whether the tunnel can actually carry web traffic.
+        data_ok = bool(result["speed_ok"] and measured_mbps is not None
+                       and measured_mbps >= MIN_USABLE_SPEED_MBPS)
         result["stability_attempts"] = attempts_n
         result["stability_success"] = stability_success
         result["stability_ratio"] = round(stability_success / attempts_n, 3)
@@ -1434,10 +1460,13 @@ def _run_checks_on_port(candidate: dict, port: int, *,
         result["stability_errors"] = stability_errors
         result["stable"] = bool(result["ok"] and stable_enough and data_ok)
 
-        connected = bool(result["speed_ok"] and result["speed_mbps"] is not None
-                         and result["speed_mbps"] >= min_speed_mbps)
+        # Auto-speed may lower the target for a slow line, but never below the
+        # absolute usability floor.
+        connected_floor = max(float(min_speed_mbps or 0.0), MIN_USABLE_SPEED_MBPS)
+        connected = bool(data_ok and measured_mbps >= connected_floor)
         result["connected"] = connected
-        result["fast"] = bool(connected and result["speed_mbps"] >= fast_mbps)
+        result["fast"] = bool(connected and measured_mbps >= max(float(fast_mbps or 0.0),
+                                                                  connected_floor))
         if not connected:
             return result
 

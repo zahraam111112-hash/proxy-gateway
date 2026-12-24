@@ -33,7 +33,7 @@ from .links import blocked_target_reason, parse_link
 from .local_probe import proxy_fetch
 from . import xray as xray_builder
 from .panel_ui import ACCOUNT_PAGE, LOCAL_CLIENT_PAGE, PAGE
-from .store import Store, pool_from_config_file
+from .store import Store, local_result_connected, local_result_stable, pool_from_config_file
 from .tester import response_ok
 
 logger = logging.getLogger("proxgate.panel")
@@ -71,9 +71,7 @@ def _region_counts(entries: list[dict]) -> dict:
 
 
 def _local_base_connected(entry: dict) -> bool:
-    if "connected" in entry:
-        return bool(entry.get("connected"))
-    return bool(entry.get("ok"))
+    return local_result_connected(entry)
 
 
 def _local_category_counts(stored: dict) -> dict:
@@ -83,7 +81,7 @@ def _local_category_counts(stored: dict) -> dict:
         "total": len(entries),
         "connected": sum(1 for e in entries if _local_base_connected(e)),
         "fast": sum(1 for e in entries if e.get("fast")),
-        "stable": sum(1 for e in entries if e.get("stable")),
+        "stable": sum(1 for e in entries if local_result_stable(e)),
         "google": sum(1 for e in entries if _local_base_connected(e) and e.get("google_ok")),
         "gemini": sum(1 for e in entries if _local_base_connected(e) and e.get("gemini_ok")),
         "success": sum(1 for e in entries if e.get("ok")),
@@ -1137,8 +1135,10 @@ class PanelController:
             if raw_category in ("all", "success"):
                 base_ok = bool(entry.get("ok"))
             elif raw_category == "stable":
-                base_ok = bool(entry.get("stable") or (entry.get("ok") and entry.get("stability_attempts")
-                                                       and entry.get("stability_success") == entry.get("stability_attempts")))
+                # Strict: repeatable tiny probes without a completed payload
+                # sample are NOT stable. Old entries that only have probe
+                # counts must be re-tested before they can be exported again.
+                base_ok = local_result_stable(entry)
             else:
                 base = _local_base_connected(entry)
                 if raw_category == "connected":
@@ -1205,6 +1205,9 @@ class PanelController:
                 "connected": bool(entry.get("connected")),
                 "fast": bool(entry.get("fast")),
                 "stable": bool(entry.get("stable")),
+                "speed_ok": bool(entry.get("speed_ok")),
+                "speed_bytes": entry.get("speed_bytes"),
+                "speed_error": entry.get("speed_error") or "",
                 "stability_attempts": entry.get("stability_attempts"),
                 "stability_success": entry.get("stability_success"),
                 "stability_ratio": entry.get("stability_ratio"),

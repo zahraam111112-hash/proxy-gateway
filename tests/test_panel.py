@@ -892,6 +892,68 @@ def test_local_saved_success_list_only_filter_and_raw_not_exposed(panel_env):
         assert bad.status_code == 400
 
 
+def test_reachability_only_results_are_not_exported_as_connected_or_stable(panel_env):
+    _, base, *_ = panel_env
+    headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "gate-check", "network": "wifi", "results": [
+                # Throttled node from the old classifier: all 204 probes passed but
+                # the payload sample stalled -> stale stable flag must not export.
+                {"tag": "ss-1", "ok": True, "latency_ms": 350, "speed_mbps": None,
+                 "speed_bytes": 36999, "speed_ok": False, "connected": False,
+                 "fast": False, "stable": True, "stability_attempts": 3,
+                 "stability_success": 3, "speed_error": "incomplete sample"},
+                # Even a stale/buggy client claiming connected cannot bypass a
+                # failed payload sample.
+                {"tag": "vless-2", "ok": True, "latency_ms": 200, "speed_mbps": 4.0,
+                 "speed_bytes": 50000, "speed_ok": False, "connected": True,
+                 "fast": True, "stable": True, "stability_attempts": 3,
+                 "stability_success": 3},
+            ]}))
+        view = client.get("/api/local/results?client=gate-check&network=wifi",
+                          headers=_auth()).json()
+        assert view["summary"]["ok"] == 2
+        assert view["summary"]["connected"] == 0 and view["summary"]["stable"] == 0
+        assert view["summary"]["google"] == 0 and view["summary"]["gemini"] == 0
+
+        # The normal healthy fixture result is still exported.
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "gate-check", "network": "wifi", "results": [
+                {"tag": "ss-1", "ok": True, "latency_ms": 120, "speed_mbps": 3.5,
+                 "speed_bytes": 1000000, "speed_ok": True, "connected": True,
+                 "fast": True, "stable": True, "stability_attempts": 3,
+                 "stability_success": 3, "speed_error": ""},
+            ]}))
+        connected = client.get(
+            "/api/local/export-items?category=connected&client=gate-check&network=wifi",
+            headers=_auth()).json()
+        stable = client.get(
+            "/api/local/export-items?category=stable&client=gate-check&network=wifi",
+            headers=_auth()).json()
+        assert [i["tag"] for i in connected["items"]] == ["ss-1"]
+        assert [i["tag"] for i in stable["items"]] == ["ss-1"]
+        assert connected["items"][0]["speed_ok"] is True
+        assert connected["items"][0]["speed_bytes"] == 1000000
+
+        # Legacy/old-profile rows without any connected/speed proof must not be
+        # counted as connected just because their basic probe returned 2xx.
+        client.post("/api/local/results", headers=headers, content=json.dumps({
+            "client": "gate-check", "network": "wifi", "results": [
+                {"tag": "ss-1", "ok": True, "latency_ms": 120, "speed_mbps": 3.5},
+            ]}))
+        legacy = client.get(
+            "/api/local/export-items?category=connected&client=gate-check&network=wifi",
+            headers=_auth()).json()
+        assert legacy["count"] == 0
+        legacy_view = client.get(
+            "/api/local/results?client=gate-check&network=wifi",
+            headers=_auth()).json()
+        assert legacy_view["summary"]["ok"] >= 1
+        assert legacy_view["summary"]["connected"] == 0
+        assert legacy_view["summary"]["stable"] == 0
+
+
 def test_local_success_raw_survives_source_change_and_retest_prunes_dead(panel_env):
     controller, base, _, store, _ = panel_env
     headers = {**_auth(), "X-Requested-With": "proxgate-panel"}

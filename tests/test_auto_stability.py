@@ -3,32 +3,39 @@ from proxgate import local_gui, local_probe
 
 
 def test_adaptive_speed_targets_follow_current_internet_speed():
+    floor = local_probe.MIN_USABLE_SPEED_MBPS
+    min_bytes = local_probe.MIN_SPEED_SAMPLE_BYTES
+
     slow = local_probe.adaptive_speed_targets(0.2)
     assert slow["known"] is True
-    assert 0.01 <= slow["min_speed_mbps"] <= 0.2
-    assert slow["min_speed_mbps"] < slow["fast_mbps"] <= 0.2
+    assert slow["min_speed_mbps"] == floor
+    assert slow["min_speed_mbps"] <= slow["fast_mbps"] <= 0.2
     assert slow["speed_sample_s"] == 4.0
-    assert slow["speed_min_bytes"] == 4096 or slow["speed_min_bytes"] <= 65536
+    assert slow["speed_min_bytes"] == min_bytes == 65536
 
     fast = local_probe.adaptive_speed_targets(50.0)
     assert fast["known"] is True
     assert fast["min_speed_mbps"] == 0.5
     assert fast["fast_mbps"] == 10.0
     assert fast["speed_sample_s"] == 2.0
+    assert fast["speed_min_bytes"] == min_bytes
 
     unknown = local_probe.adaptive_speed_targets(None)
     assert unknown["known"] is False
-    assert unknown["min_speed_mbps"] == 0.05
-    assert unknown["fast_mbps"] == 0.25
+    assert unknown["min_speed_mbps"] == floor
+    assert unknown["fast_mbps"] == 0.5
     assert unknown["speed_sample_s"] == 4.0
-    assert unknown["speed_min_bytes"] == 4096
+    assert unknown["speed_min_bytes"] == min_bytes
 
-    # Targets never exceed the measured line speed even on very slow links.
+    # Targets never exceed the measured line speed, and auto-speed never
+    # lowers the usability floor below 0.2 Mbps / 64 KiB on slow links.
     for speed in (0.02, 0.05, 0.1, 0.3, 0.8, 2.0, 10.0, 100.0):
         t = local_probe.adaptive_speed_targets(speed)
         assert t["min_speed_mbps"] <= speed
         assert t["fast_mbps"] <= speed
-        assert t["min_speed_mbps"] < t["fast_mbps"] or speed <= 0.02
+        assert t["fast_mbps"] >= t["min_speed_mbps"]
+        assert t["min_speed_mbps"] >= min(speed, floor)
+        assert t["speed_min_bytes"] >= min_bytes
 
 
 def test_stability_verdict_requires_consistent_success():
@@ -110,6 +117,57 @@ def test_run_checks_stability_flags_intermittent_and_allows_low_speed(monkeypatc
     assert res2["stability_jitter_ms"] == 0.0
 
 
+def test_ping_only_config_is_reachable_but_not_connected_or_stable(monkeypatch):
+    """Reproduces the throttled Shadowsocks node: 204s pass, payload stalls."""
+    test_url = "https://test.local/generate_204"
+    speed_url = "https://speed.local/down"
+    base_ok = {"status": 204, "error": "", "body": b"", "bytes": 0,
+               "elapsed_s": 0.11, "partial": False, "capped": False}
+
+    def stalled(idx, *_):
+        # HTTP 200 + headers + ~36 KiB, then no more data inside the window.
+        return {"status": 200, "error": "", "body": b"x" * 36999,
+                "bytes": 36999, "elapsed_s": 2.0, "partial": True, "capped": True}
+
+    fake, _ = _fake_proxy({test_url: base_ok, speed_url: stalled})
+    monkeypatch.setattr(local_probe, "proxy_fetch", fake)
+    res = local_probe._run_checks_on_port(
+        {"tag": "ss-throttled", "server": "82.38.31.162", "port": 443, "scheme": "ss"},
+        12345, test_url=test_url, timeout_s=1.0, speed_url=speed_url,
+        speed_min_bytes=local_probe.MIN_SPEED_SAMPLE_BYTES, min_speed_mbps=0.5,
+        fast_mbps=1.5, stability_attempts=3, stability_interval_s=0, gemini_check="off")
+    assert res["ok"] is True and res["latency_ms"] is not None
+    assert res["stability_attempts"] == 3 and res["stability_success"] == 3
+    assert res["speed_bytes"] == 36999
+    assert res["speed_ok"] is False and res["speed_mbps"] is None
+    assert res["connected"] is False
+    assert res["stable"] is False
+    assert "incomplete sample" in res["speed_error"]
+    assert "36999/65536" in res["speed_error"]
+
+
+def test_slow_sample_below_usability_floor_is_not_stable(monkeypatch):
+    test_url = "https://test.local/generate_204"
+    speed_url = "https://speed.local/down"
+    base_ok = {"status": 204, "error": "", "body": b"", "bytes": 0,
+               "elapsed_s": 0.1, "partial": False, "capped": False}
+    # Sample size is met, but only ~0.14 Mbps: a 204-only pinger at that rate
+    # is not usable for real traffic, even though the transfer technically ran.
+    slow_reply = {"status": 200, "error": "", "body": b"x" * 70000,
+                  "bytes": 70000, "elapsed_s": 4.0, "partial": False, "capped": True}
+    fake, _ = _fake_proxy({test_url: base_ok, speed_url: slow_reply})
+    monkeypatch.setattr(local_probe, "proxy_fetch", fake)
+    res = local_probe._run_checks_on_port(
+        {"tag": "slow", "server": "1.2.3.4", "port": 443, "scheme": "ss"},
+        12345, test_url=test_url, timeout_s=1.0, speed_url=speed_url,
+        speed_min_bytes=local_probe.MIN_SPEED_SAMPLE_BYTES, min_speed_mbps=0.03,
+        fast_mbps=0.1, stability_attempts=3, stability_interval_s=0,
+        gemini_check="off")
+    assert res["speed_ok"] is True and res["speed_mbps"] == 0.14
+    assert res["connected"] is False            # auto threshold cannot undercut floor
+    assert res["stable"] is False               # below MIN_USABLE_SPEED_MBPS
+
+
 def test_parse_start_request_auto_speed_and_stability_controls():
     params, _ = local_gui.parse_start_request({
         "server": "https://panel.test/proxgate", "token": "a", "network": "wifi"})
@@ -127,8 +185,13 @@ def test_parse_start_request_auto_speed_and_stability_controls():
     assert params2["stability_interval_s"] == 0.2
     assert params2["speed_min_bytes"] == 4096
     assert params2["goal"] == "stable"
-    assert local_gui.result_matches_goal({"ok": True, "stable": True}, "stable") is True
+    assert local_gui.result_matches_goal(
+        {"ok": True, "stable": True, "speed_ok": True}, "stable") is True
+    assert local_gui.result_matches_goal({"ok": True, "stable": True}, "stable") is False
     assert local_gui.result_matches_goal({"ok": True, "connected": True, "stable": False}, "stable") is False
+    assert local_gui.result_matches_goal({"ok": True}, "connected") is False
+    assert local_gui.result_matches_goal(
+        {"ok": True, "connected": True, "speed_ok": False}, "connected") is False
 
 
 def test_saved_settings_roundtrip_auto_speed_bool(tmp_path):

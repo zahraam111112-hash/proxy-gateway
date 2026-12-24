@@ -588,8 +588,11 @@ without a terminal or SSH tunnel:
    internet is slow or changing. Before testing, the app measures the real
    baseline speed and derives `min_speed`, `fast_mbps`, the speed sample
    window and the minimum sample bytes dynamically: `min_speed` is ~15% of
-   the local line (0.01–0.5 Mbps), `fast` is ~45% of it (capped at 10 Mbps),
-   and slow links get a longer sample window with a smaller byte floor.
+   the local line (0.2–0.5 Mbps), `fast` is ~45% of it (capped at 10 Mbps),
+   and slow links get a longer sample window. Auto mode never lowers the
+   absolute usability floor: a speed sample must complete at least 64 KiB,
+   and a config below 0.2 Mbps (~25 KiB/s) is reachable/ping-only, not
+   connected or stable.
    Manual speed inputs are disabled while auto mode is on; targets never
    exceed the measured line speed, so low-speed internet no longer fails
    healthy configs. CLI equivalent: `--auto-speed`.
@@ -597,9 +600,12 @@ without a terminal or SSH tunnel:
    with small 2xx requests (default 3 attempts, 0.8s apart; configurable via
    `stability_attempts`/`stability_interval` and CLI `--stability-attempts` /
    `--stability-interval`). A config is `stable` only when all probes
-   succeed (80% for >4 attempts), at least some real download bytes flowed,
-   and even slow configs below `min_speed` can qualify — `stable` does not
-   require high throughput. Results include attempts/success ratio/jitter
+   succeed (80% for >4 attempts) **and** the payload speed probe completed
+   at least 64 KiB at no less than 0.2 Mbps. A throttled node that answers
+   tiny 204 requests but stalls after 8–40 KiB is therefore `ok` (reachable)
+   only and is excluded from `connected`, `stable`, `google`, `gemini` and
+   the exported subscription lists. Even a slow config below `min_speed`
+   can qualify, provided it passes that real-transfer floor. Results include attempts/success ratio/jitter
    and are stored in the per-profile memory. The new goal «کانفیگ پایدار
    (حتی با سرعت کم)» auto-continues until enough stable configs are found,
    and the `stable` export category produces `stable.txt` / `stable-sub.txt`

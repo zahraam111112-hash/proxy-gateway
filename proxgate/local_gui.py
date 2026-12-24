@@ -71,7 +71,7 @@ GOAL_LABELS = {
     "gemini": "کانفیگ متصل با جمینای",
     "fast_gemini": "کانفیگ جمینای سریع (سرعت بالا)",
     "clean_ip": "کانفیگ متصل با IP تمیز Cloudflare",
-    "stable": "کانفیگ پایدار (حتی با سرعت کم)",
+    "stable": "کانفیگ پایدار (انتقال واقعی داده، حتی با سرعت کم)",
 }
 DEFAULT_GOAL = "connected"
 DEFAULT_GOAL_COUNT = 10
@@ -82,8 +82,10 @@ def result_matches_goal(result: dict, goal: str) -> bool:
     """Whether one tested config satisfies the run's goal."""
     if not isinstance(result, dict):
         return False
-    connected = (bool(result.get("connected")) if "connected" in result
-                 else bool(result.get("ok")))
+    # A 2xx on a tiny probe (``ok``) is reachability only, never connectivity.
+    # ``speed_ok: false`` is an explicit failed payload sample even if another
+    # field claims otherwise.
+    connected = bool(result.get("connected")) and result.get("speed_ok") is not False
     goal = (goal or DEFAULT_GOAL).lower()
     if goal == "connected":
         return connected
@@ -98,7 +100,7 @@ def result_matches_goal(result: dict, goal: str) -> bool:
     if goal == "clean_ip":
         return bool(connected and (result.get("cf_variant") or result.get("clean_ip")))
     if goal == "stable":
-        return bool(result.get("stable"))
+        return bool(result.get("stable")) and result.get("speed_ok") is True
     return connected
 
 
@@ -2196,7 +2198,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
               <option value="gemini">کانفیگ متصل با جمینای</option>
               <option value="fast_gemini">کانفیگ جمینای سریع (سرعت بالا)</option>
               <option value="clean_ip">کانفیگ متصل با IP تمیز Cloudflare</option>
-              <option value="stable">کانفیگ پایدار (حتی با سرعت کم)</option>
+              <option value="stable">کانفیگ پایدار (انتقال واقعی داده، حتی با سرعت کم)</option>
             </select>
           </label>
           <label class="field">
@@ -2901,7 +2903,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     const defs = [
       ['total', ICONS.results, 'تست‌شده', tested, 'کل کاندیداهای بررسی‌شده'],
       ['conn', ICONS.shield, 'متصل با اسپید', s.connected || 0, 'اتصال ۲xx + دانلود موفق'],
-      ['stable', ICONS.shield, 'پایدار', s.stable || 0, 'تکرار موفق اتصال بدون قطعی (حتی سرعت کم)'],
+      ['stable', ICONS.shield, 'پایدار', s.stable || 0, 'تکرار موفق اتصال + نمونهٔ دادهٔ واقعی (حداقل ۶۴KiB و ۰٫۲Mbps)'],
       ['fast', ICONS.speed, 'سریع', s.fast || 0, 'بالای آستانهٔ سرعت سریع'],
       ['google', ICONS.google, 'گوگل', s.google || 0, 'دسترسی google.com'],
       ['gemini', ICONS.gem, 'جمینای', s.gemini || 0, 'باز شدن صفحهٔ چت جمینای']
@@ -2928,7 +2930,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       ['fast', ICONS.speed, 'کانفیگ‌های سریع', 'متصل با سرعت بالای آستانهٔ سریع'],
       ['google', ICONS.google, 'کانفیگ‌های گوگل', 'متصل + دسترسی سالم به google.com'],
       ['gemini', ICONS.gem, 'کانفیگ‌های جمینای', 'متصل + باز شدن صفحهٔ چت جمینای (بدون نیاز به ورود)'],
-      ['stable', ICONS.shield, 'کانفیگ‌های پایدار', 'اتصال تکرارشوندهٔ موفق در چند درخواست؛ مناسب سرعت کم'],
+      ['stable', ICONS.shield, 'کانفیگ‌های پایدار', 'اتصال تکرارشوندهٔ موفق + انتقال واقعی حداقل ۶۴KiB با سرعت ۰٫۲Mbps؛ مناسب سرعت کم'],
       ['clean_ip', ICONS.shield, 'نسخه‌های IP تمیز', 'کانفیگ‌های متصل با IP جایگزین Cloudflare (همان SNI/Host)']
     ];
     const box = $('exportCards');

@@ -62,6 +62,33 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def local_result_connected(entry: dict) -> bool:
+    """Whether stored local evidence proves a usable tunnel.
+
+    ``ok`` alone only means a tiny probe (often generate_204) got a 2xx; that
+    is reachability, not working internet. ``connected`` requires a completed
+    speed sample. Older agents did not send ``speed_ok``; for those only fall
+    back to their explicit ``connected`` flag. A result that explicitly says
+    ``speed_ok: false`` is never connected, even if a stale client marked it so.
+    """
+    if not isinstance(entry, dict) or entry.get("connected") is not True:
+        return False
+    return entry.get("speed_ok") is not False
+
+
+def local_result_stable(entry: dict) -> bool:
+    """Whether stored local evidence proves repeatable, real data transfer.
+
+    The old classifier labelled any config with a few downloaded bytes as
+    stable even when the speed sample never completed (e.g. 8-40 KiB then a
+    stall). Requiring both flags excludes those ping-only results from exports
+    and counters, including entries already persisted by older versions.
+    """
+    if not isinstance(entry, dict):
+        return False
+    return bool(entry.get("stable")) and entry.get("speed_ok") is True
+
+
 def atomic_write_json(path: str, data: dict, *, compact: bool = False) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
@@ -669,15 +696,14 @@ class Store:
     @staticmethod
     def _local_counts(results: dict) -> dict:
         entries = [v for v in results.values() if isinstance(v, dict)]
-        connected = lambda e: bool(e.get("connected")) if "connected" in e else bool(e.get("ok"))
         return {
             "tested": len(entries),
             "ok": sum(1 for e in entries if e.get("ok")),
-            "connected": sum(1 for e in entries if connected(e)),
+            "connected": sum(1 for e in entries if local_result_connected(e)),
             "fast": sum(1 for e in entries if e.get("fast")),
-            "stable": sum(1 for e in entries if e.get("stable")),
-            "google": sum(1 for e in entries if connected(e) and e.get("google_ok")),
-            "gemini": sum(1 for e in entries if connected(e) and e.get("gemini_ok")),
+            "stable": sum(1 for e in entries if local_result_stable(e)),
+            "google": sum(1 for e in entries if local_result_connected(e) and e.get("google_ok")),
+            "gemini": sum(1 for e in entries if local_result_connected(e) and e.get("gemini_ok")),
         }
 
     def _latest_client_locked(self) -> tuple[str, dict] | tuple[None, None]:
@@ -842,8 +868,17 @@ class Store:
                     entry["speed_bytes"] = int(item.get("speed_bytes") or 0)
                 except (TypeError, ValueError):
                     entry["speed_bytes"] = 0
-                for key in ("speed_ok", "connected", "fast", "stable"):
+                for key in ("connected", "fast", "stable"):
                     entry[key] = bool(item.get(key))
+                if item.get("speed_ok") is not None:
+                    # Explicit evidence always wins (False means the payload
+                    # sample really failed, even if a stale flag says connected).
+                    entry["speed_ok"] = bool(item.get("speed_ok"))
+                else:
+                    # Older agents only sent ``connected`` after their speed
+                    # check; infer it for compatibility, but never override an
+                    # explicit speed_ok:false.
+                    entry["speed_ok"] = bool(item.get("connected"))
                 for key in ("stability_attempts", "stability_success"):
                     try:
                         entry[key] = max(0, int(item.get(key) or 0))
