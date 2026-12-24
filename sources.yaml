@@ -11,6 +11,23 @@ sources:
   - name: r0x-top100
     url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/top100.txt
 
+  # Smaller curated feeds listed next so their fresh links are tested and
+  # offered to local probes before the large aggregate lists below.
+  - name: matin-super-sub
+    url: https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/super-sub.txt
+
+  - name: lalatina-sub
+    url: https://raw.githubusercontent.com/LalatinaHub/LatinaSub/main/result/sub
+
+  - name: whitedns-sub
+    url: https://raw.githubusercontent.com/iampedii/whitedns-sub/main/base64.txt
+
+  - name: mhdi-mix
+    url: https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector/main/sub/mix
+
+  - name: au1rxx-v2ray
+    url: https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt
+
   - name: r0x-google
     url: https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/google/configs.txt
 
