@@ -389,6 +389,52 @@ def test_local_candidates_prefer_current_harvest_over_stale_server_memory(panel_
     assert data["total"] >= 2
 
 
+def test_local_candidates_and_retest_skip_server_dead(panel_env):
+    controller, base, _, store, _ = panel_env
+    raw_ss = "ss://YWVzLTI1Ni1nY206cGFzcw==@5.6.7.8:8388#local"
+    raw_vless = "vless://u@1.2.3.4:443?security=tls&sni=a.com&type=ws#extra"
+    store.record_cycle(CycleResult(
+        sources_ok=1, written=False, xray_written=False,
+        server_updates=[{"tag": "ss-1", "status": "dead", "epoch": 1.0,
+                         "error": "tcp precheck: timeout"}],
+    ), started_at="t0", duration_s=1, swap_ok=None)
+    data = controller.local_candidates(limit=50, force=True)
+    tags = [c["tag"] for c in data["candidates"]]
+    assert "ss-1" not in tags and "vless-2" in tags
+    assert data["skipped_server_dead"] == 1 and data["total"] == 1
+
+    controller.local_record_results({
+        "client": "dead-local", "network": "wifi",
+        "results": [
+            {"tag": "ss-1", "ok": True, "connected": True, "raw": raw_ss},
+            {"tag": "vless-2", "ok": True, "connected": True, "raw": raw_vless},
+        ],
+    })
+    retest = controller.local_retest_candidates(
+        client="dead-local", network="wifi", before=9999999999, limit=10)
+    assert [c["tag"] for c in retest["candidates"]] == ["vless-2"]
+    assert retest["skipped_server_dead"] == 1
+    assert retest["total_success"] == 2 and retest["total"] == 1
+
+def test_server_dead_cf_base_is_hidden_but_clean_ip_variants_survive(panel_env):
+    controller, base, _, store, _ = panel_env
+    cf_raw = ("vless://uuid-1@104.16.0.5:443?security=tls&sni=w.demo.workers.dev"
+              "&type=ws&host=w.demo.workers.dev&path=%2Fws#worker")
+    cf_tag = "vless-worker-base"
+    store.save_candidates([{"tag": cf_tag, "raw": cf_raw}])
+    store.set_cf_ips([{"ip": "104.19.192.190", "colo": "ORD", "latency_ms": 120.0}])
+    store.record_cycle(CycleResult(
+        sources_ok=1, written=False, xray_written=False,
+        server_updates=[{"tag": cf_tag, "status": "dead", "epoch": 1.0,
+                         "error": "tcp precheck: timeout"}],
+    ), started_at="t0", duration_s=1, swap_ok=None)
+    data = controller.local_candidates(limit=50, force=True)
+    tags = [c["tag"] for c in data["candidates"]]
+    assert cf_tag not in tags
+    assert data["skipped_server_dead"] == 1
+    assert data["clean_ip_variants"] >= 1
+    assert any(c.get("cf_variant") for c in data["candidates"])
+
 def test_local_candidates_parse_cache_avoids_reparsing(panel_env, monkeypatch):
     controller, base, *_ = panel_env
     from proxgate import panel as panel_module
@@ -602,7 +648,7 @@ def test_local_results_are_separated_per_client(panel_env):
         assert exp_b_gem["count"] == 1
 
 
-def test_local_profiles_are_separated_by_network_and_server_dead_still_local(panel_env, monkeypatch):
+def test_local_profiles_are_separated_by_network_and_server_dead_removed(panel_env, monkeypatch):
     controller, base, _, store, _ = panel_env
     headers = {**_auth(), "X-Requested-With": "proxgate-panel"}
     with httpx.Client(base_url=base) as client:
@@ -632,7 +678,7 @@ def test_local_profiles_are_separated_by_network_and_server_dead_still_local(pan
         assert mci_cands["network_label"] == "همراه اول"
         assert "ss-1" in [c["tag"] for c in mci_cands["candidates"]]
 
-        # Server-dead configs remain available to local testers.
+        # Server-dead configs are removed from every local candidate list.
         store.record_cycle(CycleResult(
             sources_ok=1, written=False, xray_written=False,
             server_updates=[{"tag": "vless-2", "status": "dead", "epoch": 1.0,
@@ -641,7 +687,9 @@ def test_local_profiles_are_separated_by_network_and_server_dead_still_local(pan
         cands = client.get(
             "/api/local/candidates?limit=10&client=laptop-a&network=irancell",
             headers=_auth()).json()
-        assert "vless-2" in [c["tag"] for c in cands["candidates"]]
+        assert "vless-2" not in [c["tag"] for c in cands["candidates"]]
+        assert cands["skipped_server_dead"] == 1
+        assert cands["total"] == 1
 
         # Report on Irancell and confirm each network profile has its own result set.
         report_mci = {

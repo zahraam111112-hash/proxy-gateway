@@ -4,8 +4,8 @@ import pytest
 from proxgate.links import blocked_target_reason, parse_link
 from proxgate.tester import (
     _core_env, _group_singbox_config, _group_xray_config, _precheck_tcp,
-    needs_tcp_precheck, pin_link_address, resolve_public_target, response_ok,
-    target_block_reason,
+    needs_tcp_precheck, pin_link_address, precheck_reachability,
+    resolve_public_target, response_ok, target_block_reason,
 )
 from proxgate.tester import TestResult as Result
 from proxgate.tester import test_many as run_test_many
@@ -128,6 +128,33 @@ async def test_tcp_precheck_reports_open_and_closed_ports():
     why = await _precheck_tcp(link, 0.5)
     assert why.startswith("tcp precheck:")
 
+
+async def test_precheck_reachability_blocks_private_and_skips_udp_only():
+    blocked = parse_link("vless://u@127.0.0.1:443?security=tls#local")
+    udp = parse_link("hysteria2://p@1.2.3.4:443?sni=a.com#h")
+    reasons = await precheck_reachability([blocked, udp])
+    assert list(reasons) == [blocked.tag]
+    assert reasons[blocked.tag].startswith("blocked target:")
+
+async def test_precheck_reachability_reports_tcp_failures_and_skips_dns_misses(monkeypatch):
+    from proxgate import tester
+
+    dead = parse_link("vless://u@1.2.3.4:443?security=tls&sni=a.com#dead")
+    alive = parse_link("vless://u@5.6.7.8:443?security=tls&sni=b.com#alive")
+    missing_dns = parse_link("vless://u@unresolved.example:443?security=tls#nodns")
+
+    async def fake_resolve(host, port, *args, **kwargs):
+        if host == "unresolved.example":
+            return [], ""
+        return [host], ""
+
+    async def fake_precheck(link, timeout_s=2.5):
+        return "tcp precheck: timeout" if link.server == "1.2.3.4" else ""
+
+    monkeypatch.setattr(tester, "resolve_public_target", fake_resolve)
+    monkeypatch.setattr(tester, "_precheck_tcp", fake_precheck)
+    reasons = await precheck_reachability([dead, alive, missing_dns])
+    assert reasons == {dead.tag: "tcp precheck: timeout"}
 
 async def test_test_many_rejects_unreachable_before_starting_a_core(monkeypatch):
     from proxgate import tester

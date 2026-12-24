@@ -298,6 +298,39 @@ async def _precheck_tcp(link: Link, timeout_s: float = PRECHECK_TIMEOUT_S) -> st
     return ""
 
 
+async def precheck_reachability(
+    links: list[Link], *,
+    timeout_s: float = PRECHECK_TIMEOUT_S,
+    concurrency: int = PRECHECK_CONCURRENCY,
+) -> dict[str, str]:
+    """Stage-1 reachability check usable before a full server/local test.
+
+    Returns ``{tag: reason}`` for every link whose target is blocked/private or
+    whose TCP endpoint refuses/times out. UDP-only transports are skipped
+    because a TCP connect cannot judge them. Hostnames are resolved and
+    validated once and the dial is pinned to that public address (same SSRF
+    guard as :func:`test_many`); when resolution fails the link is left for
+    the full test instead of being marked dead.
+    """
+    candidates = [link for link in links if needs_tcp_precheck(link)]
+    if not candidates:
+        return {}
+    gate = asyncio.Semaphore(max(1, min(256, int(concurrency))))
+    timeout = max(0.2, min(10.0, float(timeout_s)))
+
+    async def check(link: Link) -> tuple[str, str]:
+        async with gate:
+            addresses, reason = await resolve_public_target(link.server, link.port)
+            if reason:
+                return link.tag, "blocked target: %s" % reason
+            if not addresses:
+                return link.tag, ""
+            pinned = pin_link_address(link, addresses)
+            return link.tag, await _precheck_tcp(pinned, timeout)
+
+    checked = await asyncio.gather(*(check(link) for link in candidates))
+    return {tag: why for tag, why in checked if why}
+
 async def _wait_for_port(port: int, deadline_s: float, proc=None) -> bool:
     loop = asyncio.get_running_loop()
     end = loop.time() + deadline_s

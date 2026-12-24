@@ -211,6 +211,7 @@ def test_server_test_memory_persists_and_preserves_geo(tmp_path):
     assert "raw" not in tests["dead-1"]
     assert tests["dead-1"]["country"] == "" and tests["dead-1"]["region"] == "unknown"
     assert reloaded.server_test_summary() == {"total": 2, "ok": 1, "dead": 1}
+    assert reloaded.server_dead_tags() == {"dead-1"}
 
     # A later update without country keeps the previously discovered location.
     result2 = _result(server_updates=[

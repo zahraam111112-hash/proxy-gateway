@@ -12,6 +12,7 @@ the chained outbound is too.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import time
@@ -24,7 +25,8 @@ from . import geo
 from . import subscription
 from . import xray as xray_builder
 from .links import LinkError, parse_link, parse_many
-from .tester import TestResult, test_many, working
+from .tester import (PRECHECK_CONCURRENCY, PRECHECK_TIMEOUT_S, TestResult,
+                     precheck_reachability, test_many, working)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +40,7 @@ class CycleResult:
     working: int = 0
     blacklisted: int = 0
     skipped_dead: int = 0
+    precheck_dead: int = 0
     cached_ok: int = 0
     new_dead: int = 0
     rescue_tested: int = 0
@@ -145,13 +148,56 @@ async def run_cycle(
     memory = test_memory if isinstance(test_memory, dict) else {}
     now_epoch = time.time()
     iso_now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    dead_tags = {
+    memory_dead = {
         tag for tag, rec in memory.items()
         if isinstance(rec, dict) and rec.get("status") == "dead"
     }
+    # Server-side stage 1: TCP reachability for harvested candidates before
+    # the local agent ever sees them. Failed tags become permanently dead in
+    # server memory, so they are skipped by full tests and removed from local
+    # candidate lists too. Blacklisted tags are never dialed; memory-dead
+    # tags are already final.
+    precheck_targets = [
+        link for link in links
+        if link.tag not in memory_dead and link.tag not in blacklist
+    ]
+    precheck_errors: dict = {}
+    if precheck_targets:
+        try:
+            precheck_errors = await precheck_reachability(
+                precheck_targets,
+                timeout_s=min(PRECHECK_TIMEOUT_S, max(0.5, float(timeout_s))),
+                concurrency=PRECHECK_CONCURRENCY,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:               # noqa: BLE001 — keep the cycle alive
+            logger.warning("server reachability precheck failed: %s", exc)
+            precheck_errors = {}
+    if not isinstance(precheck_errors, dict):
+        precheck_errors = {}
+    precheck_dead = {
+        tag: str(why or "tcp precheck failed")[:160]
+        for tag, why in precheck_errors.items()
+        if tag in links_by_tag and tag not in memory_dead and tag not in blacklist
+    }
+    result.precheck_dead = len(precheck_dead)
+    if precheck_dead:
+        logger.info("server TCP precheck rejected %d/%d link(s) before full test",
+                    len(precheck_dead), len(precheck_targets))
+    precheck_updates = [{
+        "tag": tag,
+        "status": "dead",
+        "latency_ms": None,
+        "epoch": now_epoch,
+        "tested_at": iso_now,
+        "error": why[:160],
+    } for tag, why in precheck_dead.items()]
+    dead_tags = memory_dead | set(precheck_dead)
     ok_records = {
         tag: rec for tag, rec in memory.items()
         if isinstance(rec, dict) and rec.get("status") == "ok"
+        and tag not in dead_tags
     }
     result.skipped_dead = sum(1 for link in links if link.tag in dead_tags)
     cached_results: list[TestResult] = []
@@ -208,6 +254,8 @@ async def run_cycle(
                     len(fresh), len(due_selected), len(due_links))
     if not candidates and not cached_results:
         logger.error("no candidates left after memory filtering; keeping the previous config")
+        result.server_updates = precheck_updates
+        result.new_dead = len(precheck_updates)
         return result
     results = await test_many(
         candidates, binary=binary, test_url=test_url,
@@ -264,7 +312,7 @@ async def run_cycle(
 
     # Record every real test outcome for the persistent memory. A failed tag
     # is final for the server (it will not be retried or listed again).
-    updates: list[dict] = []
+    updates: list[dict] = list(precheck_updates)
     for r in results:
         rec: dict = {
             "tag": r.tag,

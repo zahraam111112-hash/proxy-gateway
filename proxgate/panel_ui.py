@@ -825,7 +825,7 @@ pre.logs{font-size:12px;line-height:1.7}
     const lastCard = el('div', {cls:'card'}, [
       el('h3', {text:'آخرین سیکل'}),
       el('div', {cls:'big', text: last ? (last.working + ' کانفیگ در استخر') : '—'}),
-      el('div', {cls:'sub', text: last ? ('تست فعال: ' + last.tested + ' • کش‌شده: ' + (last.cached_ok || 0) + ' • مردهٔ جدید: ' + (last.new_dead || 0)) : ''}),
+      el('div', {cls:'sub', text: last ? ('تست فعال: ' + last.tested + ' • کش‌شده: ' + (last.cached_ok || 0) + ' • مردهٔ جدید: ' + (last.new_dead || 0) + ' • پیش‌بررسی سرور: ' + (last.precheck_dead || 0)) : ''}),
       el('div', {cls:'sub', text: last ? ('مدت: ' + last.duration_s + ' ثانیه • ' + fmtTime(last.at)) : 'هنوز سیکلی ثبت نشده'})
     ]);
 
@@ -909,6 +909,7 @@ pre.logs{font-size:12px;line-height:1.7}
         ['نادیده‌گرفته‌شده (مرده/کش‌شده)', (last.skipped_dead || 0) + ' / ' + (last.cached_ok || 0)],
         ['تست‌شده این سیکل', last.tested],
         ['مرده‌شده جدید', last.new_dead || 0],
+        ['ردشده در پیش‌بررسی TCP سرور', last.precheck_dead || 0],
         ['سالم (استخر)', last.working],
         ['نجات CF (موفق/تلاش)', (last.rescued || 0) + ' / ' + (last.rescue_tested || 0)],
         ['sing-box منتشر شد', last.written ? 'بله' : 'خیر'],

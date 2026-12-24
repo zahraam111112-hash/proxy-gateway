@@ -583,6 +583,7 @@ class PanelController:
             else:
                 client_due.add(tag)
         entries, pool_meta = self._candidate_entries()
+        server_dead = self.store.server_dead_tags()
         cf_ips = self.store.cf_ips()
         clean_values = cloudflare.clean_ip_values(cf_ips, limit=2)
         # Metadata-only pass (cheap, no profiles); profiles are rendered only
@@ -593,6 +594,7 @@ class PanelController:
         skipped_blocked = 0
         skipped_client_dead = 0
         skipped_client_cached = 0
+        skipped_server_dead = 0
         for item in entries:
             tag = item["tag"]
             if client_key and tag in client_dead:
@@ -611,25 +613,31 @@ class PanelController:
             if skip == "xray":
                 skipped_xray += 1
                 continue
-            meta = pool_meta.get(tag) or {}
-            valid.append({
-                "tag": tag,
-                "scheme": info["scheme"],
-                "server": info["server"],
-                "port": info["port"],
-                "transport": info["transport"],
-                "tls": info["tls"],
-                "in_server_pool": bool(item.get("in_pool")),
-                "server_latency_ms": meta.get("latency_ms"),
-                "raw": info["raw"],
-                "sni": info.get("sni") or "",
-                "host": info.get("host") or "",
-                "cf_fronted": bool(info.get("cf_fronted")),
-                "cf_variant": False,
-                "variant_of": "",
-                "clean_ip": "",
-            })
+            if tag in server_dead:
+                skipped_server_dead += 1
+            else:
+                meta = pool_meta.get(tag) or {}
+                valid.append({
+                    "tag": tag,
+                    "scheme": info["scheme"],
+                    "server": info["server"],
+                    "port": info["port"],
+                    "transport": info["transport"],
+                    "tls": info["tls"],
+                    "in_server_pool": bool(item.get("in_pool")),
+                    "server_latency_ms": meta.get("latency_ms"),
+                    "raw": info["raw"],
+                    "sni": info.get("sni") or "",
+                    "host": info.get("host") or "",
+                    "cf_fronted": bool(info.get("cf_fronted")),
+                    "cf_variant": False,
+                    "variant_of": "",
+                    "clean_ip": "",
+                })
             for vmeta in self._render_variant_meta(item, info, clean_values):
+                if vmeta["tag"] in server_dead:
+                    skipped_server_dead += 1
+                    continue
                 if client_key and vmeta["tag"] in client_dead:
                     skipped_client_dead += 1
                     continue
@@ -668,6 +676,7 @@ class PanelController:
             "blocked_targets_skipped": skipped_blocked,
             "skipped_client_dead": skipped_client_dead,
             "skipped_client_cached": skipped_client_cached,
+            "skipped_server_dead": skipped_server_dead,
             "cf_ips": cf_ips[:6],
             "clean_ip_variants": variant_count,
             "candidates": batch,
@@ -704,6 +713,7 @@ class PanelController:
         stored = self.store.local_results(profile=chosen) if chosen else {}
         entries, _ = self._candidate_entries()
         raw_by_tag = self._local_raw_by_tag(entries)
+        server_dead = self.store.server_dead_tags()
         for tag, stored_entry in stored.items():
             if isinstance(stored_entry, dict) and stored_entry.get("raw"):
                 raw_by_tag.setdefault(tag, str(stored_entry["raw"]))
@@ -715,12 +725,16 @@ class PanelController:
         eligible: list[tuple[str, dict, str, dict]] = []
         skipped_no_raw = 0
         skipped_xray = 0
+        skipped_server_dead = 0
         for tag, entry in success_entries:
             try:
                 tested_epoch = float(entry.get("tested_epoch") or 0)
             except (TypeError, ValueError):
                 tested_epoch = 0.0
             if before_val is not None and tested_epoch >= before_val:
+                continue
+            if tag in server_dead:
+                skipped_server_dead += 1
                 continue
             raw = raw_by_tag.get(tag)
             if not raw:
@@ -775,6 +789,7 @@ class PanelController:
             "before": before_val,
             "skipped_no_raw": skipped_no_raw,
             "skipped_xray": skipped_xray,
+            "skipped_server_dead": skipped_server_dead,
             "cf_ips": self.store.cf_ips()[:6],
             "clean_ip_variants": 0,
             "candidates": candidates,

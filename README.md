@@ -67,8 +67,14 @@ badge in the panel.
 
 **The server remembers what it tested** (`server_tests` in `status.json`):
 
-- A config that fails its server-side test **once** is marked `dead`, removed
-  from the pool candidate list, and never tested or listed again.
+- Before full tests, the server runs a cheap TCP reachability precheck over
+  every non-blacklisted harvested link (bounded concurrency, SSRF-guarded and
+  pinned to the validated public address; UDP-only transports are skipped).
+  A link that fails is marked `dead` with a `tcp precheck:` error and is
+  permanently removed from both server testing and local review lists.
+- A config that fails its server-side test **once** (precheck or full test)
+  is marked `dead`, removed from the pool candidate list, and never tested or
+  listed again.
 - A config that passes stays cached as `ok` (with latency/exit country) and is
   reused for `retest_ok_minutes` (default 180 min) without re-testing. Only
   unseen links and expired-`ok` links consume the `max_test` budget; dead tags
@@ -92,8 +98,11 @@ Wi-Fi, Irancell, MCI and other connections:
 - For that profile, a config that failed once is removed from future candidate
   lists; a config that passed is cached and not re-tested until
   `retest_ok_minutes`; expired good configs are retried first.
-- Server-dead configs are **not** removed from local candidate lists: a config
-  dead on the server can still work from an Iranian network/operator.
+- Server-dead configs (including TCP-precheck failures) are **excluded** from
+  `/api/local/candidates` and `/api/local/retest_candidates`, so dead servers
+  are never handed to the laptop/phone probes. Clean-IP variants of a dead
+  Cloudflare-fronted base remain available because they use a different edge
+  IP; the dead base tag itself is hidden.
 - `&force=1` (agent `--force` / `--tag`) bypasses the profile memory for an
   explicit retest.
 - Results remain separated per profile in the panel (`local_clients`, shown as
@@ -885,7 +894,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-366 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
+372 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
 Telegram proxy parsing/collection/catalog refresh/SSRF guards and local proxy mode (panel + ProxGate Local),
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,
@@ -909,9 +918,12 @@ state, graceful shutdown, and the panel's auth/API/config/blacklist routes.
   the old JSON files are no longer rewritten every cycle.
 - **Candidate parse cache**: panel local-probe endpoints parse/render each
   share link once and reuse the result across requests.
-- **Two-stage server testing**: a cheap bounded TCP reachability precheck
-  rejects unreachable TCP endpoints before any core is started; batches pack
-  up to 16 candidates per sing-box/Xray process.
+- **Server-side reachability precheck**: before full tests, every harvested
+  TCP config is checked from the server with bounded concurrency and SSRF
+  pinning; failures become permanent `dead` tags and are filtered out of local
+  candidate/retest lists. The full tester also keeps its TCP precheck before
+  starting any core; batches pack up to 16 candidates per sing-box/Xray
+  process.
 - **Go test engine (`go/`, `proxgate-go`)**: a static Go binary embeds
   `xray-core` as a library and tests all Xray-renderable links in one process
   with one loopback HTTP inbound per candidate; the Python gateway invokes it

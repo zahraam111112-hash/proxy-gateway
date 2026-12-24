@@ -24,15 +24,22 @@ class _Fetch:
 @pytest.fixture
 def wired(monkeypatch):
     """Stub the network and the core so the cycle logic itself is what is tested."""
-    state = {"fetch": "", "results": [], "valid": True, "xray_valid": True}
+    state = {"fetch": "", "results": [], "valid": True, "xray_valid": True,
+             "precheck": {}, "prechecked": [], "tested": []}
 
     async def fake_fetch(sources, **kw):
         return _Fetch(state["fetch"])
 
     async def fake_test_many(links, **kw):
+        state["tested"].extend(link.tag for link in links)
         return state["results"]
 
+    async def fake_precheck(links, **kw):
+        state["prechecked"].extend(link.tag for link in links)
+        return dict(state["precheck"])
+
     monkeypatch.setattr(collector.subscription, "fetch_all", fake_fetch)
+    monkeypatch.setattr(collector, "precheck_reachability", fake_precheck)
     monkeypatch.setattr(collector, "test_many", fake_test_many)
     monkeypatch.setattr(collector.config_builder, "validate",
                         lambda binary, path: (state["valid"], "bad" if not state["valid"] else ""))
@@ -292,6 +299,7 @@ async def test_memory_skips_dead_and_reuses_cached_ok(tmp_path, wired, monkeypat
     result = await _cycle(tmp_path, test_memory=memory, retest_ok_minutes=180,
                           cf_rescue=False)
     assert [link.tag for link in tested] == [new_link.tag]
+    assert LINK2.tag not in wired["prechecked"]   # memory-dead is never dialed again
     assert result.skipped_dead == 1
     assert result.cached_ok == 1
     assert result.tested == 1
@@ -308,6 +316,47 @@ async def test_memory_skips_dead_and_reuses_cached_ok(tmp_path, wired, monkeypat
     assert updates[new_link.tag]["country"] == "US"
     assert LINK.tag in result.pool_raw and LINK2.tag not in result.pool_raw
 
+
+async def test_server_precheck_rejects_unreachable_before_full_test(tmp_path, wired):
+    wired["fetch"] = "\n".join([LINK.raw, LINK2.raw])
+    wired["precheck"] = {LINK2.tag: "tcp precheck: timeout"}
+    wired["results"] = [
+        _TestResult(LINK, True, 50.0, country="US", colo="IAD",
+                    region="north-america"),
+    ]
+    result = await _cycle(tmp_path, cf_rescue=False)
+    assert wired["prechecked"] == [LINK.tag, LINK2.tag]
+    assert wired["tested"] == [LINK.tag]
+    assert result.precheck_dead == 1
+    assert result.skipped_dead == 1
+    assert result.tested == 1 and result.working == 1 and result.written is True
+    updates = {u["tag"]: u for u in result.server_updates}
+    assert updates[LINK2.tag]["status"] == "dead"
+    assert updates[LINK2.tag]["error"] == "tcp precheck: timeout"
+    assert updates[LINK.tag]["status"] == "ok"
+    assert LINK.tag in result.pool_raw and LINK2.tag not in result.pool_raw
+
+async def test_server_precheck_demotes_cached_ok_and_persists_without_tests(tmp_path, wired, monkeypatch):
+    wired["fetch"] = LINK.raw
+    wired["precheck"] = {LINK.tag: "tcp precheck: ConnectionRefusedError: refused"}
+
+    async def boom(links, **kw):
+        raise AssertionError("precheck-dead cached tag must not run full tests")
+
+    monkeypatch.setattr(collector, "test_many", boom)
+    memory = {LINK.tag: {"status": "ok", "epoch": time.time(),
+                         "latency_ms": 40.0, "raw": LINK.raw,
+                         "country": "DE", "colo": "FRA", "region": "europe"}}
+    result = await _cycle(tmp_path, test_memory=memory, retest_ok_minutes=180,
+                          cf_rescue=False)
+    assert result.precheck_dead == 1
+    assert result.skipped_dead == 1
+    assert result.cached_ok == 0
+    assert result.tested == 0
+    assert result.written is False and result.working == 0
+    updates = {u["tag"]: u for u in result.server_updates}
+    assert updates[LINK.tag]["status"] == "dead"
+    assert "tcp precheck" in updates[LINK.tag]["error"]
 
 async def test_due_cached_ok_is_retested_and_dies_on_failure(tmp_path, wired, monkeypatch):
     wired["fetch"] = LINK.raw

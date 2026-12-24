@@ -520,6 +520,7 @@ class Store:
             "working": result.working,
             "blacklisted": getattr(result, "blacklisted", 0),
             "skipped_dead": getattr(result, "skipped_dead", 0),
+            "precheck_dead": getattr(result, "precheck_dead", 0),
             "cached_ok": getattr(result, "cached_ok", 0),
             "new_dead": getattr(result, "new_dead", 0),
             "rescue_tested": getattr(result, "rescue_tested", 0),
@@ -616,6 +617,15 @@ class Store:
             ok = sum(1 for v in tests.values() if isinstance(v, dict) and v.get("status") == "ok")
             dead = sum(1 for v in tests.values() if isinstance(v, dict) and v.get("status") == "dead")
             return {"total": len(tests), "ok": ok, "dead": dead}
+
+    def server_dead_tags(self) -> set[str]:
+        """Tags permanently rejected by the server (failed full test/precheck)."""
+        with self._lock:
+            tests = self._state.get("server_tests") or {}
+            return {
+                str(tag) for tag, rec in tests.items()
+                if isinstance(rec, dict) and rec.get("status") == "dead"
+            }
 
     def server_ok_raw(self) -> list[tuple[str, str]]:
         """(tag, raw) for server-tested OK configs, without copying the whole map."""
