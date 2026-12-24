@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proxgate"
-version = "0.6.2"
+version = "0.6.3"
 description = "A fail-closed egress proxy gateway: harvests, tests and load-balances free V2Ray configs"
 requires-python = ">=3.11"
 dependencies = [
