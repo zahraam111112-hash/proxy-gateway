@@ -286,15 +286,11 @@ def parse_0xradikal_json(text: str, *, source_name: str = "",
         except ValueError as exc:
             errors.append("item %d: %s" % (idx, exc))
             continue
-        # 0xRadikal type names: classic / faketls / secure.
+        # 0xRadikal type names: classic / faketls / secure. The actual hex
+        # secret is authoritative for how it must be probed; the feed's type
+        # label is metadata only and is ignored when it contradicts the bytes.
         tier = str(item.get("type") or "").strip().lower()
-        if tier == "faketls":
-            rec["secret_type"] = "fake_tls"
-        elif tier == "secure":
-            rec["secret_type"] = "secure"
-        elif tier == "classic":
-            rec["secret_type"] = "plain"
-        else:
+        if tier not in ("classic", "faketls", "secure"):
             tier = ""
         rec["tier"] = tier
         records[rec["id"]] = rec
@@ -603,7 +599,9 @@ async def _read_tls_record(reader):
     return hdr, await reader.readexactly(length)
 
 async def _faketls_handshake(reader, writer, key16: bytes, domain: bytes) -> float:
-    hello, client_digest = build_faketls_client_hello(key16, domain)
+    # Pure-Python padding/crypto work is kept off the gateway's event loop.
+    hello, client_digest = await asyncio.to_thread(
+        build_faketls_client_hello, key16, domain)
     started = time.perf_counter()
     writer.write(hello)
     await writer.drain()
@@ -628,12 +626,13 @@ async def _mtproto_dc_exchange(reader, writer, parts: dict, *, dc: int = 2) -> t
     key16 = parts["key"]
     padded = parts["padded"]
     tls = parts["tls"]
-    header, enc, dec = build_obfuscated_header(key16, padded, dc)
+    header, enc, dec = await asyncio.to_thread(
+        build_obfuscated_header, key16, padded, dc)
     nonce = os.urandom(16)
     msg = build_req_pq_multi(nonce)
     pad = os.urandom(os.urandom(1)[0] % 16) if padded else b""
     frame = struct.pack("<I", len(msg) + len(pad)) + msg + pad
-    payload = header + enc.process(frame)
+    payload = header + await asyncio.to_thread(enc.process, frame)
     if tls:
         writer.write(b"\x14\x03\x03\x00\x01\x01\x17\x03\x03"
                      + struct.pack(">H", len(payload)) + payload)
@@ -651,12 +650,12 @@ async def _mtproto_dc_exchange(reader, writer, parts: dict, *, dc: int = 2) -> t
                     continue
                 if rec_hdr[0] != 0x17:
                     raise _ProbeFail("tls:unexpected-record")
-                buf.extend(dec.process(rec_payload))
+                buf.extend(await asyncio.to_thread(dec.process, rec_payload))
             else:
                 chunk = await reader.read(4096)
                 if not chunk:
                     raise asyncio.IncompleteReadError(b"", n)
-                buf.extend(dec.process(chunk))
+                buf.extend(await asyncio.to_thread(dec.process, chunk))
         out = bytes(buf[:n])
         del buf[:n]
         return out
@@ -738,6 +737,37 @@ async def _full_probe_session(reader, writer, proxy: dict, result: dict, *,
         if tls_attempted:
             alarm.append(True)
 
+async def _resolve_proxy_addrinfo(host: str, port: int, timeout_s: float = 4.0,
+                                  *, allow_private: bool = False):
+    """Resolve a proxy hostname once and validate every returned address.
+
+    Returns ``([(family, socktype, proto, sockaddr), ...], reason)``. Callers
+    connect to these already-validated sockaddrs so DNS cannot answer with a
+    public IP for the guard and a private/loopback one for the real dial.
+    """
+    if not allow_private:
+        reason = blocked_target_reason(host)
+        if reason:
+            return [], reason
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=timeout_s)
+    except Exception:                          # noqa: BLE001 — resolved failure handled by caller
+        return [], ""
+    out = []
+    for info in infos or []:
+        try:
+            family, socktype, proto, _canon, sockaddr = info[:5]
+        except (TypeError, ValueError):
+            continue
+        if not allow_private:
+            bad = blocked_target_reason(str(sockaddr[0]))
+            if bad:
+                return [], "resolves to %s (%s)" % (sockaddr[0], bad)
+        out.append((family, socktype, proto, sockaddr))
+    return out, ""
+
 async def target_block_reason(host: str, port: int = 0,
                               timeout_s: float = 4.0) -> str:
     """Why a proxy endpoint is unsafe to dial from the server/laptop, or ''.
@@ -746,23 +776,39 @@ async def target_block_reason(host: str, port: int = 0,
     addresses are refused outright, and a hostname is resolved first so a
     public-looking name pointing at 127.0.0.1 or 169.254.169.254 is refused too.
     """
-    reason = blocked_target_reason(host)
-    if reason:
-        return reason
-    if is_ip_literal(host):
-        return ""
+    _infos, reason = await _resolve_proxy_addrinfo(host, port, timeout_s)
+    return reason
+
+async def _connect_pinned(addrinfos: list, timeout_s: float, *,
+                          ssl_ctx=None, server_hostname: str | None = None):
+    """Open a stream to one of the validated sockaddrs (never re-resolve)."""
     loop = asyncio.get_running_loop()
-    try:
-        infos = await asyncio.wait_for(
-            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=timeout_s)
-    except Exception:                          # noqa: BLE001 — connect will fail honestly
-        return ""
-    for info in infos or []:
-        address = info[4][0]
-        bad = blocked_target_reason(address)
-        if bad:
-            return "resolves to %s (%s)" % (address, bad)
-    return ""
+    deadline = loop.time() + max(0.1, float(timeout_s))
+    last_exc: BaseException | None = None
+    for family, socktype, proto, sockaddr in addrinfos:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            last_exc = asyncio.TimeoutError()
+            break
+        sock = socket.socket(family, socktype, proto)
+        sock.setblocking(False)
+        try:
+            await asyncio.wait_for(loop.sock_connect(sock, sockaddr), remaining)
+            kwargs = {"sock": sock}
+            if ssl_ctx is not None:
+                kwargs["ssl"] = ssl_ctx
+                if server_hostname:
+                    kwargs["server_hostname"] = server_hostname
+            return await asyncio.open_connection(**kwargs)
+        except Exception as exc:               # noqa: BLE001 — try the next validated family
+            last_exc = exc
+            try:
+                sock.close()
+            except OSError:
+                pass
+    if last_exc is not None:
+        raise last_exc
+    raise OSError("no validated address")
 
 async def probe_proxy(proxy: dict, *, timeout_s: float = 4.0,
                       tls_probe: bool = True, full_probe: bool = True,
@@ -808,22 +854,21 @@ async def probe_proxy(proxy: dict, *, timeout_s: float = 4.0,
     if not host or not 0 < port < 65536:
         result["error"] = "bad endpoint"
         return result
-    if not allow_private:
-        try:
-            reason = await target_block_reason(host, port,
-                                               timeout_s=min(4.0, max(1.0, timeout_s)))
-        except Exception:                      # noqa: BLE001
-            reason = ""
-        if reason:
-            result["error"] = "blocked target: %s" % reason[:120]
-            return result
+    addrinfos, reason = await _resolve_proxy_addrinfo(
+        host, port, min(4.0, max(1.0, timeout_s)), allow_private=allow_private)
+    if reason:
+        result["error"] = "blocked target: %s" % reason[:120]
+        return result
+    if not addrinfos:
+        result["error"] = "resolve failed"
+        return result
 
     started = time.perf_counter()
     writer = None
     reader = None
     try:
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port), timeout=timeout_s)
+            _connect_pinned(addrinfos, timeout_s), timeout=timeout_s)
         result["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
         result["ok"] = True
         result["level"] = "tcp"
@@ -848,8 +893,8 @@ async def probe_proxy(proxy: dict, *, timeout_s: float = 4.0,
             tls_writer = None
             try:
                 _r, tls_writer = await asyncio.wait_for(
-                    asyncio.open_connection(host, port, ssl=_tls_context(),
-                                            server_hostname=sni),
+                    _connect_pinned(addrinfos, timeout_s, ssl_ctx=_tls_context(),
+                                    server_hostname=sni),
                     timeout=timeout_s)
                 result["tls_ok"] = True
                 result["tls_latency_ms"] = round(
@@ -921,12 +966,22 @@ def test_working(server_test: dict | None) -> bool:
     """Whether a server/local test result counts as working.
 
     Full probes record ``telegram_ok``; when it is a real boolean it is the
-    authoritative answer. Quick/legacy results without it fall back to TCP ``ok``.
+    authoritative answer. A failed FakeTLS handshake, a disabled TLS probe, a
+    malformed secret, or any recorded probe error is never "working" even
+    though the raw TCP connect (``ok``) succeeded. Only quick/legacy results
+    that genuinely skipped the Telegram proof (no telegram_ok boolean and no
+    failure marker) fall back to TCP ``ok``.
     """
     st = server_test or {}
     tg = st.get("telegram_ok")
     if isinstance(tg, bool):
         return tg
+    if st.get("tls_ok") is False:
+        return False
+    if str(st.get("telegram_error") or "").strip():
+        return False
+    if str(st.get("level") or "").strip().lower() in ("failed", "error"):
+        return False
     return bool(st.get("ok"))
 
 def _merge_old_record(new: dict, old: dict) -> dict:
@@ -1088,7 +1143,7 @@ async def refresh_proxies(
                 except Exception:              # noqa: BLE001
                     pass
             now_ts = time.time()
-            if done == total or now_ts - last_progress[0] >= 0.75:
+            if done == total or now_ts - last_progress[0] >= 2.0:
                 last_progress[0] = now_ts
                 store.meta_set("proxy_state", {
                     **probe_state, "progress": done, "total": total,
@@ -1207,7 +1262,7 @@ async def speedtest_proxies(
                 except Exception:              # noqa: BLE001
                     pass
             now_ts = time.time()
-            if done == total or now_ts - last_progress[0] >= 0.75:
+            if done == total or now_ts - last_progress[0] >= 2.0:
                 last_progress[0] = now_ts
                 store.meta_set("proxy_state", {
                     **base_state, "progress": done, "total": total,

@@ -681,7 +681,8 @@ pre.logs{font-size:12px;line-height:1.7}
   const $ = (id) => document.getElementById(id);
   const BASE = location.pathname.replace(/\/+$/, '');
   const state = {status:null, config:null, tab:'overview', fetchedAt:0, nextIn:null, loadingConfig:false, localResults:{}, localData:null, localClient:'', mode:'vpn', vpnTab:'overview', proxy:null, proxyFilters:{q:'',status:'all',kind:'',type:'',source:'',sort:'speed',verified:false,profile:''}, proxyLimit:50, proxyPollTimer:null, proxyPane:'overview', proxyLocalFilter:'all', proxyLocalSearch:''};
-  const esc = (v) => String(v === null || v === undefined ? '' : v);
+  const esc = (v) => String(v === null || v === undefined ? "" : v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const escRaw = (v) => String(v === null || v === undefined ? "" : v);
 
   function el(tag, attrs, children){
     const node = document.createElement(tag);
@@ -731,7 +732,7 @@ pre.logs{font-size:12px;line-height:1.7}
   function fmtTime(iso){
     if (!iso) return '—';
     const d = new Date(iso);
-    if (isNaN(d)) return esc(iso);
+    if (isNaN(d)) return escRaw(iso);
     return d.toLocaleString('fa-IR', {hour12:false, year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit'});
   }
   function fmtMs(ms){
@@ -832,7 +833,7 @@ pre.logs{font-size:12px;line-height:1.7}
     const nextCard = el('div', {cls:'card'}, [
       el('h3', {text:'رفرش بعدی'}),
       el('div', {cls:'big', text: nextText}),
-      el('div', {cls:'sub', text:'فاصلهٔ تنظیم‌شده: ' + esc(st.refresh_minutes) + ' دقیقه'})
+      el('div', {cls:'sub', text:'فاصلهٔ تنظیم‌شده: ' + escRaw(st.refresh_minutes) + ' دقیقه'})
     ]);
 
     const srcCard = el('div', {cls:'card'}, [
@@ -860,7 +861,7 @@ pre.logs{font-size:12px;line-height:1.7}
       el('h3', {text:'متصل در لوکال (ایران)'}),
       el('div', {cls:'big', text: (ls.connected || 0) + ' / ' + (ls.total || 0)}),
       el('div', {cls:'sub', text: 'سریع: ' + (ls.fast || 0) + ' • گوگل: ' + (ls.google || 0) + ' • جمینای: ' + (ls.gemini || 0)}),
-      el('div', {cls:'sub', text: (st.local_last_run && st.local_last_run.at) ? ('آخرین تست: ' + fmtTime(st.local_last_run.at) + ' • ' + esc(st.local_last_run.client || '')) : 'هنوز تست لوکالی ثبت نشده'})
+      el('div', {cls:'sub', text: (st.local_last_run && st.local_last_run.at) ? ('آخرین تست: ' + fmtTime(st.local_last_run.at) + ' • ' + escRaw(st.local_last_run.client || '')) : 'هنوز تست لوکالی ثبت نشده'})
     ]);
 
     [coreCard, poolCard, listenCard, lastCard, nextCard, srcCard, blCard, memCard, localCard].forEach(c => cards.appendChild(c));
@@ -882,11 +883,11 @@ pre.logs{font-size:12px;line-height:1.7}
     for (const s of (st.sources || [])) {
       const stBadge = s.ok === true ? badge('سالم', 'ok') : (s.ok === false ? badge('خطا', 'bad') : badge('تست‌نشده', 'muted'));
       tbody.appendChild(el('tr', {}, [
-        el('td', {}, [el('strong', {text:esc(s.name)}), s.configured === false ? el('div', {cls:'muted', text:'(حذف‌شده از تنظیمات)'}) : null]),
-        el('td', {}, [el('span', {cls:'mono', text:esc(s.url)})]),
+        el('td', {}, [el('strong', {text:escRaw(s.name)}), s.configured === false ? el('div', {cls:'muted', text:'(حذف‌شده از تنظیمات)'}) : null]),
+        el('td', {}, [el('span', {cls:'mono', text:escRaw(s.url)})]),
         el('td', {}, [stBadge]),
-        el('td', {text: s.links === null || s.links === undefined ? '—' : esc(s.links)}),
-        el('td', {}, [el('span', {cls:'muted', text:esc((s.error || '').slice(0,120))})])
+        el('td', {text: s.links === null || s.links === undefined ? '—' : escRaw(s.links)}),
+        el('td', {}, [el('span', {cls:'muted', text:escRaw((s.error || '').slice(0,120))})])
       ]));
     }
     stbl.appendChild(tbody);
@@ -958,11 +959,11 @@ pre.logs{font-size:12px;line-height:1.7}
         ? el('button', {cls:'small', text:'حذف از لیست سیاه', onclick: () => unblacklist(tag)})
         : el('button', {cls:'small danger', text:'لیست سیاه', onclick: () => blacklist(tag, label)});
       tbody.appendChild(el('tr', {}, [
-        el('td', {}, [el('span', {cls:'mono', text:esc(tag)}), rescuedFlag ? el('span', {cls:'badge warn', style:'margin-inline-start:6px', text:'CF-IP'}) : null]),
-        el('td', {}, [badge(esc(e.scheme || '?'), 'info')]),
-        el('td', {}, [el('span', {cls:'mono', text:esc((e.server || '') + ':' + (e.port || ''))})]),
+        el('td', {}, [el('span', {cls:'mono', text:escRaw(tag)}), rescuedFlag ? el('span', {cls:'badge warn', style:'margin-inline-start:6px', text:'CF-IP'}) : null]),
+        el('td', {}, [badge(escRaw(e.scheme || '?'), 'info')]),
+        el('td', {}, [el('span', {cls:'mono', text:escRaw((e.server || '') + ':' + (e.port || ''))})]),
         el('td', {}, [locationBadge(e)]),
-        el('td', {text: esc(e.transport || 'tcp')}),
+        el('td', {text: escRaw(e.transport || 'tcp')}),
         el('td', {}, [e.tls ? badge('TLS', 'ok') : badge('plain', 'muted')]),
         el('td', {text: fmtMs(e.latency_ms)}),
         el('td', {}, [localBadge, local && local.latency_ms !== null && local.latency_ms !== undefined ? el('span', {cls:'sub', style:'margin-inline-start:5px', text: Math.round(local.latency_ms) + 'ms'}) : null]),
@@ -991,8 +992,8 @@ pre.logs{font-size:12px;line-height:1.7}
       const cfWrap = el('div', {cls:'row'});
       for (const entry of cfIps) {
         cfWrap.appendChild(el('span', {cls:'badge ok', style:'gap:6px;padding:5px 9px'}, [
-          el('span', {cls:'mono', text:esc(entry.ip)}),
-          el('span', {text:(entry.colo ? ' ' + esc(entry.colo) : '') + (entry.latency_ms !== undefined && entry.latency_ms !== null ? ' • ' + Math.round(entry.latency_ms) + 'ms' : '')})
+          el('span', {cls:'mono', text:escRaw(entry.ip)}),
+          el('span', {text:(entry.colo ? ' ' + escRaw(entry.colo) : '') + (entry.latency_ms !== undefined && entry.latency_ms !== null ? ' • ' + Math.round(entry.latency_ms) + 'ms' : '')})
         ]));
       }
       cfBox.appendChild(cfWrap);
@@ -1009,8 +1010,8 @@ pre.logs{font-size:12px;line-height:1.7}
     const wrap = el('div', {cls:'row'});
     for (const item of bl) {
       wrap.appendChild(el('span', {cls:'badge warn', style:'gap:6px;padding:5px 9px'}, [
-        el('span', {cls:'mono', text:esc(item.tag)}),
-        el('span', {text:esc(item.label || '')}),
+        el('span', {cls:'mono', text:escRaw(item.tag)}),
+        el('span', {text:escRaw(item.label || '')}),
         el('button', {cls:'small', text:'✕', onclick: () => unblacklist(item.tag)})
       ]));
     }
@@ -1073,9 +1074,9 @@ pre.logs{font-size:12px;line-height:1.7}
     if (!Array.isArray(c.sources)) c.sources = [];
     $('cfgSourcesCount').textContent = c.sources.length + ' منبع';
     c.sources.forEach((src, idx) => {
-      const nameInput = el('input', {type:'text', placeholder:'نام منبع', value: esc(src.name || ''), 'aria-label':'نام منبع سابسکریپشن'});
+      const nameInput = el('input', {type:'text', placeholder:'نام منبع', value: escRaw(src.name || ''), 'aria-label':'نام منبع سابسکریپشن'});
       nameInput.addEventListener('input', () => { c.sources[idx].name = nameInput.value; });
-      const urlInput = el('input', {type:'text', dir:'ltr', placeholder:'https://...', value: esc(src.url || ''), 'aria-label':'آدرس منبع سابسکریپشن'});
+      const urlInput = el('input', {type:'text', dir:'ltr', placeholder:'https://...', value: escRaw(src.url || ''), 'aria-label':'آدرس منبع سابسکریپشن'});
       urlInput.addEventListener('input', () => { c.sources[idx].url = urlInput.value; });
       const remove = el('button', {cls:'small danger', text:'حذف', onclick: () => {
         c.sources.splice(idx, 1); renderSourcesEditor();
@@ -1222,13 +1223,13 @@ pre.logs{font-size:12px;line-height:1.7}
         el('div', {cls:'ti-body'}, [
           el('div', {cls:'ti-meta'}, [
             badge(String(it.scheme || '?'), 'info'),
-            el('span', {cls:'mono', text:esc((it.server || '') + (it.port ? ':' + it.port : ''))}),
+            el('span', {cls:'mono', text:escRaw((it.server || '') + (it.port ? ':' + it.port : ''))}),
             speedVal !== null ? badge(speedVal.toFixed(2) + ' Mbps', 'ok') : null,
             it.latency_ms !== null && it.latency_ms !== undefined ? el('span', {cls:'sub', text:Math.round(it.latency_ms) + ' ms'}) : null,
             it.country ? badge(String(it.country), 'info') : null,
             it.connected ? badge('متصل', 'ok') : badge('اسپید ناکافی', 'warn')
           ]),
-          el('div', {cls:'ti-raw mono', dir:'ltr', text:esc(it.raw || '')})
+          el('div', {cls:'ti-raw mono', dir:'ltr', text:escRaw(it.raw || '')})
         ]),
         copyBtn
       ]));
@@ -1353,9 +1354,9 @@ pre.logs{font-size:12px;line-height:1.7}
       tbody.appendChild(el('tr', {}, [
         el('td', {}, [stBadge, r.fast ? el('span', {cls:'badge warn', style:'margin-inline-start:5px', text:'FAST'}) : null,
           isVariant ? el('span', {cls:'badge info', style:'margin-inline-start:5px', text:'IP تمیز'}) : null]),
-        el('td', {}, [el('span', {cls:'mono', text:esc(r.tag || '')})]),
-        el('td', {}, [badge(esc(r.scheme || '?'), 'info')]),
-        el('td', {}, [el('span', {cls:'mono', text:esc((r.server || '') + (r.port ? ':' + r.port : ''))})]),
+        el('td', {}, [el('span', {cls:'mono', text:escRaw(r.tag || '')})]),
+        el('td', {}, [badge(escRaw(r.scheme || '?'), 'info')]),
+        el('td', {}, [el('span', {cls:'mono', text:escRaw((r.server || '') + (r.port ? ':' + r.port : ''))})]),
         el('td', {}, [locationBadge(r)]),
         el('td', {text: fmtMs(r.latency_ms)}),
         el('td', {text: speed}),
@@ -1363,7 +1364,7 @@ pre.logs{font-size:12px;line-height:1.7}
         el('td', {}, [yesNo(r.gemini_ok)]),
         el('td', {}, [yesNo(r.google_ok)]),
         el('td', {text: (r.client || '') + ' • ' + networkLabel(r.network) + ' • ' + fmtTime(r.at)}),
-        el('td', {}, [el('span', {cls:'muted', text:esc((r.sni_blocked ? (r.sni_error || err) : err).slice(0,90))})])
+        el('td', {}, [el('span', {cls:'muted', text:escRaw((r.sni_blocked ? (r.sni_error || err) : err).slice(0,90))})])
       ]));
     }
     table.appendChild(tbody);
@@ -1755,7 +1756,7 @@ pre.logs{font-size:12px;line-height:1.7}
     return el('td', {}, [badge(proxyTypeLabel(it.secret_type), it.secret_type === 'fake_tls' ? 'ok' : (it.secret_type === 'secure' ? 'info' : 'muted'))]);
   }
   function proxyAddrCell(it){
-    const td = el('td', {}, [el('div', {}, [el('span', {cls:'mono', text:esc((it.server || '') + ':' + (it.port || ''))})])]);
+    const td = el('td', {}, [el('div', {}, [el('span', {cls:'mono', text:escRaw((it.server || '') + ':' + (it.port || ''))})])]);
     if (it.sni) td.appendChild(el('div', {cls:'sub mono', style:'font-size:10.5px', text:'SNI: ' + it.sni}));
     if (it.id) td.appendChild(el('div', {cls:'sub mono', style:'font-size:10px', text:'#' + it.id}));
     return td;

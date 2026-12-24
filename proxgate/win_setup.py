@@ -51,7 +51,7 @@ def app_version() -> str:
 
         return __version__
     except Exception:                              # noqa: BLE001
-        return "0.4.2"
+        return "0.6.1"
 
 
 def local_appdata() -> str:

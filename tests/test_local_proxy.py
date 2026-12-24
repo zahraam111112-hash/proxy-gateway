@@ -392,3 +392,20 @@ def test_local_probe_full_mtproto_success_plain_secure_and_faketls(monkeypatch):
                 assert res["tls_ok"] is None
         finally:
             close()
+
+
+def test_proxy_api_forwards_account_session_token(monkeypatch):
+    seen = {}
+
+    def fake_api(server, path, **kwargs):
+        seen.update(kwargs)
+        seen["path"] = path
+        return {"ok": True}
+
+    monkeypatch.setattr(local_probe, "api_request", fake_api)
+    local_gui._proxy_api(
+        {"server": "https://panel.test/proxgate", "token": "tok",
+         "account_token": "acct-session"},
+        "/api/local/proxies/catalog?client=me")
+    assert seen["user_token"] == "acct-session"
+    assert seen["path"].startswith("/api/local/proxies/catalog")

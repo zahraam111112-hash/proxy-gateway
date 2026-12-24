@@ -121,6 +121,7 @@ def empty_identity() -> dict:
         "account_username": "",
         "account_token": "",
         "account_server": "",
+        "guest_token": "",
     }
 
 
@@ -137,7 +138,8 @@ def load_identity(data_dir: str) -> dict:
             saved = json.load(handle)
         if isinstance(saved, dict):
             for key in ("guest_username", "device_id", "device_name",
-                        "account_username", "account_token", "account_server"):
+                        "account_username", "account_token", "account_server",
+                        "guest_token"):
                 if isinstance(saved.get(key), str):
                     ident[key] = saved[key]
     except (OSError, ValueError):
@@ -210,6 +212,10 @@ def verify_password(password: str, password_hash: str, salt_hex: str,
 
 
 def new_session_token() -> str:
+    return secrets.token_urlsafe(32)
+
+def new_guest_token() -> str:
+    """Opaque proof-of-ownership token for an unregistered guest profile."""
     return secrets.token_urlsafe(32)
 
 

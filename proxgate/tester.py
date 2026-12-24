@@ -29,7 +29,7 @@ import socket
 import ssl
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
 from . import geo
@@ -78,6 +78,36 @@ def response_ok(status_code: int) -> tuple[bool, str]:
     return False, "HTTP %d" % status_code
 
 
+async def resolve_public_target(host: str, port: int, timeout_s: float = 4.0
+                                ) -> tuple[list[str], str]:
+    """Resolve ``host`` once, validating every address; return (addresses, reason).
+
+    The tester pins the rendered outbound ``server`` to one of these already
+    validated addresses instead of letting sing-box/Xray resolve the hostname
+    again, which closed the DNS-rebinding TOCTOU between the guard and the
+    actual connection.
+    """
+    reason = blocked_target_reason(host)
+    if reason:
+        return [], reason
+    if is_ip_literal(host):
+        return [str(host).strip().strip("[]")], ""
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=timeout_s)
+    except Exception:                            # noqa: BLE001 — core will fail it honestly
+        return [], ""
+    addresses: list[str] = []
+    for info in infos or []:
+        address = str(info[4][0])
+        reason = blocked_target_reason(address)
+        if reason:
+            return [], "resolves to %s (%s)" % (address, reason)
+        if address not in addresses:
+            addresses.append(address)
+    return addresses, ""
+
 async def target_block_reason(host: str, port: int, timeout_s: float = 4.0) -> str:
     """Why a config's own server address is unsafe to dial, or "" if public.
 
@@ -85,23 +115,33 @@ async def target_block_reason(host: str, port: int, timeout_s: float = 4.0) -> s
     hostname is resolved first so a public-looking name pointing at 127.0.0.1
     or 169.254.169.254 does not slip through either.
     """
-    reason = blocked_target_reason(host)
-    if reason:
-        return reason
-    if is_ip_literal(host):
-        return ""
-    loop = asyncio.get_running_loop()
+    _addresses, reason = await resolve_public_target(host, port, timeout_s)
+    return reason
+
+def pin_link_address(link: Link, addresses: list[str]) -> Link:
+    """Render ``link`` against an already-validated IP, preserving TLS/Host."""
+    if not addresses or is_ip_literal(link.server):
+        return link
+    # Prefer IPv4 when both families are offered; pinning the first AAAA can
+    # fail on IPv4-only hosts even though the service is reachable.
+    chosen = next((a for a in addresses if ":" not in a), addresses[0])
+    updates: dict = {"server": chosen}
+    if link.tls and not link.sni:
+        updates["sni"] = link.server
+    if link.transport in ("ws", "http", "h2", "httpupgrade") and not link.host:
+        updates["host"] = link.server
     try:
-        infos = await asyncio.wait_for(
-            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), timeout=timeout_s)
-    except Exception:                            # noqa: BLE001 — core will fail it honestly
-        return ""
-    for info in infos or []:
-        address = info[4][0]
-        reason = blocked_target_reason(address)
-        if reason:
-            return "resolves to %s (%s)" % (address, reason)
-    return ""
+        return replace(link, **updates)
+    except Exception:                          # noqa: BLE001
+        return link
+
+def _restore_original_link(result: TestResult, by_tag: dict[str, Link]) -> TestResult:
+    original = by_tag.get(result.link.tag)
+    if original is None or original is result.link:
+        return result
+    return TestResult(
+        original, result.ok, result.latency_ms, error=result.error,
+        country=result.country, colo=result.colo, region=result.region)
 
 
 @dataclass(frozen=True)
@@ -462,19 +502,20 @@ async def test_one(
     xray_binary: str | None = None,
 ) -> TestResult:
     """Run one config and make one real request through it (fallback path)."""
-    blocked = await target_block_reason(link.server, link.port)
+    addresses, blocked = await resolve_public_target(link.server, link.port)
     if blocked:
         return TestResult(link, False, error="blocked target: %s" % blocked)
+    target = pin_link_address(link, addresses)
     port = _free_port()
 
     try:
-        config = _config_for(link, port)
+        config = _config_for(target, port)
         core = binary
     except LinkError as singbox_error:
-        if not (xray_binary and xray_builder.can_render(link)):
+        if not (xray_binary and xray_builder.can_render(target)):
             return TestResult(link, False, error=str(singbox_error))
         try:
-            config = _xray_config_for(link, port)
+            config = _xray_config_for(target, port)
         except LinkError as exc:
             return TestResult(link, False, error=str(exc))
         core = xray_binary
@@ -529,41 +570,47 @@ async def test_many(
     results: list[TestResult] = []
 
     # SSRF guard first (DNS resolution for hostnames happens concurrently).
+    # Every link is resolved ONCE here, validated, and then tested against the
+    # pinned IP (never the hostname again) so DNS rebinding cannot swap in a
+    # private address between the guard and the core process.
     check_gate = asyncio.Semaphore(min(32, concurrency * 2))
 
-    async def blocked_check(link: Link) -> tuple[Link, str]:
+    async def blocked_check(link: Link) -> tuple[Link, Link, str]:
         async with check_gate:
-            return link, await target_block_reason(link.server, link.port)
+            addresses, reason = await resolve_public_target(link.server, link.port)
+            pinned = pin_link_address(link, addresses) if not reason else link
+            return link, pinned, reason
 
     checks = await asyncio.gather(*(blocked_check(link) for link in links))
+    original_by_tag = {link.tag: link for link in links}
     singbox_links: list[Link] = []
     xray_links: list[Link] = []
     go_links: list[Link] = []
     go_bin = go_tester.binary_path()
-    for link, reason in checks:
+    for link, pinned, reason in checks:
         if reason:
             results.append(TestResult(link, False, error="blocked target: %s" % reason))
             continue
         sb_reason = ""
         try:
-            link.to_singbox()
+            pinned.to_singbox()
             sb_ok = True
         except LinkError as exc:
             sb_ok = False
             sb_reason = str(exc)
         xr_ok = False
-        if xray_builder.can_render(link):
+        if xray_builder.can_render(pinned):
             try:
-                xray_builder.to_xray(link)
+                xray_builder.to_xray(pinned)
                 xr_ok = True
             except LinkError:
                 xr_ok = False
         if go_bin and xr_ok:
-            go_links.append(link)
+            go_links.append(pinned)
         elif sb_ok:
-            singbox_links.append(link)
+            singbox_links.append(pinned)
         elif xray_binary and xr_ok:
-            xray_links.append(link)
+            xray_links.append(pinned)
         else:
             results.append(TestResult(link, False,
                                       error=sb_reason or "unsupported config"))
@@ -701,6 +748,7 @@ async def test_many(
             if fb_sb or fb_xr:
                 await run_core_testing(fb_sb, fb_xr)
 
+    results = [_restore_original_link(r, original_by_tag) for r in results]
     results.sort(key=lambda r: (not r.ok, r.latency_ms if r.latency_ms is not None else 1e9))
     return results
 

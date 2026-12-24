@@ -130,7 +130,8 @@ async def test_collect_sources_merges_duplicates_and_survives_errors():
     rec = records[0]
     assert rec["source_names"] == ["j", "t"]
     assert rec["source_verified"] is True
-    assert rec["country"] == "DE" and rec["secret_type"] == "fake_tls"
+    # the hex secret (plain) is authoritative over a contradicting feed type
+    assert rec["country"] == "DE" and rec["secret_type"] == "plain"
     by_name = {r["name"]: r for r in reports}
     assert by_name["j"]["ok"] and by_name["j"]["records"] == 1
     assert not by_name["d"]["ok"] and "boom" in by_name["d"]["error"]
@@ -509,3 +510,39 @@ async def test_speedtest_proxies_reprobes_catalog_and_updates_state(tmp_path):
     state = store.meta_get("proxy_state")
     assert state["last_speedtest"] == summary["last_speedtest"]
     assert state["speedtesting"] is False and state["telegram_ok"] == 2
+
+
+def test_test_working_rejects_failed_faketls_and_probe_errors():
+    assert tp.test_working({"ok": True, "telegram_ok": True}) is True
+    assert tp.test_working({"ok": True, "telegram_ok": False}) is False
+    assert tp.test_working({"ok": True, "tls_ok": False, "telegram_ok": None}) is False
+    assert tp.test_working({"ok": True, "tls_ok": True, "telegram_ok": None}) is True
+    assert tp.test_working({"ok": True, "telegram_error": "tls probe disabled"}) is False
+    assert tp.test_working({"ok": True, "telegram_error": "bad secret"}) is False
+    assert tp.test_working({"ok": False}) is False
+    assert Store._proxy_working({"ok": True, "tls_ok": False, "telegram_ok": None}) is False
+
+
+async def test_probe_proxy_blocks_rebinding_and_mixed_dns(monkeypatch):
+    import socket
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "rebind.example":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", int(port)))]
+        if host == "mixed.example":
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", int(port))),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", int(port))),
+            ]
+        raise socket.gaierror("nope")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    assert "10.0.0.5" in await tp.target_block_reason("mixed.example", 443)
+    res = await tp.probe_proxy(
+        {"server": "rebind.example", "port": 443, "secret_type": "plain"},
+        timeout_s=0.5)
+    assert res["ok"] is False and res["error"].startswith("blocked target:")
+    mixed = await tp.probe_proxy(
+        {"server": "mixed.example", "port": 443, "secret_type": "plain"},
+        timeout_s=0.5)
+    assert mixed["ok"] is False and "10.0.0.5" in mixed["error"]

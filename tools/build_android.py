@@ -129,7 +129,7 @@ def project_version() -> str:
             return m.group(1)
     except OSError:
         pass
-    return "0.4.6"
+    return "0.6.1"
 
 
 def sha256_file(path: Path) -> str:

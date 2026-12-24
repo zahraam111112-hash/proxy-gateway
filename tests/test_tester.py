@@ -4,7 +4,8 @@ import pytest
 from proxgate.links import blocked_target_reason, parse_link
 from proxgate.tester import (
     _core_env, _group_singbox_config, _group_xray_config, _precheck_tcp,
-    needs_tcp_precheck, response_ok, target_block_reason,
+    needs_tcp_precheck, pin_link_address, resolve_public_target, response_ok,
+    target_block_reason,
 )
 from proxgate.tester import TestResult as Result
 from proxgate.tester import test_many as run_test_many
@@ -149,3 +150,34 @@ async def test_test_many_rejects_unreachable_before_starting_a_core(monkeypatch)
     assert by_tag[dead.tag].ok is False
     assert "tcp precheck" in by_tag[dead.tag].error
     assert by_tag[alive.tag].ok is True
+
+
+def test_pin_link_address_rewrites_server_and_preserves_origin_fields():
+    link = parse_link("vless://u@edge.example.com:443?security=tls&type=ws&host=cdn.example.com#x")
+    pinned = pin_link_address(link, ["2606:4700::1", "104.16.0.1"])
+    assert pinned.server == "104.16.0.1"
+    assert pinned.sni == link.sni and pinned.sni
+    assert pinned.host == link.host
+    assert pinned.tag == link.tag and pinned.raw == link.raw
+    # literal IP links are not rewritten
+    literal = parse_link("vless://u@1.2.3.4:443?security=tls#y")
+    assert pin_link_address(literal, ["104.16.0.1"]).server == "1.2.3.4"
+
+
+async def test_resolve_public_target_rejects_rebound_mixed_dns(monkeypatch):
+    import socket
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", int(port))),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", int(port))),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    addrs, reason = await resolve_public_target("mixed.example", 443)
+    assert addrs == [] and "169.254.169.254" in reason
+    result = await run_test_one(
+        parse_link("vless://u@mixed.example:443?security=tls#x"),
+        binary="/definitely/not/sing-box",
+        test_url="https://www.gstatic.com/generate_204")
+    assert result.ok is False and "blocked target" in result.error

@@ -41,6 +41,13 @@ logger = logging.getLogger("proxgate.panel")
 _AUTH_FAIL_LIMIT = 30
 _AUTH_FAIL_WINDOW_S = 300.0
 _AUTH_BLOCK_S = 300.0
+_ACCOUNT_FAIL_LIMIT = 10
+_ACCOUNT_FAIL_WINDOW_S = 600.0
+_ACCOUNT_BLOCK_S = 600.0
+_ACCOUNT_IP_LIMIT = 60
+_GUEST_CREATE_LIMIT = 60
+_GUEST_CREATE_WINDOW_S = 3600.0
+_GUEST_CREATE_BLOCK_S = 3600.0
 _PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~/-]*$")
 
 
@@ -487,6 +494,10 @@ class PanelController:
                                 account_user: dict | None = None,
                                 admin: bool = False) -> str:
         requested = str(client or "").strip()[:64]
+        if "::" in requested:
+            # profile keys are not valid client identifiers; accepting them
+            # here would bypass the per-username ownership checks.
+            raise accounts.AuthError("شناسهٔ پروفایل نامعتبر است")
         if account_user:
             uname = str(account_user.get("username") or "")
             if requested and accounts.username_key(requested) != accounts.username_key(uname):
@@ -503,6 +514,44 @@ class PanelController:
                 raise accounts.AuthError(
                     "این پروفایل به یک حساب ثبت‌شده تعلق دارد؛ ابتدا وارد شوید")
         return requested
+
+    @staticmethod
+    def _profile_owner(profile_key: str) -> str:
+        return str(profile_key or "").split("::", 1)[0]
+
+    def _profile_access_allowed(self, profile_key: str,
+                                account_user: dict | None = None,
+                                admin: bool = False) -> bool:
+        """Whether this caller may read/write a local or proxy profile.
+
+        The public probe token is not an identity: it must never expose a
+        profile that belongs to a registered account (only that account's
+        session, or an admin, may touch those profiles).
+        """
+        key = str(profile_key or "")
+        if not key or admin:
+            return True
+        owner = self._profile_owner(key)
+        if not owner:
+            return True
+        if account_user:
+            return accounts.username_key(owner) == accounts.username_key(
+                str(account_user.get("username") or ""))
+        try:
+            user = self.store.find_user(owner)
+        except accounts.AccountError:
+            user = None
+        return not bool(user and user.get("is_registered"))
+
+    def _require_profile_access(self, profile_key: str,
+                                account_user: dict | None = None,
+                                admin: bool = False) -> None:
+        if self._profile_access_allowed(profile_key, account_user, admin):
+            return
+        if account_user:
+            raise accounts.AuthError("دسترسی به پروفایل کاربر دیگر مجاز نیست")
+        raise accounts.AuthError(
+            "این پروفایل به یک حساب ثبت‌شده تعلق دارد؛ ابتدا وارد شوید")
 
     def local_candidates(self, limit: int = 50, offset: int = 0,
                          client: str | None = None, force: bool = False,
@@ -649,7 +698,8 @@ class PanelController:
         client = self._local_effective_client(client, account_user, admin)
         if account_user:
             profile = None
-        chosen, chosen_row = self._resolve_local_profile(profile, client, network)
+        chosen, chosen_row = self._resolve_local_profile(
+            profile, client, network, account_user=account_user, admin=admin)
         stored = self.store.local_results(profile=chosen) if chosen else {}
         entries, _ = self._candidate_entries()
         raw_by_tag = self._local_raw_by_tag(entries)
@@ -730,7 +780,7 @@ class PanelController:
         }
 
     def local_record_results(self, payload, *, account_user: dict | None = None,
-                             admin: bool = False) -> dict:
+                             admin: bool = False, guest_token: str = "") -> dict:
         if not isinstance(payload, dict):
             raise ValueError("body must be an object")
         network = payload.get("network")
@@ -755,9 +805,14 @@ class PanelController:
             self.store.add_device(account_user["id"], device_id, device_name, network)
         else:
             try:
-                self.store.ensure_guest(client, device_id, device_name, network)
+                token = str(guest_token or payload.get("guest_token") or "").strip()
+                self.store.ensure_guest(client, device_id, device_name, network,
+                                        guest_token=token, require_token=False,
+                                        issue_token=False)
             except accounts.UsernameTaken as exc:
                 raise accounts.AuthError(str(exc)) from None
+            except accounts.AuthError:
+                raise
             except accounts.AccountError:
                 # Legacy free-form client labels stay accepted for guest mode.
                 pass
@@ -846,16 +901,27 @@ class PanelController:
 
     def _resolve_local_profile(self, profile: str | None = None,
                                client: str | None = None,
-                               network: str | None = None) -> tuple[str, dict | None]:
+                               network: str | None = None, *,
+                               account_user: dict | None = None,
+                               admin: bool = False) -> tuple[str, dict | None]:
         clients = self.store.local_clients()
-        by_key = {row["key"]: row for row in clients}
-        if profile and profile in by_key:
-            return profile, by_key[profile]
+        all_by_key = {row["key"]: row for row in clients}
+        allowed = [row for row in clients
+                   if self._profile_access_allowed(row.get("key") or "",
+                                                   account_user, admin)]
+        by_key = {row["key"]: row for row in allowed}
+        if profile:
+            if profile in by_key:
+                return profile, by_key[profile]
+            if profile in all_by_key:
+                self._require_profile_access(profile, account_user, admin)
         if client:
             key = networks.profile_key(client, network)
             if key in by_key:
                 return key, by_key[key]
-            if network in (None, ""):
+            if key in all_by_key:
+                self._require_profile_access(key, account_user, admin)
+            if network in (None, "") and key not in all_by_key:
                 def _matches(row: dict) -> bool:
                     row_key = str(row.get("key") or "")
                     return (row.get("client") == client
@@ -863,7 +929,7 @@ class PanelController:
                             or row_key == client
                             or row_key.startswith(client + "::"))
 
-                matches = [row for row in clients if _matches(row)]
+                matches = [row for row in allowed if _matches(row)]
                 if matches:
                     matches.sort(
                         key=lambda row: float(
@@ -872,8 +938,8 @@ class PanelController:
                     )
                     return matches[0]["key"], matches[0]
             return key, None
-        if clients:
-            return clients[0]["key"], clients[0]
+        if allowed:
+            return allowed[0]["key"], allowed[0]
         return "", None
 
     def local_results_view(self, client: str | None = None,
@@ -890,10 +956,11 @@ class PanelController:
         client = self._local_effective_client(client, account_user, admin)
         if account_user:
             profile = None
-            uname = str(account_user.get("username") or "")
-            clients = [c for c in clients if c.get("key") == uname
-                       or str(c.get("key") or "").startswith(uname + "::")]
-        chosen, chosen_row = self._resolve_local_profile(profile, client, network)
+        clients = [c for c in clients
+                   if self._profile_access_allowed(c.get("key") or "",
+                                                   account_user, admin)]
+        chosen, chosen_row = self._resolve_local_profile(
+            profile, client, network, account_user=account_user, admin=admin)
         stored = self.store.local_results(profile=chosen) if chosen else {}
         items = []
         for entry in stored.values():
@@ -979,12 +1046,14 @@ class PanelController:
                         raw_by_tag[variant.tag] = variant.raw
         return raw_by_tag
 
-    def local_link(self, tag: str) -> dict:
+    def local_link(self, tag: str, *, account_user: dict | None = None,
+                   admin: bool = False) -> dict:
         """Return the raw share link for one candidate/result tag.
 
         Used by the local GUI for per-config copy and QR generation; the tag
         is looked up in the same raw map that backs local exports (including
-        clean-IP variants).
+        clean-IP variants). Stored results are only read from profiles the
+        caller may access.
         """
         tag = str(tag or "").strip()
         if not tag:
@@ -993,7 +1062,9 @@ class PanelController:
         raw_by_tag = self._local_raw_by_tag(entries)
         raw = raw_by_tag.get(tag)
         if not raw:
-            raw = self.store.local_result_raw(tag)
+            raw = self.store.local_result_raw(
+                tag, allow_profile=lambda key: self._profile_access_allowed(
+                    key, account_user, admin))
         if not raw:
             raise LookupError("config not found")
         info = self._cached_link_info(raw)
@@ -1007,7 +1078,9 @@ class PanelController:
                                 region: str | None = None,
                                 country: str | None = None,
                                 network: str | None = None,
-                                profile: str | None = None) -> dict:
+                                profile: str | None = None, *,
+                                account_user: dict | None = None,
+                                admin: bool = False) -> dict:
         raw_category = (category or "connected").lower()
         if raw_category in ("previous", "successful"):
             raw_category = "success"
@@ -1023,7 +1096,8 @@ class PanelController:
         country_filter = geo.normalize_country(country) if country else ""
         if country and not country_filter:
             raise ValueError("country must be an ISO alpha-2 code")
-        chosen, chosen_row = self._resolve_local_profile(profile, client, network)
+        chosen, chosen_row = self._resolve_local_profile(
+            profile, client, network, account_user=account_user, admin=admin)
         stored = self.store.local_results(profile=chosen) if chosen else {}
         entries, _ = self._candidate_entries()
         raw_by_tag = self._local_raw_by_tag(entries)
@@ -1128,7 +1202,8 @@ class PanelController:
         if account_user:
             profile = None
         sel = self._local_export_selection(
-            category, client, region, country, network, profile)
+            category, client, region, country, network, profile,
+            account_user=account_user, admin=admin)
         return {
             "ok": True,
             "format": "items",
@@ -1157,7 +1232,8 @@ class PanelController:
         if account_user:
             profile = None
         sel = self._local_export_selection(
-            category, client, region, country, network, profile)
+            category, client, region, country, network, profile,
+            account_user=account_user, admin=admin)
         lines = [item["raw"] for item in sel["items"]]
         plain = "\n".join(lines) + ("\n" if lines else "")
         content = plain
@@ -1201,22 +1277,29 @@ class PanelController:
                     "available": False, "error": str(exc)}
         return {"ok": True, "username": clean, "available": bool(available)}
 
-    def account_guest(self, payload: dict) -> dict:
+    def account_guest(self, payload: dict, *, guest_token: str = "") -> dict:
         if not isinstance(payload, dict):
             raise ValueError("body must be an object")
         username = str(payload.get("username") or payload.get("client") or "").strip()
+        token = str(guest_token or payload.get("guest_token") or "").strip()
         device_id, device_name, network = self._account_device(payload)
-        user = self.store.ensure_guest(username, device_id, device_name, network)
+        user = self.store.ensure_guest(
+            username, device_id, device_name, network,
+            guest_token=token, require_token=True, issue_token=True)
+        issued = str(user.get("guest_token") or "")
         logger.info("guest identity ensured: %s (device %s)", user["username"], device_id)
-        return {
+        out = {
             "ok": True,
             "user": self._public_account(user),
             "registered": False,
             "device": user.get("device"),
             "profile": networks.profile_key(user["username"], network),
         }
+        if issued:
+            out["guest_token"] = issued
+        return out
 
-    def guest_rename(self, payload: dict) -> dict:
+    def guest_rename(self, payload: dict, *, guest_token: str = "") -> dict:
         if not isinstance(payload, dict):
             raise ValueError("body must be an object")
         old_username = str(payload.get("old_username") or payload.get("client") or "").strip()
@@ -1225,19 +1308,25 @@ class PanelController:
             raise accounts.AccountError("نام کاربری فعلی لازم است")
         if not new_username:
             raise accounts.AccountError("نام کاربری جدید را وارد کنید")
+        token = str(guest_token or payload.get("guest_token") or "").strip()
         device_id, device_name, network = self._account_device(payload, fallback=new_username)
         user = self.store.rename_guest(
-            old_username, new_username, device_id, device_name, network)
+            old_username, new_username, device_id, device_name, network,
+            guest_token=token)
+        issued = str(user.get("guest_token") or "")
         logger.info("guest username changed: %s -> %s", old_username, user["username"])
-        return {
+        out = {
             "ok": True,
             "user": self._public_account(user),
             "registered": False,
             "device": user.get("device"),
             "profile": networks.profile_key(user["username"], network),
         }
+        if issued:
+            out["guest_token"] = issued
+        return out
 
-    def account_register(self, payload: dict) -> dict:
+    def account_register(self, payload: dict, *, guest_token: str = "") -> dict:
         if not isinstance(payload, dict):
             raise ValueError("body must be an object")
         username = str(payload.get("username") or payload.get("client") or "").strip()
@@ -1247,7 +1336,10 @@ class PanelController:
         if not password:
             raise accounts.AccountError("برای فعال‌سازی همگام‌سازی رمز عبور بگذارید")
         device_id, device_name, network = self._account_device(payload, fallback=username)
-        user = self.store.register_user(username, password, device_id, device_name, network)
+        token = str(guest_token or payload.get("guest_token") or "").strip()
+        user = self.store.register_user(
+            username, password, device_id, device_name, network,
+            guest_token=token)
         session = self.store.create_session(user["id"], device_id)
         logger.info("account registered: %s (device %s)", user["username"], device_id)
         return {
@@ -1307,14 +1399,16 @@ class PanelController:
             "devices": self.store.list_devices(user["id"]),
         }
 
-    def account_change_password(self, user: dict, payload: dict) -> dict:
+    def account_change_password(self, user: dict, payload: dict, *,
+                                keep_token: str = "") -> dict:
         if not isinstance(payload, dict):
             raise ValueError("body must be an object")
         old_password = str(payload.get("old_password") or payload.get("current_password") or "")
         new_password = str(payload.get("new_password") or payload.get("password") or "")
         if not old_password or not new_password:
             raise accounts.AccountError("رمز فعلی و رمز جدید لازم است")
-        self.store.change_password(user["id"], old_password, new_password)
+        self.store.change_password(user["id"], old_password, new_password,
+                                   keep_token=keep_token)
         logger.info("account password changed: %s", user.get("username"))
         return {"ok": True}
 
@@ -1581,28 +1675,43 @@ class PanelController:
 
     def _resolve_proxy_profile(self, profile: str | None = None,
                                client: str | None = None,
-                               network: str | None = None):
+                               network: str | None = None, *,
+                               account_user: dict | None = None,
+                               admin: bool = False):
         clients = self.store.proxy_local_clients()
-        by_key = {row["key"]: row for row in clients}
-        if profile and profile in by_key:
-            return profile, by_key[profile]
+        all_by_key = {row["key"]: row for row in clients}
+        allowed = [row for row in clients
+                   if self._profile_access_allowed(row.get("key") or "",
+                                                   account_user, admin)]
+        by_key = {row["key"]: row for row in allowed}
+        if profile:
+            if profile in by_key:
+                return profile, by_key[profile]
+            if profile in all_by_key:
+                self._require_profile_access(profile, account_user, admin)
         if client:
             key = networks.profile_key(client, network)
             if key in by_key:
                 return key, by_key[key]
-            if network in (None, ""):
-                matches = [row for row in clients if row.get("client") == client]
+            if key in all_by_key:
+                self._require_profile_access(key, account_user, admin)
+            if network in (None, "") and key not in all_by_key:
+                matches = [row for row in allowed
+                           if row.get("client") == client or row.get("key") == client]
                 if matches:
                     return matches[0]["key"], matches[0]
             return key, None
-        if clients:
-            return clients[0]["key"], clients[0]
+        if allowed:
+            return allowed[0]["key"], allowed[0]
         return "", None
 
     def _proxy_catalog_items(self, client: str | None = None,
                              network: str | None = None,
-                             profile: str | None = None):
-        chosen, chosen_row = self._resolve_proxy_profile(profile, client, network)
+                             profile: str | None = None, *,
+                             account_user: dict | None = None,
+                             admin: bool = False):
+        chosen, chosen_row = self._resolve_proxy_profile(
+            profile, client, network, account_user=account_user, admin=admin)
         local_map = self.store.proxy_local_results(profile=chosen) if chosen else {}
         items = []
         for rec in self.store.proxies():
@@ -1678,9 +1787,12 @@ class PanelController:
                      client: str | None = None, network: str | None = None,
                      profile: str | None = None, sort: str = "latency",
                      secret_type: str = "", limit: int | None = None,
-                     offset: int = 0) -> dict:
+                     offset: int = 0, *, account_user: dict | None = None,
+                     admin: bool = False) -> dict:
+        client = self._local_effective_client(client, account_user, admin)
+        profile = None if account_user else profile
         items, chosen, chosen_row, local_map = self._proxy_catalog_items(
-            client, network, profile)
+            client, network, profile, account_user=account_user, admin=admin)
         by_kind: dict[str, int] = {}
         by_source: dict[str, int] = {}
         server_speeds: list[float] = []
@@ -1829,7 +1941,9 @@ class PanelController:
             selected = selected[off:]
 
         state = self.store.meta_get("proxy_state", {}) or {}
-        clients = self.store.proxy_local_clients()
+        clients = [row for row in self.store.proxy_local_clients()
+                   if self._profile_access_allowed(row.get("key") or "",
+                                                   account_user, admin)]
         device = chosen_row.get("client") if chosen_row else (client or "")
         net = chosen_row.get("network") if chosen_row else networks.normalize_network(network)
         return {
@@ -1854,9 +1968,13 @@ class PanelController:
 
     def proxy_local_results_view(self, client: str | None = None,
                                  network: str | None = None,
-                                 profile: str | None = None) -> dict:
+                                 profile: str | None = None, *,
+                                 account_user: dict | None = None,
+                                 admin: bool = False) -> dict:
+        client = self._local_effective_client(client, account_user, admin)
+        profile = None if account_user else profile
         items, chosen, chosen_row, _local_map = self._proxy_catalog_items(
-            client, network, profile)
+            client, network, profile, account_user=account_user, admin=admin)
         tested = [it for it in items if it.get("local")]
         speeds: list[float] = []
         for it in tested:
@@ -1902,7 +2020,11 @@ class PanelController:
             "profile": chosen,
             "client": device or chosen,
             "network": net or "unknown",
-            "profile_clients": self.store.proxy_local_clients(),
+            "profile_clients": [
+                row for row in self.store.proxy_local_clients()
+                if self._profile_access_allowed(row.get("key") or "",
+                                                account_user, admin)
+            ],
             "last_run": chosen_row.get("last_run") if chosen_row else None,
             "summary": summary,
             "results": tested,
@@ -1925,7 +2047,8 @@ class PanelController:
     def proxy_export(self, fmt: str = "tg", scope: str = "healthy",
                      kind: str = "", source: str = "", verified: bool | None = None,
                      client: str | None = None, network: str | None = None,
-                     profile: str | None = None) -> dict:
+                     profile: str | None = None, *, account_user: dict | None = None,
+                     admin: bool = False) -> dict:
         fmt = (fmt or "tg").lower()
         scope = (scope or "healthy").lower()
         if fmt not in ("tg", "tme"):
@@ -1936,8 +2059,10 @@ class PanelController:
         )
         if scope not in valid_scopes:
             raise ValueError("scope must be one of %s" % ", ".join(valid_scopes))
+        client = self._local_effective_client(client, account_user, admin)
+        profile = None if account_user else profile
         items, chosen, chosen_row, _local_map = self._proxy_catalog_items(
-            client, network, profile)
+            client, network, profile, account_user=account_user, admin=admin)
         items.sort(key=self._proxy_sort_key(
             "local_speed" if scope.startswith("local_") else "speed"))
         lines: list[str] = []
@@ -1984,10 +2109,12 @@ class PanelController:
     def proxy_local_candidates(self, limit: int = 100, offset: int = 0,
                                client: str | None = None,
                                network: str | None = None,
-                               force: bool = False) -> dict:
+                               force: bool = False, *,
+                               account_user: dict | None = None,
+                               admin: bool = False) -> dict:
         settings = self._settings()
         retest_minutes = max(1, int(settings.get("retest_ok_minutes", 180)))
-        client_key = str(client or "").strip()[:64]
+        client_key = self._local_effective_client(client, account_user, admin)
         net = networks.normalize_network(network)
         profile_key = networks.profile_key(client_key, net) if client_key else ""
         local_map = (self.store.proxy_local_results(client_key, net, strict=True)
@@ -2077,10 +2204,13 @@ class PanelController:
             "candidates": batch,
         }
 
-    def proxy_local_record_results(self, payload) -> dict:
+    def proxy_local_record_results(self, payload, *,
+                                   account_user: dict | None = None,
+                                   admin: bool = False) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("body must be an object")
-        client = str(payload.get("client") or "local")[:64]
+        raw_client = str(payload.get("client") or "local")[:64]
+        client = self._local_effective_client(raw_client, account_user, admin)
         network = payload.get("network")
         items = payload.get("results")
         if not isinstance(items, list):
@@ -2203,7 +2333,7 @@ def _version() -> str:
 
             return version("proxgate")
         except Exception:                          # noqa: BLE001
-            return "0.4.2"
+            return "0.6.1"
 
 
 _FA_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
@@ -2282,7 +2412,10 @@ class PanelHandler(BaseHTTPRequestHandler):
 
     def _client_key(self) -> str:
         remote = self.address_string() or "?"
-        xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        # The nearest proxy appends the real peer at the END of the header;
+        # the first entry is client-controlled and must not choose the bucket.
+        parts = (self.headers.get("X-Forwarded-For") or "").split(",")
+        xff = parts[-1].strip() if parts else ""
         if xff and len(xff) <= 64:
             try:
                 import ipaddress
@@ -2293,6 +2426,63 @@ class PanelHandler(BaseHTTPRequestHandler):
             except ValueError:
                 pass
         return remote
+
+    def _guest_token(self, body=None) -> str:
+        raw = str(self.headers.get("X-Guest-Token") or "").strip()
+        if not raw and isinstance(body, dict):
+            raw = str(body.get("guest_token") or "").strip()
+        return raw[:256]
+
+    def _account_rate_keys(self, kind: str, username: str) -> list[str]:
+        remote = self._client_key()
+        try:
+            uname = accounts.username_key(str(username or ""))[:64]
+        except Exception:                          # noqa: BLE001
+            uname = str(username or "").strip().lower()[:64]
+        if kind in ("guest", "guest_rename"):
+            return ["acct:guest:%s" % remote]
+        keys = ["acct:ip:%s:%s" % (kind, remote)]
+        if uname:
+            keys.append("acct:user:%s:%s" % (kind, uname))
+        return keys
+
+    def _account_rate_gate(self, kind: str, username: str) -> int:
+        guard = getattr(self.server, "auth_guard", None)
+        if guard is None:
+            return 0
+        keys = self._account_rate_keys(kind, username)
+        if kind in ("guest", "guest_rename"):
+            window = _GUEST_CREATE_WINDOW_S
+            limit = _GUEST_CREATE_LIMIT
+            block_s = _GUEST_CREATE_BLOCK_S
+        else:
+            window = _ACCOUNT_FAIL_WINDOW_S
+            limit = _ACCOUNT_IP_LIMIT if keys and keys[0].startswith("acct:ip:") else _ACCOUNT_FAIL_LIMIT
+            block_s = _ACCOUNT_BLOCK_S
+        now = time.time()
+        with self.server.auth_lock:
+            for key in keys:
+                entry = guard.get(key)
+                if entry and float(entry.get("until") or 0) > now:
+                    return max(1, int(float(entry["until"]) - now))
+            for key in keys:
+                entry = guard.setdefault(key, {"fails": [], "until": 0.0})
+                fails = [t for t in entry.get("fails", []) if now - t < window]
+                fails.append(now)
+                per_key_limit = limit
+                if key.startswith("acct:user:"):
+                    per_key_limit = _ACCOUNT_FAIL_LIMIT
+                if key.startswith("acct:guest:"):
+                    per_key_limit = _GUEST_CREATE_LIMIT
+                if len(fails) >= per_key_limit:
+                    entry["until"] = now + block_s
+                    fails = []
+                entry["fails"] = fails
+            if len(guard) > 8192:
+                for old in [k for k, v in guard.items()
+                            if not v.get("fails") and float(v.get("until") or 0) <= now]:
+                    guard.pop(old, None)
+        return 0
 
     def _auth_blocked(self) -> bool:
         guard = getattr(self.server, "auth_guard", None)
@@ -2678,6 +2868,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     sort=(qs.get("sort") or ["latency"])[0],
                     secret_type=(qs.get("type") or [""])[0],
                     limit=limit_val, offset=offset_val,
+                    account_user=account_user, admin=is_admin,
                 ))
             if parsed.path == "/api/proxies/export":
                 qs = parse_qs(parsed.query)
@@ -2693,6 +2884,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     client=(qs.get("client") or [None])[0],
                     network=(qs.get("network") or [None])[0],
                     profile=(qs.get("profile") or [None])[0],
+                    account_user=account_user, admin=is_admin,
                 ))
             if parsed.path == "/api/local/proxies/candidates":
                 qs = parse_qs(parsed.query)
@@ -2704,13 +2896,15 @@ class PanelHandler(BaseHTTPRequestHandler):
                 force = (qs.get("force") or ["0"])[0] in ("1", "true", "yes")
                 return self._send_json(200, controller.proxy_local_candidates(
                     limit, offset, (qs.get("client") or [None])[0],
-                    (qs.get("network") or [None])[0], force))
+                    (qs.get("network") or [None])[0], force,
+                    account_user=account_user, admin=is_admin))
             if parsed.path == "/api/local/proxies/results":
                 qs = parse_qs(parsed.query)
                 return self._send_json(200, controller.proxy_local_results_view(
                     (qs.get("client") or [None])[0],
                     (qs.get("network") or [None])[0],
-                    (qs.get("profile") or [None])[0]))
+                    (qs.get("profile") or [None])[0],
+                    account_user=account_user, admin=is_admin))
             if parsed.path == "/api/local/proxies/catalog":
                 qs = parse_qs(parsed.query)
                 verified_raw = (qs.get("verified") or [""])[0].lower()
@@ -2734,6 +2928,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     sort=(qs.get("sort") or ["latency"])[0],
                     secret_type=(qs.get("type") or [""])[0],
                     limit=limit_val, offset=offset_val,
+                    account_user=account_user, admin=is_admin,
                 ))
             if parsed.path == "/api/local/proxies/export":
                 qs = parse_qs(parsed.query)
@@ -2749,6 +2944,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                     client=(qs.get("client") or [None])[0],
                     network=(qs.get("network") or [None])[0],
                     profile=(qs.get("profile") or [None])[0],
+                    account_user=account_user, admin=is_admin,
                 ))
             if parsed.path == "/api/local/account/available":
                 if not (is_admin or is_probe):
@@ -2854,7 +3050,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 qs = parse_qs(parsed.query)
                 tag = (qs.get("tag") or [""])[0]
                 try:
-                    return self._send_json(200, controller.local_link(tag))
+                    return self._send_json(200, controller.local_link(
+                        tag, account_user=account_user, admin=is_admin))
                 except LookupError as exc:
                     return self._send_json(404, {"ok": False, "error": str(exc)})
             if parsed.path == "/api/local/agent":
@@ -2935,13 +3132,31 @@ class PanelHandler(BaseHTTPRequestHandler):
                                "/api/local/account/guest", "/api/local/account/guest/rename"):
                 if not (is_admin or is_probe):
                     return self._send_json(403, {"ok": False, "error": "probe token required"})
+                kind_map = {
+                    "/api/local/account/register": "register",
+                    "/api/local/account/login": "login",
+                    "/api/local/account/guest": "guest",
+                    "/api/local/account/guest/rename": "guest_rename",
+                }
+                kind = kind_map[parsed.path]
+                gate_user = str(body.get("username") or body.get("client")
+                                or body.get("old_username") or "").strip()
+                retry = self._account_rate_gate(kind, gate_user)
+                if retry:
+                    return self._send_json(
+                        429, {"ok": False, "error": "too many account attempts; try again later"},
+                        extra_headers={"Retry-After": str(retry)})
+                token = self._guest_token(body)
                 if parsed.path == "/api/local/account/register":
-                    return self._send_json(200, controller.account_register(body))
+                    return self._send_json(200, controller.account_register(
+                        body, guest_token=token))
                 if parsed.path == "/api/local/account/login":
                     return self._send_json(200, controller.account_login(body))
                 if parsed.path == "/api/local/account/guest":
-                    return self._send_json(200, controller.account_guest(body))
-                return self._send_json(200, controller.guest_rename(body))
+                    return self._send_json(200, controller.account_guest(
+                        body, guest_token=token))
+                return self._send_json(200, controller.guest_rename(
+                    body, guest_token=token))
             if parsed.path.startswith("/api/local/account/"):
                 if not account_user:
                     return self._send_json(401, {"ok": False, "error": "account login required"})
@@ -2950,7 +3165,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 if parsed.path == "/api/local/account/rename":
                     return self._send_json(200, controller.account_rename(account_user, body))
                 if parsed.path == "/api/local/account/password":
-                    return self._send_json(200, controller.account_change_password(account_user, body))
+                    return self._send_json(200, controller.account_change_password(
+                        account_user, body, keep_token=self._user_token()))
                 if parsed.path == "/api/local/account/device":
                     return self._send_json(200, controller.account_device_add(account_user, body))
                 if parsed.path == "/api/local/account/device/rename":
@@ -2979,9 +3195,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, controller.blacklist_remove(tag))
             if parsed.path == "/api/local/results":
                 return self._send_json(200, controller.local_record_results(
-                    body, account_user=account_user, admin=is_admin))
+                    body, account_user=account_user, admin=is_admin,
+                    guest_token=self._guest_token(body)))
             if parsed.path == "/api/local/proxies/results":
-                return self._send_json(200, controller.proxy_local_record_results(body))
+                return self._send_json(200, controller.proxy_local_record_results(
+                    body, account_user=account_user, admin=is_admin))
             if parsed.path == "/api/proxies/refresh":
                 return self._send_json(200, controller.trigger_proxy_refresh())
             if parsed.path == "/api/proxies/speedtest":

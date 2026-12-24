@@ -18,6 +18,7 @@ On first start the legacy JSON files are migrated once and left untouched.
 from __future__ import annotations
 
 import copy
+import hmac
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ from datetime import datetime, timezone
 
 from . import accounts
 from . import geo
+from .telegram_proxy import test_working as proxy_test_working
 from . import networks
 
 logger = logging.getLogger("proxgate.store")
@@ -158,8 +160,12 @@ class Store:
                     "salt TEXT NOT NULL DEFAULT '', "
                     "iterations INTEGER NOT NULL DEFAULT 0, "
                     "is_registered INTEGER NOT NULL DEFAULT 0, "
+                    "guest_token_hash TEXT NOT NULL DEFAULT '', "
                     "created_at TEXT NOT NULL, "
                     "updated_at TEXT NOT NULL)")
+                cols = {row[1] for row in db.execute("PRAGMA table_info(users)").fetchall()}
+                if "guest_token_hash" not in cols:
+                    db.execute("ALTER TABLE users ADD COLUMN guest_token_hash TEXT NOT NULL DEFAULT ''")
                 db.execute(
                     "CREATE TABLE IF NOT EXISTS user_devices ("
                     "id INTEGER PRIMARY KEY AUTOINCREMENT, "
@@ -717,15 +723,21 @@ class Store:
                     return copy.deepcopy(latest.get("results") or {})
             return copy.deepcopy(self._state.get("local_results") or {})
 
-    def local_result_raw(self, tag: str) -> str:
-        """Raw share link stored with a previously successful local result."""
+    def local_result_raw(self, tag: str, *, allow_profile=None) -> str:
+        """Raw share link stored with a previously successful local result.
+
+        ``allow_profile(key)`` lets the panel skip profiles an anonymous
+        caller is not allowed to read (e.g. registered accounts).
+        """
         tag = str(tag or "").strip()
         if not tag:
             return ""
         with self._lock:
             clients = self._state.get("local_clients") or {}
-            for client in clients.values():
+            for key, client in clients.items():
                 if not isinstance(client, dict):
+                    continue
+                if allow_profile is not None and not allow_profile(key):
                     continue
                 entry = (client.get("results") or {}).get(tag)
                 if isinstance(entry, dict) and entry.get("raw"):
@@ -1114,79 +1126,268 @@ class Store:
                     self._persist_local_results_locked(key, replace_all=True)
         return len(set(affected))
 
+    def _rename_proxy_profiles_locked(self, old_client: str, new_client: str) -> int:
+        """Move Telegram-proxy local profiles along with an account rename."""
+        old = str(old_client or "").strip()
+        new = str(new_client or "").strip()
+        if not old or not new or old == new:
+            return 0
+        clients = self._meta_cache.get("proxy_clients") or {}
+        if not isinstance(clients, dict) or not clients:
+            return 0
+        old_keys: list[str] = []
+        affected: list[str] = []
+        for key in list(clients.keys()):
+            if key == old:
+                suffix = ""
+            elif key.startswith(old + "::"):
+                suffix = key[len(old):]
+            else:
+                continue
+            entry = clients.pop(key)
+            old_results = self._proxy_local.pop(key, None) or {}
+            if not isinstance(entry, dict):
+                continue
+            new_key = new + suffix
+            entry = dict(entry)
+            entry["client"] = new
+            entry["profile"] = new_key
+            lr = entry.get("last_run")
+            if isinstance(lr, dict):
+                lr = dict(lr)
+                lr["client"] = new
+                lr["profile"] = new_key
+                entry["last_run"] = lr
+            moved_results = {}
+            for pid, res in old_results.items():
+                if isinstance(res, dict):
+                    res = dict(res)
+                    res["client"] = new
+                    res["profile"] = new_key
+                moved_results[pid] = res
+            existing = clients.get(new_key)
+            if isinstance(existing, dict):
+                existing_results = dict(self._proxy_local.get(new_key) or {})
+                for pid, res in moved_results.items():
+                    prev = existing_results.get(pid)
+                    try:
+                        newer = float((res or {}).get("tested_epoch") or 0) >= float(
+                            (prev or {}).get("tested_epoch") or 0)
+                    except (TypeError, ValueError):
+                        newer = True
+                    if not isinstance(prev, dict) or newer:
+                        existing_results[pid] = res
+                self._proxy_local[new_key] = existing_results
+                try:
+                    if (float(((lr or {}).get("epoch")) or 0)
+                            > float((((existing.get("last_run") or {})).get("epoch")) or 0)):
+                        existing["last_run"] = lr
+                        existing["updated_at"] = entry.get("updated_at")
+                except (TypeError, ValueError):
+                    pass
+            else:
+                clients[new_key] = entry
+                self._proxy_local[new_key] = moved_results
+            old_keys.append(key)
+            affected.append(new_key)
+        if affected:
+            self._meta_cache["proxy_clients"] = clients
+            latest_key, latest = self._latest_proxy_client_locked()
+            if latest_key and isinstance(latest, dict):
+                self._meta_cache["proxy_last_run"] = copy.deepcopy(latest.get("last_run"))
+                self._persist_meta_key_locked("proxy_last_run", self._meta_cache["proxy_last_run"])
+            self._persist_meta_key_locked("proxy_clients", clients)
+            if self._db is not None:
+                try:
+                    with self._db:
+                        self._db.executemany(
+                            "DELETE FROM proxy_local_results WHERE profile_key = ?",
+                            [(k,) for k in old_keys])
+                        for key in set(affected):
+                            rows = [
+                                (key, pid, _dumps(entry),
+                                 float((entry or {}).get("tested_epoch") or 0))
+                                for pid, entry in (self._proxy_local.get(key) or {}).items()
+                            ]
+                            if rows:
+                                self._db.executemany(
+                                    "INSERT OR REPLACE INTO proxy_local_results"
+                                    "(profile_key, proxy_id, data, epoch) VALUES(?, ?, ?, ?)",
+                                    rows)
+                except sqlite3.Error as exc:
+                    logger.warning("proxy profile rename failed: %s", exc)
+        return len(set(affected))
+
+    def _backfill_profiles_owner_locked(self, username: str, user_id: int, *,
+                                        device_id: str | None = None,
+                                        device_name: str | None = None) -> int:
+        """Attach existing guest profiles to the account that just upgraded in place."""
+        name = str(username or "").strip()
+        if not name:
+            return 0
+        clients = self._state.get("local_clients") or {}
+        affected: list[str] = []
+        for key, entry in clients.items():
+            if not isinstance(entry, dict):
+                continue
+            if not (key == name or str(key).startswith(name + "::")):
+                continue
+            entry["user_id"] = int(user_id)
+            if device_id:
+                entry["device_id"] = device_id
+            if device_name:
+                entry["device_name"] = device_name
+            for res in (entry.get("results") or {}).values():
+                if isinstance(res, dict):
+                    res["user_id"] = int(user_id)
+                    if device_id:
+                        res["device_id"] = device_id
+                    if device_name:
+                        res["device_name"] = device_name
+            lr = entry.get("last_run")
+            if isinstance(lr, dict):
+                lr["user_id"] = int(user_id)
+                if device_id:
+                    lr["device_id"] = device_id
+                if device_name:
+                    lr["device_name"] = device_name
+            affected.append(key)
+        if affected:
+            self._persist_core_locked()
+            for key in affected:
+                self._persist_local_client_locked(key)
+                self._persist_local_results_locked(key, replace_all=True)
+        return len(affected)
+
     def ensure_guest(self, username: str, device_id: str = "",
-                     device_name: str = "", network: str = "") -> dict:
+                     device_name: str = "", network: str = "", *,
+                     guest_token: str = "", require_token: bool = False,
+                     issue_token: bool = False) -> dict:
         clean = accounts.validate_username(username)
         key = accounts.username_key(clean)
+        provided = str(guest_token or "").strip()
         now = _now_iso()
+        issued = ""
         with self._lock:
             db = self._require_account_db()
-            with db:
-                row = db.execute(
-                    "SELECT %s FROM users WHERE username_key = ?" % self._USER_COLS,
-                    (key,)).fetchone()
-                if row is not None:
-                    if row["is_registered"]:
-                        raise accounts.UsernameTaken(
-                            "این نام کاربری ثبت‌شده است؛ برای استفاده وارد شوید")
-                    user = self._user_public(row)
-                else:
+            row = db.execute(
+                "SELECT %s, guest_token_hash FROM users WHERE username_key = ?" % self._USER_COLS,
+                (key,)).fetchone()
+            if row is not None:
+                if row["is_registered"]:
+                    raise accounts.UsernameTaken(
+                        "این نام کاربری ثبت‌شده است؛ برای استفاده وارد شوید")
+                stored = str(row["guest_token_hash"] or "")
+                if stored:
+                    if provided:
+                        if not hmac.compare_digest(stored, accounts.token_hash(provided)):
+                            raise accounts.AuthError("شناسهٔ مهمان این نام کاربری معتبر نیست")
+                    elif require_token:
+                        raise accounts.AuthError(
+                            "این نام کاربری مهمان قبلاً ثبت شده است؛ شناسهٔ مهمان لازم است")
+                elif issue_token:
+                    issued = accounts.new_guest_token()
+                    with db:
+                        db.execute(
+                            "UPDATE users SET guest_token_hash = ?, updated_at = ? "
+                            "WHERE id = ?",
+                            (accounts.token_hash(issued), now, int(row["id"])))
+                user = self._user_public(row)
+            else:
+                if issue_token:
+                    issued = accounts.new_guest_token()
+                with db:
                     cur = db.execute(
                         "INSERT INTO users(username, username_key, is_registered, "
-                        "created_at, updated_at) VALUES(?, ?, 0, ?, ?)",
-                        (clean, key, now, now))
-                    user = self.get_user(cur.lastrowid)
+                        "guest_token_hash, created_at, updated_at) VALUES(?, ?, 0, ?, ?, ?)",
+                        (clean, key, accounts.token_hash(issued) if issued else "", now, now))
+                    user_id = int(cur.lastrowid)
+                user = self.get_user(user_id)
             device = None
             if device_id or device_name:
                 device = self._add_device_locked(
                     user["id"], device_id, device_name, network)
             user["device"] = device
+            if issued:
+                user["guest_token"] = issued
             return user
 
+    @staticmethod
+    def _verify_guest_upgrade(guest_token_hash: str, guest_token: str) -> None:
+        stored = str(guest_token_hash or "")
+        provided = str(guest_token or "").strip()
+        if not stored:
+            raise accounts.AuthError(
+                "برای ثبت‌نام این نام کاربری ابتدا هویت مهمان را از سرور دریافت کنید")
+        if not provided or not hmac.compare_digest(stored, accounts.token_hash(provided)):
+            raise accounts.AuthError("شناسهٔ مهمان برای ثبت‌نام این نام کاربری معتبر نیست")
+
     def register_user(self, username: str, password: str, device_id: str = "",
-                      device_name: str = "", network: str = "") -> dict:
+                      device_name: str = "", network: str = "",
+                      guest_token: str = "") -> dict:
         clean = accounts.validate_username(username)
         accounts.validate_password(password)
         key = accounts.username_key(clean)
         now = _now_iso()
+        # Validate the guest claim and whether the row exists before paying
+        # for PBKDF2; never hold the store lock while hashing.
+        with self._lock:
+            db = self._require_account_db()
+            pre = db.execute(
+                "SELECT is_registered, guest_token_hash FROM users WHERE username_key = ?",
+                (key,)).fetchone()
+            if pre is not None:
+                if pre["is_registered"]:
+                    raise accounts.UsernameTaken("این نام کاربری قبلاً ثبت شده است")
+                self._verify_guest_upgrade(pre["guest_token_hash"], guest_token)
+        pw_hash, salt, iterations = accounts.hash_password(password)
         with self._lock:
             db = self._require_account_db()
             row = db.execute(
-                "SELECT %s FROM users WHERE username_key = ?" % self._USER_COLS,
+                "SELECT %s, guest_token_hash FROM users WHERE username_key = ?" % self._USER_COLS,
                 (key,)).fetchone()
+            upgraded = row is not None
             old_display = ""
-            with db:
-                if row is not None:
-                    if row["is_registered"]:
-                        raise accounts.UsernameTaken("این نام کاربری قبلاً ثبت شده است")
-                    old_display = str(row["username"])
-                    pw_hash, salt, iterations = accounts.hash_password(password)
-                    db.execute(
-                        "UPDATE users SET username = ?, username_key = ?, "
-                        "password_hash = ?, salt = ?, iterations = ?, "
-                        "is_registered = 1, updated_at = ? WHERE id = ?",
-                        (clean, key, pw_hash, salt, iterations, now, int(row["id"])))
-                    user_id = int(row["id"])
-                else:
-                    pw_hash, salt, iterations = accounts.hash_password(password)
-                    cur = db.execute(
-                        "INSERT INTO users(username, username_key, password_hash, "
-                        "salt, iterations, is_registered, created_at, updated_at) "
-                        "VALUES(?, ?, ?, ?, ?, 1, ?, ?)",
-                        (clean, key, pw_hash, salt, iterations, now, now))
-                    user_id = int(cur.lastrowid)
+            try:
+                with db:
+                    if row is not None:
+                        if row["is_registered"]:
+                            raise accounts.UsernameTaken("این نام کاربری قبلاً ثبت شده است")
+                        self._verify_guest_upgrade(row["guest_token_hash"], guest_token)
+                        old_display = str(row["username"])
+                        db.execute(
+                            "UPDATE users SET username = ?, username_key = ?, "
+                            "password_hash = ?, salt = ?, iterations = ?, "
+                            "is_registered = 1, guest_token_hash = '', updated_at = ? "
+                            "WHERE id = ?",
+                            (clean, key, pw_hash, salt, iterations, now, int(row["id"])))
+                        user_id = int(row["id"])
+                    else:
+                        cur = db.execute(
+                            "INSERT INTO users(username, username_key, password_hash, "
+                            "salt, iterations, is_registered, created_at, updated_at) "
+                            "VALUES(?, ?, ?, ?, ?, 1, ?, ?)",
+                            (clean, key, pw_hash, salt, iterations, now, now))
+                        user_id = int(cur.lastrowid)
+            except sqlite3.IntegrityError:
+                raise accounts.UsernameTaken("این نام کاربری قبلاً ثبت شده است") from None
             user = self.get_user(user_id)
             device = None
             if device_id or device_name:
                 did = accounts.normalize_device_id(device_id, fallback_seed=device_name)
                 device = self._add_device_locked(user_id, did, device_name, network)
             moved = 0
+            if upgraded:
+                self._backfill_profiles_owner_locked(
+                    clean, user_id,
+                    device_id=device["device_id"] if device else None,
+                    device_name=device["device_name"] if device else None)
             if old_display and old_display != clean:
-                with self._lock:
-                    moved = self._rename_profiles_locked(
-                        old_display, clean, user_id=user_id,
-                        device_id=device["device_id"] if device else None,
-                        device_name=device["device_name"] if device else None)
+                moved = self._rename_profiles_locked(
+                    old_display, clean, user_id=user_id,
+                    device_id=device["device_id"] if device else None,
+                    device_name=device["device_name"] if device else None)
+                self._rename_proxy_profiles_locked(old_display, clean)
             user["device"] = device
             user["migrated_profiles"] = moved
             return user
@@ -1198,12 +1399,12 @@ class Store:
             row = db.execute(
                 "SELECT %s, password_hash, salt, iterations FROM users "
                 "WHERE username_key = ?" % self._USER_COLS, (key,)).fetchone()
-            if row is None or not row["is_registered"]:
-                raise accounts.AuthError("نام کاربری یا رمز عبور اشتباه است")
-            if not accounts.verify_password(
-                    password, row["password_hash"], row["salt"], row["iterations"]):
-                raise accounts.AuthError("نام کاربری یا رمز عبور اشتباه است")
-            return self._user_public(row)
+        if row is None or not row["is_registered"]:
+            raise accounts.AuthError("نام کاربری یا رمز عبور اشتباه است")
+        if not accounts.verify_password(
+                password, row["password_hash"], row["salt"], row["iterations"]):
+            raise accounts.AuthError("نام کاربری یا رمز عبور اشتباه است")
+        return self._user_public(row)
 
     def create_session(self, user_id: int, device_id: str = "",
                        ttl_days: int = accounts.SESSION_TTL_DAYS) -> dict:
@@ -1267,25 +1468,40 @@ class Store:
                     (accounts.token_hash(raw),))
                 return cur.rowcount > 0
 
-    def change_password(self, user_id: int, old_password: str, new_password: str) -> bool:
+    def change_password(self, user_id: int, old_password: str, new_password: str, *,
+                        keep_token: str = "") -> bool:
         accounts.validate_password(new_password)
         with self._lock:
             db = self._require_account_db()
             row = db.execute(
                 "SELECT password_hash, salt, iterations, is_registered "
                 "FROM users WHERE id = ?", (int(user_id),)).fetchone()
-            if row is None or not row["is_registered"]:
-                raise accounts.AuthError("حساب ثبت‌نام‌شده پیدا نشد")
-            if not accounts.verify_password(
-                    old_password, row["password_hash"], row["salt"], row["iterations"]):
-                raise accounts.AuthError("رمز عبور فعلی اشتباه است")
-            pw_hash, salt, iterations = accounts.hash_password(new_password)
-            now = _now_iso()
+        if row is None or not row["is_registered"]:
+            raise accounts.AuthError("حساب ثبت‌نام‌شده پیدا نشد")
+        if not accounts.verify_password(
+                old_password, row["password_hash"], row["salt"], row["iterations"]):
+            raise accounts.AuthError("رمز عبور فعلی اشتباه است")
+        pw_hash, salt, iterations = accounts.hash_password(new_password)
+        now = _now_iso()
+        with self._lock:
+            db = self._require_account_db()
+            current = db.execute(
+                "SELECT password_hash FROM users WHERE id = ?", (int(user_id),)).fetchone()
+            if current is None or str(current["password_hash"]) != str(row["password_hash"]):
+                raise accounts.AuthError("رمز عبور هم‌زمان تغییر کرد؛ دوباره تلاش کنید")
             with db:
                 db.execute(
                     "UPDATE users SET password_hash = ?, salt = ?, iterations = ?, "
                     "updated_at = ? WHERE id = ?",
                     (pw_hash, salt, iterations, now, int(user_id)))
+                keep_hash = accounts.token_hash(keep_token) if keep_token else ""
+                if keep_hash:
+                    db.execute(
+                        "DELETE FROM user_sessions WHERE user_id = ? AND token_hash <> ?",
+                        (int(user_id), keep_hash))
+                else:
+                    db.execute(
+                        "DELETE FROM user_sessions WHERE user_id = ?", (int(user_id),))
             return True
 
     def rename_user(self, user_id: int, new_username: str) -> dict:
@@ -1311,26 +1527,37 @@ class Store:
                     "WHERE id = ?", (clean, new_key, now, int(user_id)))
             if clean != old_display:
                 self._rename_profiles_locked(old_display, clean, user_id=int(user_id))
+                self._rename_proxy_profiles_locked(old_display, clean)
             return self.get_user(int(user_id))
 
     def rename_guest(self, old_username: str, new_username: str,
                      device_id: str = "", device_name: str = "",
-                     network: str = "") -> dict:
+                     network: str = "", *, guest_token: str = "") -> dict:
         old = str(old_username or "").strip()
         clean = accounts.validate_username(new_username)
         new_key = accounts.username_key(clean)
+        provided = str(guest_token or "").strip()
         now = _now_iso()
+        issued = ""
         with self._lock:
             db = self._require_account_db()
             new_row = db.execute(
                 "SELECT %s FROM users WHERE username_key = ?" % self._USER_COLS,
                 (new_key,)).fetchone()
             old_row = db.execute(
-                "SELECT %s FROM users WHERE username_key = ?" % self._USER_COLS,
+                "SELECT %s, guest_token_hash FROM users WHERE username_key = ?" % self._USER_COLS,
                 (accounts.username_key(old),)).fetchone() if old else None
             if old_row is not None and old_row["is_registered"]:
                 raise accounts.AccountError(
                     "این نام کاربری حساب ثبت‌شده دارد؛ ابتدا وارد شوید")
+            if old_row is not None:
+                stored = str(old_row["guest_token_hash"] or "")
+                if not stored:
+                    raise accounts.AuthError(
+                        "برای تغییر نام کاربری مهمان ابتدا هویت مهمان را از سرور دریافت کنید")
+                if not provided or not hmac.compare_digest(
+                        stored, accounts.token_hash(provided)):
+                    raise accounts.AuthError("شناسهٔ مهمان برای تغییر نام کاربری معتبر نیست")
             if new_row is not None:
                 if old_row is not None and int(new_row["id"]) == int(old_row["id"]):
                     user_id = int(new_row["id"])
@@ -1347,11 +1574,12 @@ class Store:
                             "WHERE id = ?", (clean, new_key, now, user_id))
                 else:
                     old_display = old
+                    issued = accounts.new_guest_token()
                     with db:
                         cur = db.execute(
                             "INSERT INTO users(username, username_key, is_registered, "
-                            "created_at, updated_at) VALUES(?, ?, 0, ?, ?)",
-                            (clean, new_key, now, now))
+                            "guest_token_hash, created_at, updated_at) VALUES(?, ?, 0, ?, ?, ?)",
+                            (clean, new_key, accounts.token_hash(issued), now, now))
                         user_id = int(cur.lastrowid)
             if new_row is not None and old_row is not None and int(new_row["id"]) == int(old_row["id"]):
                 old_display = str(old_row["username"])
@@ -1368,8 +1596,11 @@ class Store:
                     old_display, clean, user_id=user_id,
                     device_id=device["device_id"] if device else None,
                     device_name=device["device_name"] if device else None)
+                self._rename_proxy_profiles_locked(old_display, clean)
             user = self.get_user(user_id)
             user["device"] = device
+            if issued:
+                user["guest_token"] = issued
             return user
 
     def add_device(self, user_id: int, device_id: str, device_name: str = "",
@@ -1620,11 +1851,12 @@ class Store:
 
     @staticmethod
     def _proxy_working(entry: dict) -> bool:
-        """Working = real Telegram confirmation when present, else TCP ok."""
-        tg = (entry or {}).get("telegram_ok")
-        if isinstance(tg, bool):
-            return tg
-        return bool((entry or {}).get("ok"))
+        """Working = real Telegram confirmation when present, else TCP ok.
+
+        Delegates to the single classifier so a failed FakeTLS probe / probe
+        error is never counted as healthy.
+        """
+        return proxy_test_working(entry)
 
     @staticmethod
     def _proxy_counts(results: dict) -> dict:

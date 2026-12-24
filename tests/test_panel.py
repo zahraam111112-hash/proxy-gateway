@@ -990,3 +990,23 @@ def test_local_results_profile_key_selects_exact_device_network_profile(panel_en
         assert res2["profile"] == "phone-X::irancell"
         assert res2["network"] == "irancell"
         assert [r["tag"] for r in res2["results"]] == ["vless-2"]
+
+
+def test_auth_throttle_uses_rightmost_forwarded_for(panel_env, monkeypatch):
+    import base64 as _b64
+    _, base, *_ = panel_env
+    monkeypatch.setattr(panel, "_AUTH_FAIL_LIMIT", 2)
+    wrong = "Basic " + _b64.b64encode(b"admin:wrong").decode()
+    with httpx.Client(base_url=base) as client:
+        for first in ("198.51.100.1", "198.51.100.2"):
+            r = client.get("/api/status", headers={
+                "Authorization": wrong,
+                "X-Forwarded-For": "%s, 10.9.9.9" % first})
+            assert r.status_code == 401
+        blocked = client.get("/api/status", headers={
+            "Authorization": wrong, "X-Forwarded-For": "198.51.100.3, 10.9.9.9"})
+        assert blocked.status_code == 429
+        # a different real client appended by the proxy is a separate bucket
+        other = client.get("/api/status", headers={
+            "Authorization": wrong, "X-Forwarded-For": "1.2.3.4, 10.9.9.10"})
+        assert other.status_code == 401

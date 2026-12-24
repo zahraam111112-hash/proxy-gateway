@@ -109,7 +109,8 @@ tables alongside the existing local result tables:
 
 - `users` — display username, unique case-folded `username_key` (Unicode
   usernames such as Persian are accepted), PBKDF2-HMAC-SHA256 password hash +
-  random salt + iterations, `is_registered` flag (0 = guest, 1 = password set).
+  random salt + iterations, `is_registered` flag (0 = guest, 1 = password set),
+  and `guest_token_hash` (hash of the guest ownership token).
 - `user_devices` — one row per `(user_id, device_id)` with device name,
   last-seen time and last network; results also carry `device_id`/`device_name`
   metadata so the panel can show which machine tested each config.
@@ -118,10 +119,14 @@ tables alongside the existing local result tables:
 
 **Guest mode is the default.** Every installation gets a generated default
 username (`user-xxxxxx`, stored in `<data_dir>/identity.json`) and can use the
-system without any password. The username can be changed from the Windows GUI
+system without any password. When a guest is created the server returns a
+random **guest token** (stored in `identity.json`, only its SHA-256 hash is
+kept in SQLite); renaming a guest or upgrading it to a registered account
+requires that token, so the public probe token alone cannot claim or rename
+someone else's guest profile. The username can be changed from the Windows GUI
 (`تغییر نام کاربری`) or CLI; the server validates it against the database so a
 duplicate username is rejected (HTTP 409, case-insensitive) and migrates the
-old profile's results to the new username.
+old profile's results and proxy results to the new username.
 
 **Registering a password enables sync.** Setting a password on the default
 username upgrades that guest row in place (`is_registered=1`) and keeps its
@@ -137,10 +142,10 @@ exports. `GET /api/users` (panel admin only) lists users, devices and counts.
 | API (`/api/local/account/...`) | Auth | Purpose |
 |---|---|---|
 | `GET available?username=` | probe token/admin | DB uniqueness check |
-| `POST guest` | probe token/admin | ensure unique guest identity `{username, device_id, device_name, network}` |
-| `POST guest/rename` | probe token/admin | rename a guest username (409 on collision, migrates profiles) |
-| `POST register` | probe token/admin | upgrade/create registered account `{username, password, device_id, device_name, network}` → session token |
-| `POST login` | probe token/admin | verify password, add device → session token |
+| `POST guest` | probe token/admin | ensure unique guest identity `{username, device_id, device_name, network}`; returns `guest_token` when first bound |
+| `POST guest/rename` | probe token/admin + guest token | rename a guest username (409 on collision, migrates profiles) |
+| `POST register` | probe token/admin (+ guest token to upgrade an existing guest) | upgrade/create registered account `{username, password, device_id, device_name, network}` → session token |
+| `POST login` | probe token/admin | verify password, add device → session token (rate limited) |
 | `POST logout` | user token | revoke current session |
 | `GET me`, `GET devices` | user token | account + device list |
 | `GET results`, `GET export`, `GET export-items` | user token | all synced profiles across devices/networks |
@@ -148,12 +153,17 @@ exports. `GET /api/users` (panel admin only) lists users, devices and counts.
 | `POST device`, `POST device/rename`, `POST device/remove` | user token | add/rename/remove device metadata |
 
 App/CLI requests send the session token as `X-User-Token` (or
-`Authorization: Bearer …`). Registered usernames are protected: the public
-probe token alone can no longer read/write a registered profile (`401`); the
-Windows GUI, `local_probe.py` and the public account page attach the session
-token automatically. Passwords are never stored in GUI settings or the
-identity file; only the revocable session token is kept in the local
-`identity.json` so a device stays logged in. CLI:
+`Authorization: Bearer …`) and the guest ownership token as `X-Guest-Token`
+(also accepted in the JSON body). Registered usernames are protected: the
+public probe token alone cannot read, export, overwrite, list or pick by
+default any registered local or Telegram-proxy profile (`401`); the Windows
+GUI, `local_probe.py`, the public account page and the proxy mode attach the
+session token automatically. Login/register/guest creation are rate limited
+per client IP and username, PBKDF2 runs outside the state lock, password
+changes revoke all other sessions, and guest/proxy renames migrate profiles.
+Passwords are never stored in GUI settings or the identity file; only the
+revocable session token is kept in the local `identity.json` so a device stays
+logged in. CLI:
 
 ```bash
 # default guest identity (auto-generated username from identity.json)
@@ -855,7 +865,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-318 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
+360 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
 Telegram proxy parsing/collection/catalog refresh/SSRF guards and local proxy mode (panel + ProxGate Local),
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,
@@ -933,11 +943,17 @@ state, graceful shutdown, and the panel's auth/API/config/blacklist routes.
 - Auto-update requires HTTPS (plain HTTP is accepted only for loopback),
   a manifest with a valid 64-hex SHA-256 and a matching PE executable digest.
 - The gateway panel enforces HTTP Basic Auth with constant-time comparisons,
-  throttles repeated failed auth attempts per client IP, sanitizes the
-  `X-Forwarded-Prefix` header, keeps state-changing POSTs behind a custom
-  header, and serves security headers (CSP, `X-Frame-Options`,
-  `Referrer-Policy`, `Permissions-Policy`, `nosniff`; add HSTS at the TLS
-  proxy).
+  throttles repeated failed auth attempts per client IP (using the right-most
+  `X-Forwarded-For` hop appended by the trusted proxy, never the
+  client-controlled first entry), rate-limits account login/register/guest
+  actions, sanitizes the `X-Forwarded-Prefix` header, keeps state-changing
+  POSTs behind a custom header, and serves security headers (CSP,
+  `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `nosniff`; add
+  HSTS at the TLS proxy). Harvested links and proxy hostnames are resolved and
+  validated once, then all test/probe connections are pinned to the validated
+  IP (SNI/Host preserved) to close DNS-rebinding TOCTOU; guest profiles are
+  bound by a per-installation guest token and password changes revoke existing
+  sessions.
 - The public surface is deliberately small: `/local-client/*` only serves the
   download page, logo/font assets, `local_probe.py`, the update manifest and
   the uploaded build artifacts; `/api/local/*` requires the probe token and

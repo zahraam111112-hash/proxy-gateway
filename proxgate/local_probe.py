@@ -309,21 +309,24 @@ def auth_header(user: str, password: str) -> str:
 
 
 def auth_headers(user: str, password: str, token: str = "",
-                 user_token: str = "") -> dict:
+                 user_token: str = "", guest_token: str = "") -> dict:
     if token:
         headers = {"X-Probe-Token": token, "User-Agent": USER_AGENT}
     else:
         headers = {"Authorization": auth_header(user, password), "User-Agent": USER_AGENT}
     if user_token:
         headers["X-User-Token"] = str(user_token)
+    if guest_token:
+        headers["X-Guest-Token"] = str(guest_token)
     return headers
 
 
 def api_request(server: str, path: str, *, user: str, password: str,
                 timeout: float = 30.0, method: str = "GET", body: dict | None = None,
-                token: str = "", user_token: str = ""):
+                token: str = "", user_token: str = "",
+                guest_token: str = ""):
     url = server.rstrip("/") + path
-    headers = auth_headers(user, password, token, user_token)
+    headers = auth_headers(user, password, token, user_token, guest_token)
     data = None
     if body is not None:
         data = json.dumps(body).encode("utf-8")
@@ -431,6 +434,7 @@ def local_identity(data_dir: str) -> dict:
         "account_username": "",
         "account_token": "",
         "account_server": "",
+        "guest_token": "",
     }
     try:
         with open(path, encoding="utf-8") as handle:
@@ -452,6 +456,22 @@ def local_identity(data_dir: str) -> dict:
             pass
     return ident
 
+
+def save_local_identity(data_dir: str, ident: dict) -> dict:
+    """Persist the installation identity (including guest ownership token)."""
+    path = os.path.join(str(data_dir), "identity.json")
+    clean = {key: str(ident.get(key) or "") for key in (
+        "guest_username", "device_id", "device_name",
+        "account_username", "account_token", "account_server", "guest_token")}
+    try:
+        os.makedirs(str(data_dir), exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(clean, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return clean
 
 def find_browser(explicit: str | None = None) -> str | None:
     """Locate a Chromium-based browser (Chrome/Edge/Brave/Chromium)."""
@@ -2222,7 +2242,33 @@ def run_probe(args, password: str) -> int:
     device_name = str(getattr(args, "device_name", "") or "").strip()[:64] or client_name
     account_token = str(getattr(args, "account_token", "") or "").strip()
     account_password = str(getattr(args, "account_password", "") or "")
+    data_dir = args.cache_dir or default_data_dir()
+    local_ident = local_identity(data_dir)
+    guest_token = str(getattr(args, "guest_token", "") or local_ident.get("guest_token") or "").strip()
+
+    def _store_guest_token(value: str) -> None:
+        nonlocal guest_token
+        value = str(value or "").strip()
+        if value:
+            guest_token = value
+            local_ident["guest_token"] = value
+            save_local_identity(data_dir, local_ident)
+
+    def _acquire_guest() -> None:
+        resp = api_request(
+            server, "/api/local/account/guest", user=args.user, password=password,
+            token=token, timeout=60, method="POST",
+            body={"username": client_name, "guest_token": guest_token,
+                  "device_id": device_id, "device_name": device_name,
+                  "network": network})
+        _store_guest_token(str((resp or {}).get("guest_token") or "") if isinstance(resp, dict) else "")
+
     if account_password and not account_token:
+        if getattr(args, "register", False) and not guest_token:
+            try:
+                _acquire_guest()
+            except Exception:                  # noqa: BLE001 — register reports the real error
+                pass
         endpoint = ("/api/local/account/register" if getattr(args, "register", False)
                     else "/api/local/account/login")
         try:
@@ -2230,6 +2276,7 @@ def run_probe(args, password: str) -> int:
                 server, endpoint, user=args.user, password=password, token=token,
                 timeout=60, method="POST",
                 body={"username": client_name, "password": account_password,
+                      "guest_token": guest_token,
                       "device_id": device_id, "device_name": device_name,
                       "network": network})
             account_token = str(acct.get("token") or "")
@@ -2241,11 +2288,7 @@ def run_probe(args, password: str) -> int:
             return 2
     elif not account_token:
         try:
-            api_request(
-                server, "/api/local/account/guest", user=args.user, password=password,
-                token=token, timeout=60, method="POST",
-                body={"username": client_name, "device_id": device_id,
-                      "device_name": device_name, "network": network})
+            _acquire_guest()
         except Exception as exc:                   # noqa: BLE001
             print("guest identity failed for %r: %s\n"
                   "pick another username with --username or log in with "
@@ -2384,7 +2427,8 @@ def run_probe(args, password: str) -> int:
     payload = {"client": client_name, "username": client_name, "network": network,
                "device_id": device_id, "device_name": device_name, "results": results}
     reply = api_request(server, "/api/local/results", user=args.user, password=password,
-                        timeout=60, method="POST", body=payload, token=token, user_token=account_token)
+                        timeout=60, method="POST", body=payload, token=token,
+                        user_token=account_token, guest_token=guest_token)
     print("reported to panel: %s" % json.dumps(reply.get("last_run", {}), ensure_ascii=False), flush=True)
 
     if not args.no_export:

@@ -34,7 +34,7 @@ import webbrowser
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import accounts, local_probe, resources
+from . import accounts, local_probe, resources, telegram_proxy
 
 try:
     import qrcode
@@ -109,7 +109,7 @@ def app_version() -> str:
 
             return version("proxgate")
         except Exception:                          # noqa: BLE001
-            return "0.4.2"
+            return "0.6.1"
 
 
 def _dir_writable(path: str) -> bool:
@@ -728,11 +728,7 @@ _PROXY_TOKEN_CACHE: dict[str, tuple[float, str]] = {}
 _PROXY_TOKEN_TTL_S = 300.0
 
 def _proxy_working(entry: dict) -> bool:
-    entry = entry or {}
-    tg = entry.get("telegram_ok")
-    if isinstance(tg, bool):
-        return tg
-    return bool(entry.get("ok"))
+    return telegram_proxy.test_working(entry)
 
 def proxy_snapshot() -> dict:
     with PROXY_LOCK:
@@ -896,7 +892,8 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
         "fast_mbps": _clamp_float(body.get("fast_mbps", 2.0), "fast_mbps", 0.0, 200.0, 2.0),
     }
     creds = {"server": server, "token": token, "user": user, "password": password,
-             "account_token": account_token}
+             "account_token": account_token,
+             "guest_token": str(body.get("guest_token") or "").strip()}
     return params, creds
 
 
@@ -1319,7 +1316,8 @@ def parse_proxy_start_request(body: dict) -> tuple[dict, dict]:
     }
     auth = {"server": server, "token": str(body.get("token") or "").strip(),
             "user": str(body.get("user") or "admin").strip()[:64],
-            "password": str(body.get("password") or "")}
+            "password": str(body.get("password") or ""),
+            "account_token": str(body.get("account_token") or "").strip()}
     return params, auth
 
 def _public_proxy_token(server: str) -> str:
@@ -1355,6 +1353,8 @@ def _resolve_proxy_auth(server: str, auth: dict | None = None) -> dict:
             out["user"] = str(creds.get("user") or "admin")
         else:
             out["token"] = _public_proxy_token(server)
+        if creds.get("server") == server and not out.get("account_token"):
+            out["account_token"] = str(creds.get("account_token") or "")
     return out
 
 def _proxy_api(auth: dict, path: str, *, method: str = "GET",
@@ -1362,7 +1362,8 @@ def _proxy_api(auth: dict, path: str, *, method: str = "GET",
     return local_probe.api_request(
         auth["server"], path, user=auth.get("user") or "admin",
         password=auth.get("password") or "", token=auth.get("token") or "",
-        method=method, body=body, timeout=timeout)
+        method=method, body=body, timeout=timeout,
+        user_token=auth.get("account_token") or "")
 
 def run_proxy_job(params: dict, auth: dict) -> None:
     """Fetch local proxy candidates, run full MTProto/SPEED TEST, post results."""
@@ -4959,6 +4960,11 @@ class LocalHandler(BaseHTTPRequestHandler):
                 server = q("server") or str(getattr(self.server, "default_server", DEFAULT_SERVER))
                 auth = _resolve_proxy_auth(server, {
                     "token": q("token"), "user": q("user"), "password": q("password")})
+                if not auth.get("account_token"):
+                    token_client = q("client") or accounts.active_username(self._identity())
+                    account_token = self._account_token_for(server, token_client)
+                    if account_token:
+                        auth["account_token"] = account_token
                 if parsed.path == "/api/proxy/catalog":
                     forwarded = {}
                     for key in ("q", "kind", "status", "type", "source", "verified",
@@ -5011,16 +5017,39 @@ class LocalHandler(BaseHTTPRequestHandler):
                     password = str(body.get("password") or "")
                     endpoint = ("/api/local/account/register"
                                 if parsed.path.endswith("register") else "/api/local/account/login")
+                    network = str(body.get("network") or "unknown")
+                    guest_token = str(ident.get("guest_token") or "")
+                    payload = {"username": username, "password": password,
+                               "device_id": ident.get("device_id") or "",
+                               "device_name": ident.get("device_name") or "",
+                               "network": network}
+                    if parsed.path.endswith("register"):
+                        if not guest_token:
+                            # Upgrade of an existing guest row requires proof of
+                            # ownership; bind/retrieve it for this installation.
+                            try:
+                                g = _panel_account_call(
+                                    server, "/api/local/account/guest", method="POST",
+                                    body={"username": username,
+                                          "device_id": ident.get("device_id") or "",
+                                          "device_name": ident.get("device_name") or "",
+                                          "network": network})
+                                guest_token = str(g.get("guest_token") or "")
+                                if guest_token:
+                                    ident["guest_token"] = guest_token
+                                    self._save_identity(ident, server=server)
+                            except Exception:      # noqa: BLE001 — may already be registered
+                                pass
+                        if guest_token:
+                            payload["guest_token"] = guest_token
                     resp = _panel_account_call(
-                        server, endpoint, method="POST",
-                        body={"username": username, "password": password,
-                              "device_id": ident.get("device_id") or "",
-                              "device_name": ident.get("device_name") or "",
-                              "network": str(body.get("network") or "unknown")})
+                        server, endpoint, method="POST", body=payload)
                     ident["account_username"] = str(
                         (resp.get("user") or {}).get("username") or username)
                     ident["account_token"] = str(resp.get("token") or "")
                     ident["account_server"] = server
+                    if parsed.path.endswith("register"):
+                        ident["guest_token"] = ""
                     self._save_identity(ident, server=server)
                     return self._send_json(200, {
                         "ok": True, "identity": public_identity(ident),
@@ -5042,6 +5071,7 @@ class LocalHandler(BaseHTTPRequestHandler):
                     if (not ident.get("guest_username") or accounts.username_key(
                             str(ident.get("guest_username") or "")) == accounts.username_key(old_account)):
                         ident["guest_username"] = accounts.default_username()
+                        ident["guest_token"] = ""
                     self._save_identity(ident, server=server)
                     return self._send_json(200, {"ok": True,
                                                  "identity": public_identity(ident)})
@@ -5056,15 +5086,36 @@ class LocalHandler(BaseHTTPRequestHandler):
                             (resp.get("user") or {}).get("username") or new_name)
                         ident["account_server"] = server
                     else:
+                        network = str(body.get("network") or "unknown")
+                        guest_token = str(ident.get("guest_token") or "")
+                        if not guest_token and ident.get("guest_username"):
+                            # Legacy identity without a guest token: bind one
+                            # through the guest endpoint before renaming.
+                            try:
+                                g = _panel_account_call(
+                                    server, "/api/local/account/guest", method="POST",
+                                    body={"username": ident.get("guest_username") or "",
+                                          "device_id": ident.get("device_id") or "",
+                                          "device_name": ident.get("device_name") or "",
+                                          "network": network})
+                                guest_token = str(g.get("guest_token") or "")
+                                if guest_token:
+                                    ident["guest_token"] = guest_token
+                            except Exception:      # noqa: BLE001
+                                pass
                         resp = _panel_account_call(
                             server, "/api/local/account/guest/rename", method="POST",
                             body={"old_username": ident.get("guest_username") or "",
                                   "new_username": new_name,
+                                  "guest_token": guest_token,
                                   "device_id": ident.get("device_id") or "",
                                   "device_name": ident.get("device_name") or "",
-                                  "network": str(body.get("network") or "unknown")})
+                                  "network": network})
                         ident["guest_username"] = str(
                             (resp.get("user") or {}).get("username") or new_name)
+                        new_gt = str(resp.get("guest_token") or "")
+                        if new_gt:
+                            ident["guest_token"] = new_gt
                     self._save_identity(ident, server=server)
                     return self._send_json(200, {"ok": True,
                                                  "identity": public_identity(ident)})
@@ -5109,20 +5160,28 @@ class LocalHandler(BaseHTTPRequestHandler):
                     str(request_body.get("server") or "").strip().rstrip("/"), requested)
                 if account_token:
                     request_body["account_token"] = account_token
+            if not str(request_body.get("guest_token") or "").strip():
+                request_body["guest_token"] = str(ident.get("guest_token") or "")
             try:
                 params, creds = parse_start_request(request_body)
             except ValueError as exc:
                 return self._send_json(400, {"ok": False, "error": str(exc)})
             if not creds.get("account_token"):
                 try:
-                    local_probe.api_request(
+                    guest_resp = local_probe.api_request(
                         params["server"], "/api/local/account/guest",
                         user=creds["user"], password=creds["password"],
                         token=creds["token"], timeout=20, method="POST",
                         body={"username": params["username"],
+                              "guest_token": str(creds.get("guest_token") or ""),
                               "device_id": params["device_id"],
                               "device_name": params["device_name"],
                               "network": params["network"]})
+                    new_guest_token = str((guest_resp or {}).get("guest_token") or "")
+                    if new_guest_token:
+                        ident["guest_token"] = new_guest_token
+                        self._save_identity(ident)
+                        creds["guest_token"] = new_guest_token
                 except Exception as exc:           # noqa: BLE001
                     status = _account_http_status(exc)
                     return self._send_json(status, {
@@ -5193,6 +5252,10 @@ class LocalHandler(BaseHTTPRequestHandler):
             try:
                 params, auth = parse_proxy_start_request(body)
                 auth = _resolve_proxy_auth(auth["server"], auth)
+                if not auth.get("account_token"):
+                    account_token = self._account_token_for(auth["server"], params["client"])
+                    if account_token:
+                        auth["account_token"] = account_token
             except ValueError as exc:
                 return self._send_json(400, {"ok": False, "error": str(exc)})
             except Exception as exc:           # noqa: BLE001

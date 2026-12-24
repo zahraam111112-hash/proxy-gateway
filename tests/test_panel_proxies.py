@@ -313,3 +313,49 @@ def test_proxy_panel_speed_metrics_filters_exports_speedtest_and_page(proxy_pane
         assert out["proxy_timeout_s"] == 3.0
         assert out["proxy_sources"] == [{"name": "custom", "url": "https://example.test/p.txt",
                                          "format": "text", "verified": False}]
+
+
+def test_local_proxy_endpoints_enforce_registered_profile_ownership(proxy_panel):
+    controller, base, store, _ = proxy_panel
+    user = store.register_user("victim-proxy", "pass-1234", "pc", "PC", "wifi")
+    store.record_proxy_local_results(
+        "victim-proxy",
+        [{"id": "p1", "ok": True, "telegram_ok": True,
+          "latency_ms": 15.0, "speed_ms": 45.0}],
+        "wifi")
+    sess = store.create_session(user["id"], "pc")
+    token_headers = {"X-Probe-Token": "tok123"}
+    post_headers = {**token_headers, "X-Requested-With": "proxgate-panel"}
+    with httpx.Client(base_url=base) as client:
+        for path in (
+            "/api/local/proxies/results?client=victim-proxy&network=wifi",
+            "/api/local/proxies/results?profile=victim-proxy::wifi",
+            "/api/local/proxies/results?client=victim-proxy::wifi",
+            "/api/local/proxies/catalog?client=victim-proxy::wifi",
+            "/api/local/proxies/candidates?client=victim-proxy&network=wifi",
+            "/api/local/proxies/catalog?client=victim-proxy&network=wifi",
+            "/api/local/proxies/catalog?profile=victim-proxy::wifi",
+            "/api/local/proxies/export?format=tg&scope=all&profile=victim-proxy::wifi",
+        ):
+            assert client.get(base + path, headers=token_headers).status_code == 401, path
+        r = client.post(base + "/api/local/proxies/results", headers=post_headers,
+                        json={"client": "victim-proxy", "network": "wifi",
+                              "results": [{"id": "p2", "ok": True}]})
+        assert r.status_code == 401
+        view = client.get(base + "/api/local/proxies/results", headers=token_headers).json()
+        assert view["profile"] != "victim-proxy::wifi"
+        assert all(c["key"] != "victim-proxy::wifi" for c in view["profile_clients"])
+        # the logged-in owner still sees their own profile (client forced)
+        own = client.get(
+            base + "/api/local/proxies/results?network=wifi",
+            headers={**token_headers, "X-User-Token": sess["token"]}).json()
+        assert own["client"] == "victim-proxy"
+        assert own["profile"] == "victim-proxy::wifi"
+        assert own["summary"]["tested"] == 1
+        # and cannot overwrite someone else's profile with their session token
+        r = client.post(
+            base + "/api/local/proxies/results",
+            headers={**post_headers, "X-User-Token": sess["token"]},
+            json={"client": "Legion", "network": "wifi",
+                  "results": [{"id": "p2", "ok": True}]})
+        assert r.status_code == 401

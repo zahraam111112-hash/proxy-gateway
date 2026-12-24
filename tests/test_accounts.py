@@ -85,8 +85,9 @@ def test_store_profile_keeps_username_separate_from_device_name(tmp_path):
 def test_store_guest_default_username_rename_and_uniqueness(tmp_path):
     path = str(tmp_path / "status.json")
     store = Store(path)
-    alice = store.ensure_guest("user-alice", "pc-1", "Laptop", "wifi")
+    alice = store.ensure_guest("user-alice", "pc-1", "Laptop", "wifi", issue_token=True)
     assert alice["username"] == "user-alice" and alice["is_registered"] is False
+    assert alice.get("guest_token")
     assert store.username_available("user-alice") is False
     assert store.username_available("USER-ALICE") is False       # case-insensitive
     assert store.username_available("user-bob") is True
@@ -94,7 +95,10 @@ def test_store_guest_default_username_rename_and_uniqueness(tmp_path):
     store.record_local_results(
         "user-alice", [{"tag": "t1", "ok": True, "connected": True}], "wifi",
         device_id="pc-1", device_name="Laptop", username="user-alice")
-    renamed = store.rename_guest("user-alice", "user-bob", "pc-1", "Laptop", "wifi")
+    with pytest.raises(accounts.AuthError):
+        store.rename_guest("user-alice", "user-bob", "pc-1", "Laptop", "wifi")
+    renamed = store.rename_guest("user-alice", "user-bob", "pc-1", "Laptop", "wifi",
+                                 guest_token=alice["guest_token"])
     assert renamed["username"] == "user-bob"
     assert store.username_available("user-alice") is True
     assert store.username_available("user-bob") is False
@@ -111,14 +115,18 @@ def test_store_guest_default_username_rename_and_uniqueness(tmp_path):
     with pytest.raises(accounts.UsernameTaken):
         reloaded.ensure_guest("REGISTERED-1", "pc-3", "PC3", "wifi")
     with pytest.raises(accounts.UsernameTaken):
-        reloaded.rename_guest("user-bob", "registered-1", "pc-1", "Laptop", "wifi")
+        reloaded.rename_guest("user-bob", "registered-1", "pc-1", "Laptop", "wifi",
+                              guest_token=alice["guest_token"])
 
 
 def test_store_register_upgrade_login_sessions_and_password(tmp_path):
     store = Store(str(tmp_path / "status.json"))
-    guest = store.ensure_guest("user-cara", "pc", "Desktop", "wifi")
+    guest = store.ensure_guest("user-cara", "pc", "Desktop", "wifi", issue_token=True)
     store.record_local_results("user-cara", [{"tag": "t1", "ok": True}], "wifi")
-    reg = store.register_user("user-cara", "pass-1234", "pc", "Desktop", "wifi")
+    with pytest.raises(accounts.AuthError):
+        store.register_user("user-cara", "pass-1234", "pc", "Desktop", "wifi")
+    reg = store.register_user("user-cara", "pass-1234", "pc", "Desktop", "wifi",
+                              guest_token=guest["guest_token"])
     assert reg["id"] == guest["id"] and reg["is_registered"] is True
     assert store.find_user("USER-CARA")["is_registered"] is True
     # profile data from guest stays attached to the upgraded account
@@ -138,16 +146,22 @@ def test_store_register_upgrade_login_sessions_and_password(tmp_path):
     with pytest.raises(accounts.AuthError):
         store.verify_user_password("user-cara", "pass-1234")
     assert store.verify_user_password("user-cara", "new-pass-9")["id"] == user["id"]
-    assert store.logout_token(s1["token"]) is True
+    # changing the password revokes every existing session token
     assert store.authenticate_token(s1["token"]) is None
-    assert store.authenticate_token(s2["token"])["id"] == user["id"]
+    assert store.authenticate_token(s2["token"]) is None
+    assert store.logout_token(s1["token"]) is False
+    s3 = store.create_session(user["id"], "phone")
+    # keep_token preserves only the caller's own session
+    store.change_password(user["id"], "new-pass-9", "third-pass-1",
+                          keep_token=s3["token"])
+    assert store.authenticate_token(s3["token"])["id"] == user["id"]
     # expired session rejected
     with store._lock:
         with store._db:
             store._db.execute(
                 "UPDATE user_sessions SET expires_at = ? WHERE token_hash = ?",
-                (time.time() - 5, accounts.token_hash(s2["token"])))
-    assert store.authenticate_token(s2["token"]) is None
+                (time.time() - 5, accounts.token_hash(s3["token"])))
+    assert store.authenticate_token(s3["token"]) is None
 
 
 def test_store_devices_and_cross_device_shared_profile(tmp_path):
@@ -313,6 +327,8 @@ def test_panel_account_register_login_sync_and_isolation(acct_panel):
         assert r.status_code == 200
         guest = r.json()
         assert guest["user"]["username"] == "user-1" and guest["registered"] is False
+        guest_token = guest["guest_token"]
+        assert guest_token
         avail = client.get(base + "/api/local/account/available?username=user-1",
                            headers=_probe_headers())
         assert avail.json()["available"] is False
@@ -329,6 +345,7 @@ def test_panel_account_register_login_sync_and_isolation(acct_panel):
         # register that guest username with a password (upgrade, keeps guest results)
         r = client.post(base + "/api/local/account/register", headers=_probe_headers(),
                         json={"username": "user-1", "password": "apple-1234",
+                              "guest_token": guest_token,
                               "device_id": "pc-1", "device_name": "Laptop",
                               "network": "wifi"})
         assert r.status_code == 200, r.text
@@ -443,10 +460,16 @@ def test_panel_account_register_login_sync_and_isolation(acct_panel):
                         headers=_probe_headers(user_token=pc_token),
                         json={"old_password": "apple-1234", "new_password": "banana-5678"})
         assert r.status_code == 200
+        # the caller's own session survives, the phone session is revoked
+        assert client.get(base + "/api/local/account/me",
+                          headers=_probe_headers(user_token=pc_token)).status_code == 200
+        assert client.get(base + "/api/local/account/me",
+                          headers=_probe_headers(user_token=phone_token)).status_code == 401
         r = client.post(base + "/api/local/account/login", headers=_probe_headers(),
                         json={"username": "user-1", "password": "banana-5678",
                               "device_id": "pc-2", "device_name": "Second PC"})
         assert r.status_code == 200
+        fresh_token = r.json()["token"]
         r = client.post(base + "/api/local/account/rename",
                         headers=_probe_headers(user_token=pc_token),
                         json={"username": "user-renamed"})
@@ -457,24 +480,33 @@ def test_panel_account_register_login_sync_and_isolation(acct_panel):
         assert r.status_code == 200
         assert any(x["tag"] == "pc-ok" for x in r.json()["results"])
         assert r.json()["user"]["username"] == "user-renamed"
-        # guest rename uniqueness with DB
-        client.post(base + "/api/local/account/guest", headers=_probe_headers(),
-                    json={"username": "guest-one", "device_id": "g1",
-                          "device_name": "G1", "network": "wifi"})
+        # guest rename requires the guest token and enforces uniqueness
+        g1 = client.post(base + "/api/local/account/guest", headers=_probe_headers(),
+                         json={"username": "guest-one", "device_id": "g1",
+                               "device_name": "G1", "network": "wifi"}).json()
+        g1_token = g1["guest_token"]
+        assert g1_token
+        # without the guest token the rename is rejected
+        r = client.post(base + "/api/local/account/guest/rename", headers=_probe_headers(),
+                        json={"old_username": "guest-one", "new_username": "guest-two",
+                              "device_id": "g1", "device_name": "G1", "network": "wifi"})
+        assert r.status_code == 401
         r = client.post(base + "/api/local/account/guest/rename", headers=_probe_headers(),
                         json={"old_username": "guest-one", "new_username": "USER-RENAMED",
+                              "guest_token": g1_token,
                               "device_id": "g1", "device_name": "G1", "network": "wifi"})
         assert r.status_code == 409
         r = client.post(base + "/api/local/account/guest/rename", headers=_probe_headers(),
                         json={"old_username": "guest-one", "new_username": "guest-two",
+                              "guest_token": g1_token,
                               "device_id": "g1", "device_name": "G1", "network": "wifi"})
         assert r.status_code == 200 and r.json()["user"]["username"] == "guest-two"
         # logout invalidates the token
         r = client.post(base + "/api/local/account/logout",
-                        headers=_probe_headers(user_token=phone_token), json={})
+                        headers=_probe_headers(user_token=fresh_token), json={})
         assert r.status_code == 200
         r = client.get(base + "/api/local/account/me",
-                       headers=_probe_headers(user_token=phone_token))
+                       headers=_probe_headers(user_token=fresh_token))
         assert r.status_code == 401
         # admin users view lists registered and guest users with devices
         r = client.get(base + "/api/users", headers=_admin())
@@ -528,6 +560,7 @@ def test_local_probe_headers_identity_file_and_guest_api(acct_panel):
         body={"username": ident1["guest_username"], "device_id": ident1["device_id"],
               "device_name": ident1["device_name"], "network": "wifi"})
     assert res["ok"] is True and res["user"]["username"] == ident1["guest_username"]
+    assert res.get("guest_token")
     r = local_probe.api_request(
         base, "/api/local/results?client=%s&network=wifi" % ident1["guest_username"],
         user="admin", password="", token="tok-accounts", timeout=10)
@@ -537,6 +570,7 @@ def test_local_probe_headers_identity_file_and_guest_api(acct_panel):
         base, "/api/local/account/register", user="admin", password="",
         token="tok-accounts", timeout=10, method="POST",
         body={"username": ident1["guest_username"], "password": "probe-pass-1",
+              "guest_token": res["guest_token"],
               "device_id": ident1["device_id"], "device_name": ident1["device_name"],
               "network": "wifi"})
     token = account["token"]
@@ -790,3 +824,132 @@ def test_panel_public_account_page_prefix_and_admin_ui(acct_panel):
         assert "usersTable" in admin_page.text and "loadUsers" in admin_page.text
         assert "local-client/account/" in admin_page.text
         assert client.get(base + "/api/users").status_code == 401
+
+
+def test_panel_guest_token_prevents_takeover_and_blocks_client_listing(acct_panel):
+    controller, base, store = acct_panel
+    with httpx.Client(base_url=base) as client:
+        body = {"username": "guest-victim", "device_id": "g-pc",
+                "device_name": "Guest PC", "network": "wifi"}
+        r = client.post(base + "/api/local/account/guest",
+                        headers=_probe_headers(), json=body)
+        assert r.status_code == 200 and r.json().get("guest_token")
+        guest_token = r.json()["guest_token"]
+        post_headers = {**_probe_headers(), "X-Requested-With": "proxgate-panel"}
+        r = client.post(base + "/api/local/results", headers=post_headers, json={
+            "client": "guest-victim", "network": "wifi",
+            "results": [{"tag": "g-ok", "ok": True, "connected": True,
+                         "raw": "vless://g@1.1.1.1:443#g"}]})
+        assert r.status_code == 200, r.text
+        # re-claiming / renaming / registering the existing guest without its
+        # ownership token is refused; a wrong token is refused too
+        for path, extra in (
+            ("/api/local/account/guest", {}),
+            ("/api/local/account/guest", {"guest_token": "wrong"}),
+            ("/api/local/account/guest/rename",
+             {"old_username": "guest-victim", "new_username": "stolen"}),
+            ("/api/local/account/guest/rename",
+             {"old_username": "guest-victim", "new_username": "stolen",
+              "guest_token": "wrong"}),
+            ("/api/local/account/register",
+             {"username": "guest-victim", "password": "hijack-pass"}),
+            ("/api/local/account/register",
+             {"username": "guest-victim", "password": "hijack-pass",
+              "guest_token": "wrong"}),
+        ):
+            r = client.post(base + path, headers=_probe_headers(),
+                            json={**body, **extra})
+            assert r.status_code == 401, (path, extra, r.text)
+        # the legitimate owner upgrades using the token from /account/guest
+        r = client.post(base + "/api/local/account/register", headers=_probe_headers(),
+                        json={"username": "guest-victim", "password": "owner-pass-1",
+                              "guest_token": guest_token, "device_id": "g-pc",
+                              "device_name": "Guest PC", "network": "wifi"})
+        assert r.status_code == 200, r.text
+        assert r.json()["registered"] is True
+        owner_token = r.json()["token"]
+        # registered profile is hidden from public probe callers (no listing,
+        # no implicit default-profile leak)
+        assert client.get(base + "/api/local/results", headers=_probe_headers()).json()["results"] == []
+        assert client.get(base + "/api/local/results?client=guest-victim&network=wifi",
+                          headers=_probe_headers()).status_code == 401
+        r = client.get(base + "/api/local/results?network=wifi",
+                       headers=_probe_headers(user_token=owner_token))
+        assert r.status_code == 200 and any(x["tag"] == "g-ok" for x in r.json()["results"])
+
+
+def test_panel_probe_token_cannot_read_registered_local_profiles(acct_panel):
+    controller, base, store = acct_panel
+    user = store.register_user("victim-reg", "pass-1234", "pc1", "PC1", "wifi")
+    store.record_local_results(
+        "victim-reg",
+        [{"tag": "secret-tag", "ok": True, "connected": True,
+          "raw": "vless://secret@1.2.3.4:443#x"}],
+        "wifi", user_id=user["id"], device_id="pc1", device_name="PC1",
+        username="victim-reg")
+    with httpx.Client(base_url=base) as client:
+        h = _probe_headers()
+        assert client.get(base + "/api/local/results?client=victim-reg&network=wifi",
+                          headers=h).status_code == 401
+        assert client.get(base + "/api/local/results?profile=victim-reg::wifi",
+                          headers=h).status_code == 401
+        assert client.get(base + "/api/local/results?client=victim-reg::wifi",
+                          headers=h).status_code == 401
+        assert client.get(base + "/api/local/results?client=victim-reg::wifi&network=wifi",
+                          headers=h).status_code == 401
+        data = client.get(base + "/api/local/results", headers=h).json()
+        assert data["results"] == [] and data["clients"] == []
+        exp = client.get(base + "/api/local/export?format=plain&category=connected",
+                         headers=h).json()
+        assert exp["count"] == 0 and "vless://secret@" not in exp["content"]
+        assert client.get(base + "/api/local/export?format=plain&category=connected"
+                          "&profile=victim-reg::wifi", headers=h).status_code == 401
+        assert client.get(base + "/api/local/export-items?category=connected"
+                          "&profile=victim-reg::wifi", headers=h).status_code == 401
+        assert client.get(base + "/api/local/retest_candidates"
+                          "?profile=victim-reg::wifi", headers=h).status_code == 401
+        assert client.get(base + "/api/local/link?tag=secret-tag",
+                          headers=h).status_code == 404
+        # admin keeps full access
+        admin_link = client.get(base + "/api/local/link?tag=secret-tag", headers=_admin())
+        assert admin_link.status_code == 200 and admin_link.json()["raw"].startswith("vless://secret@")
+        admin_exp = client.get(base + "/api/local/export?format=plain&category=connected"
+                               "&client=victim-reg&network=wifi", headers=_admin()).json()
+        assert admin_exp["count"] == 1 and "vless://secret@" in admin_exp["content"]
+
+
+def test_panel_account_login_has_rate_limit(acct_panel):
+    controller, base, store = acct_panel
+    store.register_user("lock-user", "correct-pass", "pc", "PC", "wifi")
+    with httpx.Client(base_url=base) as client:
+        for _ in range(panel._ACCOUNT_FAIL_LIMIT):
+            r = client.post(base + "/api/local/account/login", headers=_probe_headers(),
+                            json={"username": "lock-user", "password": "wrong-pass"})
+            assert r.status_code == 401, r.text
+        blocked = client.post(base + "/api/local/account/login", headers=_probe_headers(),
+                              json={"username": "lock-user", "password": "correct-pass"})
+        assert blocked.status_code == 429
+        assert "Retry-After" in blocked.headers
+
+
+def test_store_upgrade_backfills_devices_and_rename_migrates_proxy_profiles(tmp_path):
+    path = str(tmp_path / "status.json")
+    store = Store(path)
+    guest = store.ensure_guest("user-mig", "pc", "PC", "wifi", issue_token=True)
+    store.record_local_results(
+        "user-mig", [{"tag": "t1", "ok": True, "connected": True, "speed_mbps": 3.0}],
+        "wifi", device_id="pc", device_name="PC", username="user-mig")
+    store.record_proxy_local_results(
+        "user-mig", [{"id": "p1", "ok": True, "telegram_ok": True, "latency_ms": 20.0}],
+        "wifi")
+    reg = store.register_user("user-mig", "pass-1234", "pc", "PC", "wifi",
+                              guest_token=guest["guest_token"])
+    devices = {d["device_id"]: d for d in store.list_devices(reg["id"])}
+    assert devices["pc"]["networks"] == ["wifi"]
+    assert devices["pc"]["counts"]["connected"] == 1
+    store.rename_user(reg["id"], "user-mig2")
+    assert "p1" in store.proxy_local_results("user-mig2", "wifi", strict=True)
+    assert store.proxy_local_results("user-mig", "wifi", strict=True) == {}
+    reloaded = Store(path)
+    assert "p1" in reloaded.proxy_local_results("user-mig2", "wifi", strict=True)
+    assert "t1" in reloaded.local_results("user-mig2", "wifi")
