@@ -54,6 +54,7 @@ SETTINGS_FILENAME = "settings.json"
 SAVED_SETTING_KEYS = (
     "server", "client", "device_name", "network", "limit", "offset", "concurrency",
     "min_speed", "fast_mbps", "timeout", "speed_bytes", "speed_timeout",
+    "auto_speed", "speed_min_bytes", "stability_attempts", "stability_interval",
     "goal", "goal_count", "max_total",
 )
 MODE_LABELS = {
@@ -70,6 +71,7 @@ GOAL_LABELS = {
     "gemini": "کانفیگ متصل با جمینای",
     "fast_gemini": "کانفیگ جمینای سریع (سرعت بالا)",
     "clean_ip": "کانفیگ متصل با IP تمیز Cloudflare",
+    "stable": "کانفیگ پایدار (حتی با سرعت کم)",
 }
 DEFAULT_GOAL = "connected"
 DEFAULT_GOAL_COUNT = 10
@@ -95,6 +97,8 @@ def result_matches_goal(result: dict, goal: str) -> bool:
         return bool(connected and result.get("fast") and result.get("gemini_ok"))
     if goal == "clean_ip":
         return bool(connected and (result.get("cf_variant") or result.get("clean_ip")))
+    if goal == "stable":
+        return bool(result.get("stable"))
     return connected
 
 
@@ -196,7 +200,10 @@ def load_saved_settings(data_dir: str) -> dict:
     out = {}
     for key in SAVED_SETTING_KEYS:
         value = data.get(key)
-        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        if key == "auto_speed":
+            if isinstance(value, bool):
+                out[key] = value
+        elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
             out[key] = value
     return out
 
@@ -207,7 +214,10 @@ def save_saved_settings(data_dir: str, body: dict) -> None:
     values = {}
     for key in SAVED_SETTING_KEYS:
         value = body.get(key)
-        if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        if key == "auto_speed":
+            if isinstance(value, bool):
+                values[key] = value
+        elif isinstance(value, (str, int, float)) and not isinstance(value, bool):
             values[key] = value if not isinstance(value, str) else value[:500]
     try:
         os.makedirs(data_dir, exist_ok=True)
@@ -890,6 +900,14 @@ def parse_start_request(body: dict) -> tuple[dict, dict]:
         "speed_timeout_s": _clamp_float(body.get("speed_timeout", 12.0), "speed_timeout", 2.0, 90.0, 12.0),
         "min_speed_mbps": _clamp_float(body.get("min_speed", 0.5), "min_speed", 0.0, 100.0, 0.5),
         "fast_mbps": _clamp_float(body.get("fast_mbps", 2.0), "fast_mbps", 0.0, 200.0, 2.0),
+        "auto_speed": bool(body.get("auto_speed")),
+        "speed_min_bytes": _clamp_int(body.get("speed_min_bytes", 65536), "speed_min_bytes", 1024, 10_000_000, 65536),
+        "speed_sample_s": _clamp_float(body.get("speed_sample_s", local_probe.LOCAL_SPEED_SAMPLE_S),
+                                       "speed_sample_s", 0.0, 30.0, local_probe.LOCAL_SPEED_SAMPLE_S),
+        "stability_attempts": _clamp_int(body.get("stability_attempts", local_probe.STABILITY_ATTEMPTS),
+                                         "stability_attempts", 1, 8, local_probe.STABILITY_ATTEMPTS),
+        "stability_interval_s": _clamp_float(body.get("stability_interval", local_probe.STABILITY_INTERVAL_S),
+                                             "stability_interval", 0.0, 10.0, local_probe.STABILITY_INTERVAL_S),
     }
     creds = {"server": server, "token": token, "user": user, "password": password,
              "account_token": account_token,
@@ -928,14 +946,50 @@ def run_job(params: dict, creds: dict) -> None:
             internet={"checked": False, "checking": True, "reachable": None,
                       "speed_mbps": None, "required_mbps": None},
         )
+        auto_speed = bool(params.get("auto_speed"))
+        effective_min_speed = max(0.0, float(params.get("min_speed_mbps") or 0.0))
+        effective_fast_mbps = max(0.0, float(params.get("fast_mbps") or 0.0))
+        effective_sample_s = float(params.get("speed_sample_s") or local_probe.LOCAL_SPEED_SAMPLE_S)
+        effective_min_bytes = int(params.get("speed_min_bytes") or 65536)
+        effective_stability_attempts = int(
+            params.get("stability_attempts") or local_probe.STABILITY_ATTEMPTS)
+        effective_stability_interval = float(
+            params.get("stability_interval_s")
+            if params.get("stability_interval_s") is not None
+            else local_probe.STABILITY_INTERVAL_S)
         requires_fast = goal in ("fast", "fast_gemini")
-        required_mbps = max(0.0, float(params.get("min_speed_mbps") or 0.0))
-        if requires_fast:
-            required_mbps = max(required_mbps, float(params.get("fast_mbps") or 0.0))
+
+        def _required_from_targets() -> float:
+            if requires_fast:
+                return max(effective_min_speed, effective_fast_mbps)
+            return effective_min_speed
+
+        # In auto mode the preflight must measure the local line first and
+        # must not abort before the thresholds have been derived from it.
+        required_mbps = 0.0 if auto_speed else _required_from_targets()
+
+        def _apply_adaptive(internet_result: dict) -> dict:
+            nonlocal effective_min_speed, effective_fast_mbps, effective_sample_s
+            nonlocal effective_min_bytes, required_mbps
+            if not auto_speed or not isinstance(internet_result, dict):
+                return internet_result
+            if not internet_result.get("reachable"):
+                return internet_result
+            targets = local_probe.adaptive_speed_targets(
+                internet_result.get("speed_mbps"), goal=goal)
+            effective_min_speed = float(targets["min_speed_mbps"])
+            effective_fast_mbps = float(targets["fast_mbps"])
+            effective_sample_s = float(targets["speed_sample_s"])
+            effective_min_bytes = int(targets["speed_min_bytes"])
+            required_mbps = _required_from_targets()
+            internet_result["adaptive"] = dict(targets)
+            if internet_result.get("required_mbps") in (None, 0, 0.0):
+                internet_result["required_mbps"] = round(required_mbps, 3)
+            return internet_result
 
         def internet_check(*, measure_speed: bool = True,
                            required: float | None = None) -> dict:
-            return local_probe.check_local_internet(
+            res = local_probe.check_local_internet(
                 test_url="https://www.gstatic.com/generate_204",
                 speed_url=params.get("speed_url") or local_probe.DEFAULT_SPEED_URL,
                 speed_bytes=int(params.get("speed_bytes") or 1_000_000),
@@ -945,12 +999,21 @@ def run_job(params: dict, creds: dict) -> None:
                 required_mbps=(required_mbps if required is None else required),
                 measure_speed=measure_speed,
             )
+            if auto_speed and measure_speed:
+                _apply_adaptive(res)
+            return res
 
         internet = internet_check(measure_speed=True)
         STATE.update(internet=internet)
         if STOP_EVENT.is_set():
             STATE.update(running=False, phase="stopped", message="تست متوقف شد")
             return
+        if auto_speed and internet.get("reachable"):
+            ad = internet.get("adaptive") or {}
+            STATE.update(message=(
+                "حالت خودکار: سرعت اینترنت %s Mbps → حداقل %.2f / سریع %.2f Mbps" % (
+                    ad.get("local_speed_mbps") if ad.get("local_speed_mbps") is not None else "نامعلوم",
+                    effective_min_speed, effective_fast_mbps)))
         if not internet.get("reachable") or not internet.get("sufficient", True):
             STATE.update(
                 running=False, phase="failed",
@@ -1133,7 +1196,11 @@ def run_job(params: dict, creds: dict) -> None:
                 timeout_s=params["timeout_s"], startup_s=params["startup_s"],
                 speed_url=params["speed_url"], speed_bytes=params["speed_bytes"],
                 speed_timeout_s=params["speed_timeout_s"],
-                min_speed_mbps=params["min_speed_mbps"], fast_mbps=params["fast_mbps"],
+                speed_sample_s=effective_sample_s,
+                speed_min_bytes=effective_min_bytes,
+                min_speed_mbps=effective_min_speed, fast_mbps=effective_fast_mbps,
+                stability_attempts=effective_stability_attempts,
+                stability_interval_s=effective_stability_interval,
                 concurrency=params["concurrency"], progress_cb=progress,
                 stop_event=STOP_EVENT, gemini_check="auto",
                 cf_ips=cf_ips,
@@ -2129,6 +2196,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
               <option value="gemini">کانفیگ متصل با جمینای</option>
               <option value="fast_gemini">کانفیگ جمینای سریع (سرعت بالا)</option>
               <option value="clean_ip">کانفیگ متصل با IP تمیز Cloudflare</option>
+              <option value="stable">کانفیگ پایدار (حتی با سرعت کم)</option>
             </select>
           </label>
           <label class="field">
@@ -2176,6 +2244,10 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
             <span>تایم‌اوت اتصال <small class="opt">ثانیه</small></span>
             <input type="number" id="timeout" min="1" max="90" step="1" value="6" inputmode="numeric">
           </label>
+          <label class="field span2" style="flex-direction:row;align-items:center;gap:8px;color:var(--text)">
+            <input type="checkbox" id="auto_speed" style="width:17px;height:17px;accent-color:var(--accent);flex:none">
+            <span>حالت خودکار سرعت <small class="opt">حداقل سرعت، آستانهٔ سریع و نمونه‌گیری به‌صورت پویا از سرعت فعلی اینترنت سیستم تنظیم می‌شود</small></span>
+          </label>
         </div>
 
         <details class="advanced">
@@ -2199,6 +2271,18 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
             <label class="field">
               <span>تایم‌اوت تست سرعت <small class="opt">ثانیه</small></span>
               <input type="number" id="speed_timeout" min="2" max="90" step="1" value="12" inputmode="numeric">
+            </label>
+            <label class="field">
+              <span>حداقل بایت نمونهٔ سرعت <small class="opt">برای اتصال‌های کم‌سرعت</small></span>
+              <input type="number" id="speed_min_bytes" min="1024" max="10000000" step="1024" value="65536" inputmode="numeric">
+            </label>
+            <label class="field">
+              <span>تعداد بررسی پایداری <small class="opt">تکرار درخواست ۲xx</small></span>
+              <input type="number" id="stability_attempts" min="1" max="8" step="1" value="3" inputmode="numeric">
+            </label>
+            <label class="field">
+              <span>فاصلهٔ بررسی پایداری <small class="opt">ثانیه</small></span>
+              <input type="number" id="stability_interval" min="0" max="10" step="0.1" value="0.8" inputmode="decimal">
             </label>
           </div>
         </details>
@@ -2767,6 +2851,8 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       if (net.speed_mbps !== null && net.speed_mbps !== undefined) parts.push('سرعت پایه: ' + faNum(Number(net.speed_mbps).toFixed(2)) + ' Mbps');
       if (net.latency_ms !== null && net.latency_ms !== undefined) parts.push('تأخیر: ' + faNum(Math.round(net.latency_ms)) + ' ms');
       if (net.required_mbps) parts.push('حداقل لازم: ' + faNum(Number(net.required_mbps).toFixed(2)) + ' Mbps');
+      if (net.adaptive) parts.push('حالت خودکار → حداقل ' + faNum(Number(net.adaptive.min_speed_mbps || 0).toFixed(2)) +
+        ' / سریع ' + faNum(Number(net.adaptive.fast_mbps || 0).toFixed(2)) + ' Mbps');
       $('netStatus').textContent = 'متصل';
       if (net.warning) { netBox.classList.add('warn'); $('netDetail').textContent = net.warning; }
       else $('netDetail').textContent = parts.join(' • ');
@@ -2815,6 +2901,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     const defs = [
       ['total', ICONS.results, 'تست‌شده', tested, 'کل کاندیداهای بررسی‌شده'],
       ['conn', ICONS.shield, 'متصل با اسپید', s.connected || 0, 'اتصال ۲xx + دانلود موفق'],
+      ['stable', ICONS.shield, 'پایدار', s.stable || 0, 'تکرار موفق اتصال بدون قطعی (حتی سرعت کم)'],
       ['fast', ICONS.speed, 'سریع', s.fast || 0, 'بالای آستانهٔ سرعت سریع'],
       ['google', ICONS.google, 'گوگل', s.google || 0, 'دسترسی google.com'],
       ['gemini', ICONS.gem, 'جمینای', s.gemini || 0, 'باز شدن صفحهٔ چت جمینای']
@@ -2841,6 +2928,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       ['fast', ICONS.speed, 'کانفیگ‌های سریع', 'متصل با سرعت بالای آستانهٔ سریع'],
       ['google', ICONS.google, 'کانفیگ‌های گوگل', 'متصل + دسترسی سالم به google.com'],
       ['gemini', ICONS.gem, 'کانفیگ‌های جمینای', 'متصل + باز شدن صفحهٔ چت جمینای (بدون نیاز به ورود)'],
+      ['stable', ICONS.shield, 'کانفیگ‌های پایدار', 'اتصال تکرارشوندهٔ موفق در چند درخواست؛ مناسب سرعت کم'],
       ['clean_ip', ICONS.shield, 'نسخه‌های IP تمیز', 'کانفیگ‌های متصل با IP جایگزین Cloudflare (همان SNI/Host)']
     ];
     const box = $('exportCards');
@@ -2871,7 +2959,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 
   function setupResultsTools(){
     const defs = [
-      ['all','همه'], ['connected','متصل'], ['fast','سریع'], ['google','گوگل'], ['gemini','جمینای'], ['failed','ناموفق']
+      ['all','همه'], ['connected','متصل'], ['stable','پایدار'], ['fast','سریع'], ['google','گوگل'], ['gemini','جمینای'], ['failed','ناموفق']
     ];
     const box = $('filterChips');
     box.innerHTML = '';
@@ -2890,9 +2978,10 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
 
   function filteredResults(st){
     let results = Array.isArray(st.results) ? st.results.slice() : [];
-    const counts = {all: results.length, connected:0, fast:0, google:0, gemini:0, failed:0};
+    const counts = {all: results.length, connected:0, stable:0, fast:0, google:0, gemini:0, failed:0};
     for (const r of results) {
       if (r.connected) counts.connected++;
+      if (r.stable) counts.stable++;
       if (r.fast) counts.fast++;
       if (r.google_ok) counts.google++;
       if (r.gemini_ok) counts.gemini++;
@@ -2907,6 +2996,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     }
     state._counts = counts;
     if (state.filter === 'connected') results = results.filter(r => r.connected);
+    else if (state.filter === 'stable') results = results.filter(r => r.stable);
     else if (state.filter === 'fast') results = results.filter(r => r.fast);
     else if (state.filter === 'google') results = results.filter(r => r.google_ok);
     else if (state.filter === 'gemini') results = results.filter(r => r.gemini_ok);
@@ -2946,6 +3036,7 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       if (r.connected) stBadge = badge('متصل با اسپید', 'ok', true);
       else if (r.ok) stBadge = badge('اسپید ناکافی', 'warn', true);
       else stBadge = badge('ناموفق', 'bad', true);
+      if (r.stable) stBadge = badge('پایدار', 'ok', true);
       const speedVal = (r.speed_mbps !== null && r.speed_mbps !== undefined) ? Number(r.speed_mbps) : null;
       const speedCell = el('td', {}, [el('div', {cls:'speed-cell'}, [
         el('span', {cls:'speed-val', text: speedVal !== null ? (speedVal.toFixed(2) + ' Mbps') : '—'}),
@@ -3642,7 +3733,11 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       retest_previous: retest,
       limit: $('limit').value, offset: $('offset').value, concurrency: $('concurrency').value,
       min_speed: $('min_speed').value, fast_mbps: $('fast_mbps').value, timeout: $('timeout').value,
-      speed_bytes: $('speed_bytes').value, speed_timeout: $('speed_timeout').value
+      speed_bytes: $('speed_bytes').value, speed_timeout: $('speed_timeout').value,
+      auto_speed: !!($('auto_speed') && $('auto_speed').checked),
+      speed_min_bytes: $('speed_min_bytes') ? $('speed_min_bytes').value : 65536,
+      stability_attempts: $('stability_attempts') ? $('stability_attempts').value : 3,
+      stability_interval: $('stability_interval') ? $('stability_interval').value : 0.8
     };
     const btn = $('btnStart');
     btn.disabled = true;
@@ -4245,6 +4340,13 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
     });
     $('token').addEventListener('input', () => { autoTokenServer = ''; markInvalid($('token'), false); });
     $('password').addEventListener('input', () => markInvalid($('token'), false));
+    if ($('auto_speed')) $('auto_speed').addEventListener('change', () => {
+      const on = !!$('auto_speed').checked;
+      for (const id of ['min_speed', 'fast_mbps']) {
+        const inp = $(id);
+        if (inp) { inp.disabled = on; inp.style.opacity = on ? '.55' : '1'; }
+      }
+    });
     $('server').addEventListener('change', () => {
       const server = $('server').value.trim();
       if (autoTokenServer && autoTokenServer !== server) {
@@ -4338,9 +4440,13 @@ td.wrap{white-space:normal; min-width:150px; max-width:290px}
       if (!res.ok) return;
       const data = await res.json();
       const s = data.settings || {};
-      for (const k of ['server','client','network','limit','offset','concurrency','min_speed','fast_mbps','timeout','speed_bytes','speed_timeout','goal','goal_count','max_total']) {
+      for (const k of ['server','client','network','limit','offset','concurrency','min_speed','fast_mbps','timeout','speed_bytes','speed_timeout','speed_min_bytes','stability_attempts','stability_interval','goal','goal_count','max_total']) {
         if (k === 'server' && !String(s[k] || '').trim()) continue;
         if ($(k) && s[k] !== undefined && s[k] !== null) $(k).value = s[k];
+      }
+      if ($('auto_speed') && s.auto_speed !== undefined) {
+        $('auto_speed').checked = !!s.auto_speed;
+        $('auto_speed').dispatchEvent(new Event('change'));
       }
       if (s.limit || s.concurrency || s.timeout) {
         document.querySelectorAll('#presets .preset').forEach(b => {

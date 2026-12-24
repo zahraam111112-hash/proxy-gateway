@@ -36,6 +36,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -90,9 +91,11 @@ def normalize_network(value) -> str:
     if compact in NETWORK_LABELS_FA:
         return compact
     return "other"
-CATEGORIES = ("connected", "fast", "google", "gemini", "clean_ip")
+CATEGORIES = ("connected", "fast", "google", "gemini", "clean_ip", "stable")
 LOCAL_BATCH_SIZE = 8
 LOCAL_SPEED_SAMPLE_S = 2.0
+STABILITY_ATTEMPTS = 3
+STABILITY_INTERVAL_S = 0.8
 
 
 def _direct_http_get(url: str, timeout_s: float = 6.0, max_bytes: int = 0,
@@ -123,6 +126,53 @@ def _direct_http_get(url: str, timeout_s: float = 6.0, max_bytes: int = 0,
         out["error"] = str(exc)[:160]
     out["elapsed_s"] = max(0.0, time.perf_counter() - started)
     return out
+
+
+def adaptive_speed_targets(local_speed_mbps, *, goal: str = "connected") -> dict:
+    """Targets for the auto-speed mode, derived from the laptop's real speed.
+
+    The minimum stays a small fraction of the current line capacity (so a slow
+    but working internet does not fail every config), the fast threshold is a
+    realistic share of the same line (capped at 10 Mbps), and the speed sample
+    window/minimum bytes shrink on slow links so the download probe itself can
+    finish. If speed could not be measured, use very conservative defaults.
+    """
+    try:
+        speed = float(local_speed_mbps) if local_speed_mbps is not None else None
+    except (TypeError, ValueError):
+        speed = None
+    if speed is None or not math.isfinite(speed) or speed <= 0:
+        return {
+            "known": False, "local_speed_mbps": None, "goal": goal or "connected",
+            "min_speed_mbps": 0.05, "fast_mbps": 0.25,
+            "speed_sample_s": 4.0, "speed_min_bytes": 4096,
+        }
+    speed = max(0.02, speed)
+    min_speed = max(0.01, min(0.5, speed * 0.15))
+    fast = max(min_speed * 1.5, min(10.0, speed * 0.45))
+    fast = min(fast, max(min_speed * 1.1, speed * 0.9))
+    sample_s = 4.0 if speed < 0.5 else (3.0 if speed < 1.0 else 2.0)
+    bytes_per_s = speed * 1_000_000.0 / 8.0
+    min_bytes = int(max(4096, min(65536, bytes_per_s * min(1.0, sample_s * 0.35))))
+    return {
+        "known": True, "local_speed_mbps": round(speed, 2),
+        "goal": goal or "connected",
+        "min_speed_mbps": round(min_speed, 3),
+        "fast_mbps": round(fast, 3),
+        "speed_sample_s": sample_s,
+        "speed_min_bytes": min_bytes,
+    }
+
+
+def stability_verdict(success_count: int, attempts: int) -> tuple[bool, int]:
+    """Whether the repeated probes are stable enough (all 3/4, then 80%)."""
+    attempts = max(1, int(attempts or 1))
+    success = max(0, min(attempts, int(success_count or 0)))
+    if attempts <= 4:
+        required = attempts
+    else:
+        required = int(math.ceil(attempts * 0.8))
+    return success >= max(1, required), required
 
 
 def check_local_internet(*, test_url: str = "https://www.gstatic.com/generate_204",
@@ -1241,6 +1291,13 @@ def _empty_candidate_result(candidate: dict) -> dict:
         "gemini_error": "",
         "connected": False,
         "fast": False,
+        "stable": False,
+        "stability_attempts": 0,
+        "stability_success": 0,
+        "stability_ratio": 0.0,
+        "stability_jitter_ms": None,
+        "stability_latencies_ms": [],
+        "stability_errors": [],
         "country": "",
         "scheme": candidate.get("scheme"),
         "server": candidate.get("server"),
@@ -1289,6 +1346,8 @@ def _run_checks_on_port(candidate: dict, port: int, *,
                         speed_min_bytes: int = 65536,
                         min_speed_mbps: float = 0.5,
                         fast_mbps: float = 2.0,
+                        stability_attempts: int = STABILITY_ATTEMPTS,
+                        stability_interval_s: float = STABILITY_INTERVAL_S,
                         google_url: str = GOOGLE_URL,
                         gemini_api_url: str = GEMINI_API_URL,
                         gemini_web_url: str = GEMINI_WEB_URL,
@@ -1338,6 +1397,43 @@ def _run_checks_on_port(candidate: dict, port: int, *,
         else:
             result["speed_error"] = speed["error"] or (
                 "HTTP %d (%d bytes)" % (s_code, s_bytes) if s_code else "no speed data")
+        # 2b) connection stability: repeated tiny 2xx requests through the
+        # same tunnel, spaced over time. Low-speed configs still qualify:
+        # stability only needs the base page + any real downloaded bytes, not
+        # the full min_speed threshold.
+        attempts_n = max(1, min(8, int(stability_attempts or 1)))
+        extra_ok = 0
+        stability_lats = [round(float(result["latency_ms"]), 1)] if result["latency_ms"] is not None else []
+        stability_errors: list[str] = []
+        interval_s = max(0.0, float(stability_interval_s or 0.0))
+        for _ in range(1, attempts_n):
+            if interval_s > 0:
+                time.sleep(interval_s)
+            p_started = time.perf_counter()
+            extra = proxy_fetch("127.0.0.1", port, test_url, timeout_s, max_bytes=0)
+            extra_lat = (time.perf_counter() - p_started) * 1000.0
+            extra_code = extra["status"]
+            if 200 <= extra_code < 300 and not (extra["error"] and not extra_code):
+                extra_ok += 1
+                stability_lats.append(round(extra_lat, 1))
+            else:
+                msg = extra["error"] or ("HTTP %d" % extra_code if extra_code else "failed")
+                if 300 <= extra_code < 400:
+                    msg = "redirect %d" % extra_code
+                stability_errors.append(str(msg)[:100])
+        stability_success = 1 + extra_ok
+        stable_enough, _required = stability_verdict(stability_success, attempts_n)
+        data_ok = bool(result["speed_ok"] or (s_code in (200, 206) and s_bytes > 0))
+        result["stability_attempts"] = attempts_n
+        result["stability_success"] = stability_success
+        result["stability_ratio"] = round(stability_success / attempts_n, 3)
+        result["stability_jitter_ms"] = (
+            round(max(stability_lats) - min(stability_lats), 1)
+            if len(stability_lats) >= 2 else None)
+        result["stability_latencies_ms"] = stability_lats
+        result["stability_errors"] = stability_errors
+        result["stable"] = bool(result["ok"] and stable_enough and data_ok)
+
         connected = bool(result["speed_ok"] and result["speed_mbps"] is not None
                          and result["speed_mbps"] >= min_speed_mbps)
         result["connected"] = connected
@@ -1413,6 +1509,8 @@ def test_candidate(candidate: dict, *, binary: str, test_url: str,
                    speed_min_bytes: int = 65536,
                    min_speed_mbps: float = 0.5,
                    fast_mbps: float = 2.0,
+                   stability_attempts: int = STABILITY_ATTEMPTS,
+                   stability_interval_s: float = STABILITY_INTERVAL_S,
                    google_url: str = GOOGLE_URL,
                    gemini_api_url: str = GEMINI_API_URL,
                    gemini_web_url: str = GEMINI_WEB_URL,
@@ -1460,6 +1558,8 @@ def test_candidate(candidate: dict, *, binary: str, test_url: str,
             speed_timeout_s=speed_timeout_s, speed_sample_s=speed_sample_s,
             speed_min_bytes=speed_min_bytes,
             min_speed_mbps=min_speed_mbps, fast_mbps=fast_mbps,
+            stability_attempts=stability_attempts,
+            stability_interval_s=stability_interval_s,
             google_url=google_url, gemini_api_url=gemini_api_url,
             gemini_web_url=gemini_web_url, trace_url=trace_url,
             gemini_check=gemini_check, gemini_browser=gemini_browser,
@@ -2084,6 +2184,9 @@ def probe_candidates(candidates: list[dict], *, binary: str, test_url: str,
                      speed_sample_s: float = LOCAL_SPEED_SAMPLE_S,
                      min_speed_mbps: float = 0.5,
                      fast_mbps: float = 2.0,
+                     speed_min_bytes: int = 65536,
+                     stability_attempts: int = STABILITY_ATTEMPTS,
+                     stability_interval_s: float = STABILITY_INTERVAL_S,
                      concurrency: int = 3,
                      progress_cb=None, stop_event=None,
                      gemini_check: str = "auto",
@@ -2129,7 +2232,10 @@ def probe_candidates(candidates: list[dict], *, binary: str, test_url: str,
         test_url=test_url, timeout_s=timeout_s,
         speed_url=speed_url, speed_bytes=speed_bytes,
         speed_timeout_s=speed_timeout_s, speed_sample_s=speed_sample_s,
+        speed_min_bytes=speed_min_bytes,
         min_speed_mbps=min_speed_mbps, fast_mbps=fast_mbps,
+        stability_attempts=stability_attempts,
+        stability_interval_s=stability_interval_s,
         gemini_check=gemini_check, gemini_browser=gemini_browser,
         gemini_profile=gemini_profile, gemini_logged_in=bool(gemini_logged_in),
         gemini_timeout_s=gemini_timeout_s, gemini_vt_ms=gemini_vt_ms,
@@ -2222,6 +2328,7 @@ def summarize(results: list[dict]) -> dict:
         "ok": sum(1 for r in results if r.get("ok")),
         "connected": sum(1 for r in results if r.get("connected")),
         "fast": sum(1 for r in results if r.get("fast")),
+        "stable": sum(1 for r in results if r.get("stable")),
         "google": sum(1 for r in results if r.get("google_ok")),
         "gemini": sum(1 for r in results if r.get("gemini_ok")),
         "sni_blocked": sum(1 for r in results if r.get("sni_blocked")),
@@ -2238,6 +2345,32 @@ def run_probe(args, password: str) -> int:
     network = normalize_network(getattr(args, "network", None))
     client_q = urllib.parse.quote(client_name)
     network_q = urllib.parse.quote(network)
+    effective_min_speed = float(getattr(args, "min_speed", 0.5))
+    effective_fast_speed = float(getattr(args, "fast_mbps", 2.0))
+    effective_sample_s = float(getattr(args, "speed_sample_s", LOCAL_SPEED_SAMPLE_S))
+    effective_min_bytes = max(1024, int(getattr(args, "speed_min_bytes", 65536) or 65536))
+    stability_attempts = max(1, min(8, int(getattr(args, "stability_attempts", STABILITY_ATTEMPTS) or STABILITY_ATTEMPTS)))
+    stability_interval_s = max(0.0, float(getattr(args, "stability_interval_s", STABILITY_INTERVAL_S) or 0.0))
+    if getattr(args, "auto_speed", False):
+        internet = check_local_internet(
+            speed_url=args.speed_url, speed_bytes=args.speed_bytes,
+            timeout_s=min(6.0, max(2.0, float(args.timeout))),
+            speed_timeout_s=float(args.speed_timeout),
+            max_speed_s=6.0, required_mbps=0.0, measure_speed=True)
+        if not internet.get("reachable"):
+            print("error: اتصال اینترنت سیستم برقرار نیست (%s)" % (
+                internet.get("error") or "no connection"), file=sys.stderr)
+            return 1
+        targets = adaptive_speed_targets(internet.get("speed_mbps"))
+        effective_min_speed = targets["min_speed_mbps"]
+        effective_fast_speed = targets["fast_mbps"]
+        effective_sample_s = targets["speed_sample_s"]
+        effective_min_bytes = targets["speed_min_bytes"]
+        print("auto-speed: اینترنت سیستم %s Mbps → حداقل %.3f / سریع %.3f Mbps، "
+              "نمونه %.1fs و حداقل %d بایت" % (
+                  internet.get("speed_mbps") if internet.get("speed_mbps") is not None else "نامعلوم",
+                  effective_min_speed, effective_fast_speed, effective_sample_s, effective_min_bytes),
+              flush=True)
     device_id = str(getattr(args, "device_id", "") or "").strip()[:64]
     device_name = str(getattr(args, "device_name", "") or "").strip()[:64] or client_name
     account_token = str(getattr(args, "account_token", "") or "").strip()
@@ -2371,6 +2504,8 @@ def run_probe(args, password: str) -> int:
         ms = (" %6.0fms" % res["latency_ms"]) if res["latency_ms"] is not None else "        "
         sp = (" %6.2fMbps" % res["speed_mbps"]) if res["speed_mbps"] is not None else "          "
         tags = []
+        if res.get("stable"):
+            tags.append("STABLE")
         if res.get("fast"):
             tags.append("FAST")
         if res.get("google_ok"):
@@ -2402,8 +2537,11 @@ def run_probe(args, password: str) -> int:
         timeout_s=args.timeout, startup_s=args.startup,
         speed_url=args.speed_url, speed_bytes=args.speed_bytes,
         speed_timeout_s=args.speed_timeout,
-        speed_sample_s=getattr(args, "speed_sample_s", LOCAL_SPEED_SAMPLE_S),
-        min_speed_mbps=args.min_speed, fast_mbps=args.fast_mbps,
+        speed_sample_s=effective_sample_s,
+        speed_min_bytes=effective_min_bytes,
+        min_speed_mbps=effective_min_speed, fast_mbps=effective_fast_speed,
+        stability_attempts=stability_attempts,
+        stability_interval_s=stability_interval_s,
         concurrency=args.concurrency, progress_cb=progress,
         gemini_check=gemini_check, gemini_browser=gemini_browser,
         gemini_profile=gemini_profile, gemini_logged_in=gemini_logged_in,
@@ -2534,10 +2672,18 @@ def main(argv=None) -> int:
                         help="download speed test timeout (s)")
     parser.add_argument("--speed-sample-s", type=float, default=LOCAL_SPEED_SAMPLE_S,
                         help="adaptive speed sample window in seconds (default 2.0; 0 disables)")
+    parser.add_argument("--speed-min-bytes", type=int, default=65536,
+                        help="minimum downloaded bytes for a speed sample to count")
+    parser.add_argument("--auto-speed", action="store_true",
+                        help="measure this system's internet speed and derive min/fast/sample targets dynamically")
     parser.add_argument("--min-speed", type=float, default=0.5,
-                        help="minimum Mbps to count as connected (default 0.5)")
+                        help="minimum Mbps to count as connected (default 0.5; ignored with --auto-speed)")
     parser.add_argument("--fast-mbps", type=float, default=2.0,
-                        help="minimum Mbps to appear in the fast output (default 2.0)")
+                        help="minimum Mbps to appear in the fast output (default 2.0; ignored with --auto-speed)")
+    parser.add_argument("--stability-attempts", type=int, default=STABILITY_ATTEMPTS,
+                        help="total reachability probes per candidate to prove connection stability (default 3, 1 disables)")
+    parser.add_argument("--stability-interval", type=float, default=STABILITY_INTERVAL_S,
+                        help="pause between stability probes in seconds (default 0.8)")
     parser.add_argument("--export-dir", default="local-output",
                         help="directory for the category outputs (default local-output)")
     parser.add_argument("--no-export", action="store_true")

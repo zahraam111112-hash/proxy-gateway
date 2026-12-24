@@ -83,6 +83,7 @@ def _local_category_counts(stored: dict) -> dict:
         "total": len(entries),
         "connected": sum(1 for e in entries if _local_base_connected(e)),
         "fast": sum(1 for e in entries if e.get("fast")),
+        "stable": sum(1 for e in entries if e.get("stable")),
         "google": sum(1 for e in entries if _local_base_connected(e) and e.get("google_ok")),
         "gemini": sum(1 for e in entries if _local_base_connected(e) and e.get("gemini_ok")),
         "success": sum(1 for e in entries if e.get("ok")),
@@ -862,6 +863,13 @@ class PanelController:
                 "gemini_error": item.get("gemini_error"),
                 "connected": item.get("connected"),
                 "fast": item.get("fast"),
+                "stable": item.get("stable"),
+                "stability_attempts": item.get("stability_attempts"),
+                "stability_success": item.get("stability_success"),
+                "stability_ratio": item.get("stability_ratio"),
+                "stability_jitter_ms": item.get("stability_jitter_ms"),
+                "stability_latencies_ms": item.get("stability_latencies_ms"),
+                "stability_errors": item.get("stability_errors"),
                 "country": item.get("country"),
                 "error": str(item.get("error") or "")[:160],
                 "scheme": item.get("scheme"),
@@ -989,6 +997,7 @@ class PanelController:
             "failed": counts["total"] - counts["ok"],
             "connected": counts["connected"],
             "fast": counts["fast"],
+            "stable": counts.get("stable", 0),
             "google": counts["google"],
             "gemini": counts["gemini"],
             "success": counts["ok"],
@@ -1085,9 +1094,9 @@ class PanelController:
         if raw_category in ("previous", "successful"):
             raw_category = "success"
         if raw_category not in ("all", "success", "connected", "fast",
-                                "google", "gemini", "clean_ip"):
+                                "stable", "google", "gemini", "clean_ip"):
             raise ValueError(
-                "category must be all, success, connected, fast, google, gemini or clean_ip")
+                "category must be all, success, connected, fast, stable, google, gemini or clean_ip")
         region_filter = None
         if region:
             region_filter = geo.normalize_region(region)
@@ -1112,6 +1121,9 @@ class PanelController:
                 return False
             if raw_category in ("all", "success"):
                 base_ok = bool(entry.get("ok"))
+            elif raw_category == "stable":
+                base_ok = bool(entry.get("stable") or (entry.get("ok") and entry.get("stability_attempts")
+                                                       and entry.get("stability_success") == entry.get("stability_attempts")))
             else:
                 base = _local_base_connected(entry)
                 if raw_category == "connected":
@@ -1137,13 +1149,25 @@ class PanelController:
 
         selected = [(tag, entry, _enrich_location(entry))
                     for tag, entry in stored.items() if matches(entry)]
-        selected.sort(key=lambda pair: (
-            -(float(pair[1].get("speed_mbps"))
-              if pair[1].get("speed_mbps") is not None else -1.0),
-            float(pair[1].get("latency_ms"))
-            if pair[1].get("latency_ms") is not None else 1e9,
-            str(pair[0]),
-        ))
+        if raw_category == "stable":
+            selected.sort(key=lambda pair: (
+                -float(pair[1].get("stability_ratio") or 0.0),
+                float(pair[1].get("stability_jitter_ms"))
+                if pair[1].get("stability_jitter_ms") is not None else 1e9,
+                float(pair[1].get("latency_ms"))
+                if pair[1].get("latency_ms") is not None else 1e9,
+                -(float(pair[1].get("speed_mbps"))
+                  if pair[1].get("speed_mbps") is not None else -1.0),
+                str(pair[0]),
+            ))
+        else:
+            selected.sort(key=lambda pair: (
+                -(float(pair[1].get("speed_mbps"))
+                  if pair[1].get("speed_mbps") is not None else -1.0),
+                float(pair[1].get("latency_ms"))
+                if pair[1].get("latency_ms") is not None else 1e9,
+                str(pair[0]),
+            ))
         items: list[dict] = []
         seen_raw: set[str] = set()
         skipped_no_raw = 0
@@ -1165,6 +1189,11 @@ class PanelController:
                 "ok": bool(entry.get("ok")),
                 "connected": bool(entry.get("connected")),
                 "fast": bool(entry.get("fast")),
+                "stable": bool(entry.get("stable")),
+                "stability_attempts": entry.get("stability_attempts"),
+                "stability_success": entry.get("stability_success"),
+                "stability_ratio": entry.get("stability_ratio"),
+                "stability_jitter_ms": entry.get("stability_jitter_ms"),
                 "google_ok": entry.get("google_ok"),
                 "gemini_ok": entry.get("gemini_ok"),
                 "latency_ms": entry.get("latency_ms"),
@@ -1510,6 +1539,7 @@ class PanelController:
             "tested": counts["total"], "ok": counts["ok"],
             "failed": counts["total"] - counts["ok"],
             "connected": counts["connected"], "fast": counts["fast"],
+            "stable": counts.get("stable", 0),
             "google": counts["google"], "gemini": counts["gemini"],
             "success": counts["ok"], "clean_ip": counts.get("clean_ip", 0),
             "sni_blocked": counts.get("sni_blocked", 0),

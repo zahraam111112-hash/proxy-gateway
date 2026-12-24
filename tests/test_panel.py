@@ -221,6 +221,9 @@ def test_local_candidates_results_and_export(panel_env):
             "results": [
                 {"tag": "ss-1", "ok": True, "latency_ms": 55.0, "speed_mbps": 2.5,
                  "speed_bytes": 1000000, "speed_ok": True, "connected": True, "fast": True,
+                 "stable": True, "stability_attempts": 3, "stability_success": 3,
+                 "stability_ratio": 1.0, "stability_jitter_ms": 12.5,
+                 "stability_latencies_ms": [50.0, 55.0, 62.5], "stability_errors": [],
                  "google_ok": True, "gemini_ok": False, "country": "US",
                  "server": "5.6.7.8", "port": 8388, "scheme": "ss"},
                 {"tag": "vless-2", "ok": False, "latency_ms": None, "error": "timeout",
@@ -234,7 +237,8 @@ def test_local_candidates_results_and_export(panel_env):
 
         view = client.get("/api/local/results", headers=_auth()).json()
         assert view["summary"] == {"tested": 2, "ok": 1, "failed": 1,
-                                   "connected": 1, "fast": 1, "google": 1, "gemini": 0,
+                                   "connected": 1, "fast": 1, "stable": 1,
+                                   "google": 1, "gemini": 0,
                                    "success": 1,
                                    "clean_ip": 0, "sni_blocked": 0, "sni_ok": 0,
                                    "cf_variant": 0,
@@ -244,6 +248,8 @@ def test_local_candidates_results_and_export(panel_env):
         assert view["results"][0]["ok"] is True
         assert view["results"][0]["speed_mbps"] == 2.5
         assert view["results"][0]["connected"] is True
+        assert view["results"][0]["stable"] is True
+        assert view["results"][0]["stability_ratio"] == 1.0
         assert view["results"][0]["gemini_ok"] is False
 
         plain = client.get("/api/local/export?format=plain", headers=_auth()).json()
@@ -259,6 +265,10 @@ def test_local_candidates_results_and_export(panel_env):
         assert gemini["count"] == 0
         fast = client.get("/api/local/export?format=plain&category=fast", headers=_auth()).json()
         assert fast["count"] == 1
+        stable = client.get("/api/local/export?format=plain&category=stable", headers=_auth()).json()
+        assert stable["count"] == 1
+        stable_items = client.get("/api/local/export-items?category=stable", headers=_auth()).json()
+        assert stable_items["count"] == 1 and stable_items["items"][0]["stable"] is True
 
         bad = client.get("/api/local/export?format=xml", headers=_auth())
         assert bad.status_code == 400

@@ -575,6 +575,26 @@ without a terminal or SSH tunnel:
    the goal's required speed threshold it aborts with a clear message, and if
    the connection drops/slows during an all-failed batch it discards that
    batch instead of posting false "dead" tags to the profile memory.
+   **Auto-speed mode (checkbox «حالت خودکار سرعت»):** tick it when the local
+   internet is slow or changing. Before testing, the app measures the real
+   baseline speed and derives `min_speed`, `fast_mbps`, the speed sample
+   window and the minimum sample bytes dynamically: `min_speed` is ~15% of
+   the local line (0.01–0.5 Mbps), `fast` is ~45% of it (capped at 10 Mbps),
+   and slow links get a longer sample window with a smaller byte floor.
+   Manual speed inputs are disabled while auto mode is on; targets never
+   exceed the measured line speed, so low-speed internet no longer fails
+   healthy configs. CLI equivalent: `--auto-speed`.
+   **Connection stability:** every reachable config is probed repeatedly
+   with small 2xx requests (default 3 attempts, 0.8s apart; configurable via
+   `stability_attempts`/`stability_interval` and CLI `--stability-attempts` /
+   `--stability-interval`). A config is `stable` only when all probes
+   succeed (80% for >4 attempts), at least some real download bytes flowed,
+   and even slow configs below `min_speed` can qualify — `stable` does not
+   require high throughput. Results include attempts/success ratio/jitter
+   and are stored in the per-profile memory. The new goal «کانفیگ پایدار
+   (حتی با سرعت کم)» auto-continues until enough stable configs are found,
+   and the `stable` export category produces `stable.txt` / `stable-sub.txt`
+   plus `ZIP`/panel export cards.
    **Live resource monitor:** a «مصرف لحظه‌ای منابع سیستم (RAM / CPU)» card at
    the top of the local app samples the app process tree every 1.5s via
    `proxgate/resources.py` (psutil): the app's own RSS memory and peak, its
@@ -865,7 +885,7 @@ pip install -e '.[test]'
 python -m pytest tests/ -q
 ```
 
-360 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
+366 Python tests (plus Go tests for `proxgate-go` and `localapp`) cover fail-closed configs, link parsing,
 Telegram proxy parsing/collection/catalog refresh/SSRF guards and local proxy mode (panel + ProxGate Local),
 subscription decoding, sampling, rollback, SSRF guards, tester status rules,
 TCP precheck and batched test configs, Go-engine integration and fallback,

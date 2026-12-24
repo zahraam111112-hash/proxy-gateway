@@ -70,19 +70,21 @@ def build_main_exe() -> Path:
 
 
 def build_portable_zip(exe: Path) -> Path:
-    portable_dir = DIST / "ProxGateLocal-Portable"
-    if portable_dir.exists():
-        shutil.rmtree(portable_dir)
-    portable_dir.mkdir(parents=True)
-    shutil.copy2(exe, portable_dir / "ProxGateLocal.exe")
+    # Stage in a unique temp directory: an older portable copy may still be
+    # running from dist/ProxGateLocal-Portable (Windows locks its exe).
     from proxgate.win_setup import PORTABLE_README
-    (portable_dir / "README-PORTABLE.txt").write_text(PORTABLE_README, encoding="utf-8-sig")
+    import tempfile
     zip_path = DIST / "ProxGateLocal-Portable.zip"
     if zip_path.exists():
         zip_path.unlink()
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for item in sorted(portable_dir.iterdir()):
-            zf.write(item, "ProxGateLocal-Portable/" + item.name)
+    with tempfile.TemporaryDirectory(prefix="pg-portable-") as tmp:
+        portable_dir = Path(tmp) / "ProxGateLocal-Portable"
+        portable_dir.mkdir(parents=True)
+        shutil.copy2(exe, portable_dir / "ProxGateLocal.exe")
+        (portable_dir / "README-PORTABLE.txt").write_text(PORTABLE_README, encoding="utf-8-sig")
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for item in sorted(portable_dir.iterdir()):
+                zf.write(item, "ProxGateLocal-Portable/" + item.name)
     return zip_path
 
 
@@ -156,7 +158,9 @@ def main() -> int:
         "version": app_ver,
         "sha256": sha256(exe),
         "size": exe.stat().st_size,
-        "notes": ("رفع باگ‌های حساب کاربری: ارسال صحیح توکن نشست به لیست موفق‌های قبلی و خروجی‌ها پس از ورود، "
+        "notes": ("حالت خودکار سرعت (تنظیم پویا حداقل/سریع و نمونه‌گیری بر اساس سرعت فعلی اینترنت) + "
+                  "تست پایداری اتصال (تکرار درخواست‌ها و خروجی/هدف «پایدار») + "
+                  "رفع باگ‌های حساب کاربری: ارسال صحیح توکن نشست به لیست موفق‌های قبلی و خروجی‌ها پس از ورود، "
                   "حفظ توکن در تنظیمات اجرا و جلوگیری از پاک‌شدن آن، نگه‌داشتن نام کاربری جدا از نام دستگاه در پروفایل‌ها + "
                   "سیستم حساب کاربری و همگام‌سازی بین دستگاه‌ها: هر نصب نام کاربری پیش‌فرض یکتا در دیتابیس دارد، "
                   "امکان تغییر نام کاربری با بررسی یکتایی در سرور، حالت مهمان پیش‌فرض بدون رمز، ثبت‌نام اختیاری با رمز "

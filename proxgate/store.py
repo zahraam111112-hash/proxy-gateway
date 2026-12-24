@@ -665,6 +665,7 @@ class Store:
             "ok": sum(1 for e in entries if e.get("ok")),
             "connected": sum(1 for e in entries if connected(e)),
             "fast": sum(1 for e in entries if e.get("fast")),
+            "stable": sum(1 for e in entries if e.get("stable")),
             "google": sum(1 for e in entries if connected(e) and e.get("google_ok")),
             "gemini": sum(1 for e in entries if connected(e) and e.get("gemini_ok")),
         }
@@ -831,8 +832,33 @@ class Store:
                     entry["speed_bytes"] = int(item.get("speed_bytes") or 0)
                 except (TypeError, ValueError):
                     entry["speed_bytes"] = 0
-                for key in ("speed_ok", "connected", "fast"):
+                for key in ("speed_ok", "connected", "fast", "stable"):
                     entry[key] = bool(item.get(key))
+                for key in ("stability_attempts", "stability_success"):
+                    try:
+                        entry[key] = max(0, int(item.get(key) or 0))
+                    except (TypeError, ValueError):
+                        entry[key] = 0
+                try:
+                    entry["stability_ratio"] = round(float(item.get("stability_ratio") or 0.0), 3)
+                except (TypeError, ValueError):
+                    entry["stability_ratio"] = 0.0
+                jitter = item.get("stability_jitter_ms")
+                try:
+                    entry["stability_jitter_ms"] = round(float(jitter), 1) if jitter is not None else None
+                except (TypeError, ValueError):
+                    entry["stability_jitter_ms"] = None
+                lats = item.get("stability_latencies_ms")
+                entry["stability_latencies_ms"] = []
+                if isinstance(lats, list):
+                    for value in lats[:8]:
+                        try:
+                            entry["stability_latencies_ms"].append(round(float(value), 1))
+                        except (TypeError, ValueError):
+                            pass
+                errs = item.get("stability_errors")
+                entry["stability_errors"] = (
+                    [str(x)[:100] for x in errs[:5]] if isinstance(errs, list) else [])
                 for key in ("google_ok", "gemini_ok", "gemini_api_ok", "gemini_web_ok"):
                     value = item.get(key)
                     entry[key] = value if isinstance(value, bool) else None
